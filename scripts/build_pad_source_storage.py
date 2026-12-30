@@ -459,6 +459,12 @@ if direct_ufs:
     driver_source = (driver_source[:table_start] + (device / "package/PadDpuTables.inc").read_text()
                      + driver_source[table_end:])
     shutil.copyfile(device / "package/PadA750Dcvs.inc", ufs_source / "PadA750Dcvs.inc")
+    # Keep the DCVS table and the GMU vote table on the same board profile.
+    # The generated source directory wins over the package include directory.
+    dcvs_inputs = device / "package"
+    if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
+        dcvs_inputs = tree / "build/opd2404-a750-dma"
+    shutil.copyfile(dcvs_inputs / "PadA750DcvsSource.h", ufs_source / "PadA750DcvsSource.h")
     shutil.copyfile(device / "package/PadA750JobPhases.inc", ufs_source / "PadA750JobPhases.inc")
     shutil.copyfile(device / "package/PadA750BlockCycles.inc", ufs_source / "PadA750BlockCycles.inc")
     shutil.copyfile(device / "package/PadUfsSmmu.h", ufs_source / "PadUfsSmmu.h")
