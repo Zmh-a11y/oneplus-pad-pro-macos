@@ -13,6 +13,7 @@
 #include "PadDp.h"
 #include "PadDpuColor.h"
 #include "PadDpuSurface.h"
+#include "PadDpuUbwc.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -73,8 +74,12 @@ extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 bool opd2404_surface_fences(const PadDpuSurface *, unsigned, uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 bool opd2404_pages_uncached(const uint64_t *pages, unsigned count) __attribute__((weak_import));
+bool opd2404_dpu_ubwc_ready(void) __attribute__((weak_import));
 bool opd2404_query_ubwc_surface(uint64_t physical, uint32_t *outTotalBytes,
     uint32_t *outPixelOffset, uint32_t *outPixelPitch, uint32_t *outFlagPitch) __attribute__((weak_import));
+bool opd2404_retain_ubwc_companion(uint64_t iosPhysical, IOMemoryDescriptor **outCompDesc,
+    uint32_t *outTotalBytes, uint32_t *outPixelOffset, uint32_t *outPixelPitch, uint32_t *outFlagPitch) __attribute__((weak_import));
+bool opd2404_ubwc_companion_matches(uint64_t iosPhysical, const IOMemoryDescriptor *compDesc, bool curActive) __attribute__((weak_import));
 extern volatile int opd2404_dpu_wide_scanout __attribute__((weak_import));
 extern int opd2404_dpu_ubwc_scanout __attribute__((weak_import));
 
@@ -220,9 +225,16 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
     struct DirectSlot {
         OSObject *surface;
         IOMemoryDescriptor *memory;
+        IOMemoryDescriptor *compMem;
         uint32_t iova;
         uint64_t used;
+        uint64_t iosPa0;
         bool uncached;
+        bool ubwcActive;
+        uint32_t ubwcTotal;
+        uint32_t ubwcOffset;
+        uint32_t ubwcPitch;
+        uint32_t ubwcFlagPitch;
         PadDpuSurface target;
     };
     struct SwapInfo {
@@ -428,10 +440,13 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             DirectSlot &s = directSlots[k];
             if (s.surface) {
                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
-                if (s.memory) {
+                if (s.compMem) {
+                    s.compMem->complete();
+                    s.compMem->release();
+                } else if (s.memory) {
                     s.memory->complete();
-                    s.memory->release();
                 }
+                if (s.memory) s.memory->release();
                 s.surface->release();
                 s = {};
             }
@@ -448,8 +463,13 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         ++directClock;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
-                directSlots[k].used = directClock;
-                return static_cast<int>(k);
+                const bool match = !&opd2404_ubwc_companion_matches ||
+                    opd2404_ubwc_companion_matches(directSlots[k].iosPa0, directSlots[k].compMem, directSlots[k].ubwcActive);
+                if (match) {
+                    directSlots[k].used = directClock;
+                    return static_cast<int>(k);
+                }
+                directSlots[k].used = 0;
             }
         }
         int pick = -1;
@@ -465,7 +485,12 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         DirectSlot &slot = directSlots[pick];
         if (slot.surface) {
             if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0)) return -1;
-            slot.memory->complete();
+            if (slot.compMem) {
+                slot.compMem->complete();
+                OSSafeReleaseNULL(slot.compMem);
+            } else {
+                slot.memory->complete();
+            }
             OSSafeReleaseNULL(slot.memory);
             OSSafeReleaseNULL(slot.surface);
             slot = {};
@@ -475,17 +500,49 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
         if (memory->prepare() != kIOReturnSuccess) return -1;
 
+        IOByteCount iosSeg0Len = 0;
+        const uint64_t iosPa0 = memory->getPhysicalSegment(0, &iosSeg0Len, kIOMemoryMapperNone);
+        IOMemoryDescriptor *compMem = nullptr;
+        bool ubwcActive = false;
+        uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
+        if (iosPa0 && &opd2404_retain_ubwc_companion &&
+            opd2404_retain_ubwc_companion(iosPa0, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
+            if (compMem) {
+                if (compMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u &&
+                    compMem->getLength() >= static_cast<IOByteCount>(uTotal)) {
+                    ubwcActive = true;
+                } else {
+                    compMem->complete();
+                    OSSafeReleaseNULL(compMem);
+                    memory->complete();
+                    return -2;
+                }
+            } else if (memLen >= static_cast<IOByteCount>(uTotal)) {
+                ubwcActive = true;
+            } else {
+                memory->complete();
+                return -2;
+            }
+        } else if (iosPa0 && &opd2404_query_ubwc_surface &&
+                   opd2404_query_ubwc_surface(iosPa0, nullptr, nullptr, nullptr, nullptr)) {
+            memory->complete();
+            return -2;
+        }
+
+        IOMemoryDescriptor *scanMem = compMem ? compMem : memory;
+        if (compMem) memory->complete();
+        const IOByteCount scanLen = scanMem->getLength();
         unsigned count = 0;
-        bool ok = true;
-        for (IOByteCount off = 0; off < memLen && ok; ) {
+        bool ok = (scanLen > 0 && scanLen <= static_cast<IOByteCount>(kExtMaxPages) * 4096u);
+        for (IOByteCount off = 0; off < scanLen && ok; ) {
             IOByteCount segLen = 0;
-            const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+            const addr64_t pa = scanMem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
             if (!pa || (pa & 0xfffu) || !segLen || pa >= (1ULL << 36) ||
-                (segLen < memLen - off && (segLen & 0xfffu))) {
+                (segLen < scanLen - off && (segLen & 0xfffu))) {
                 ok = false;
                 break;
             }
-            for (IOByteCount at = 0; at < segLen && off + at < memLen; at += 4096u) {
+            for (IOByteCount at = 0; at < segLen && off + at < scanLen; at += 4096u) {
                 if (count >= kExtMaxPages) { ok = false; break; }
                 pageList[count++] = pa + at;
             }
@@ -493,15 +550,27 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         }
         const uint32_t iova = ok ? native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), pageList, count) : 0u;
         if (!iova) {
-            memory->complete();
-            return -1;
+            if (compMem) {
+                compMem->complete();
+                OSSafeReleaseNULL(compMem);
+            } else {
+                memory->complete();
+            }
+            return ubwcActive ? -2 : -1;
         }
         surface->retain();
         memory->retain();
-        slot.surface  = surface;
-        slot.memory   = memory;
-        slot.iova     = iova;
-        slot.used     = directClock;
+        slot.surface       = surface;
+        slot.memory        = memory;
+        slot.compMem       = compMem;
+        slot.iova          = iova;
+        slot.used          = directClock;
+        slot.iosPa0        = iosPa0;
+        slot.ubwcActive    = ubwcActive;
+        slot.ubwcTotal     = uTotal;
+        slot.ubwcOffset    = uOff;
+        slot.ubwcPitch     = uPitch;
+        slot.ubwcFlagPitch = uFlag;
         slot.target = {pageList[0],pageList[count/2],pageList[count-1],iova,uint32_t(count)};
         slot.uncached = (&opd2404_pages_uncached != nullptr) && opd2404_pages_uncached(pageList, count);
         return pick;
@@ -524,7 +593,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         }
         if (modeCount == 0) {
             PadDpTiming cur{};
-            if (opd2404_dp_get_active_mode(&cur) && cur.hActive && cur.vActive) {
+            if (opd2404_dp_get_active_mode(&cur) && cur.hActive && cur.vActive &&
+                !(cur.hActive & 1u) && cur.hActive <= 3840 && cur.vActive <= 2160) {
                 modes[modeCount++] = cur;
             } else {
                 modes[modeCount++] = PadDpTiming{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
@@ -915,22 +985,37 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
 
         if (allowDirect) {
             const int slotIdx = mapDirectSlot(surface, memory);
+            if (slotIdx == -2) {
+                // UBWC surface cannot fall back to linear CPU copy without corrupting pixels.
+                finishTransfer(request);
+                return;
+            }
             if (slotIdx >= 0) {
                 DirectSlot &s = directSlots[slotIdx];
                 bool useUbwc = false;
-                uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
-                if (extIsBgra(fmt, planes) && s.target.first &&
-                    &opd2404_dpu_ubwc_scanout && __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) != 0 &&
-                    &opd2404_query_ubwc_surface &&
-                    opd2404_query_ubwc_surface(s.target.first, &uTotal, &uOff, &uPitch, &uFlag) &&
-                    uTotal > 0u && uTotal <= s.target.pages * 4096u && uPitch == srcStride) {
-                    useUbwc = true;
+                uint32_t scanStride = static_cast<uint32_t>(srcStride);
+                if (extIsBgra(fmt, planes) && s.ubwcActive &&
+                    &opd2404_dpu_ubwc_ready && opd2404_dpu_ubwc_ready() &&
+                    &opd2404_dpu_ubwc_scanout && __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) != 0) {
+                    const bool pitchOk = s.compMem ? (srcStride <= s.ubwcPitch) : (srcStride == s.ubwcPitch);
+                    if (pitchOk && s.ubwcTotal <= s.target.pages * 4096u &&
+                        pad_dpu::ubwcCovers(s.ubwcTotal, s.ubwcOffset, s.ubwcPitch, s.ubwcFlagPitch,
+                                            activeWidth, activeHeight)) {
+                        useUbwc = true;
+                        scanStride = s.ubwcPitch;
+                    }
                 }
-                // Clean D-cache for cached CPU-written surfaces so DPU DMA4 reads coherent pixels
+                if (s.ubwcActive && !useUbwc) {
+                    // Never scan a UBWC-compressed buffer (especially companion memory) as linear BGRA.
+                    finishTransfer(request);
+                    return;
+                }
+                // Clean D-cache for cached CPU-written surfaces so DPU DMA4/5 reads coherent pixels
                 if (!s.uncached) {
-                    IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+                    IOMemoryDescriptor *cleanMem = s.compMem ? s.compMem : memory;
+                    IOMemoryMap *view = cleanMem->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
                     if (view && view->getVirtualAddress()) {
-                        const uint64_t cleanBytes = useUbwc ? uTotal : (srcStride * activeHeight);
+                        const uint64_t cleanBytes = useUbwc ? s.ubwcTotal : (srcStride * activeHeight);
                         const unsigned n = static_cast<unsigned>(cleanBytes <= view->getLength() ? cleanBytes : view->getLength());
                         clean_dcache64(static_cast<addr64_t>(view->getVirtualAddress()), n, 0);
                     }
@@ -941,17 +1026,20 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                 latchRequest = request;
                 latchStart = mach_absolute_time();
                 latchFrameCount = opd2404_dp_dpu_frame_count();
-                opd2404_dp_dpu_flip_ex(s.iova, static_cast<uint32_t>(srcStride), activeWidth, activeHeight,
-                                       false, fmt, srcTr, useUbwc, uOff, uFlag, dstTr, flip);
+                opd2404_dp_dpu_flip_ex(s.iova, scanStride, activeWidth, activeHeight,
+                                       false, fmt, srcTr, useUbwc,
+                                       useUbwc ? s.ubwcOffset : 0u, useUbwc ? s.ubwcFlagPitch : 0u,
+                                       dstTr, flip);
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                 if (latchTimer) latchTimer->setTimeoutUS(2000);
                 return;
             }
         }
 
-        // Fallback path (RGhA half-float conversion or direct slot unavailable -> scratch slot 11)
-        if (ensureScratch(activeWidth, activeHeight)) {
-            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+        // Fallback path (RGhA half-float conversion or direct slot unavailable -> scratch slot 11).
+        // Do not copy 10-bit 'l10r' into a BGRA scratch buffer unless hardware wide scanout decodes it.
+        if ((!isTen || extWideDirectEnabled()) && ensureScratch(activeWidth, activeHeight)) {
+            IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapDefaultCache);
             if (view && view->getVirtualAddress() && view->getLength() >= allocBytes) {
                 flush_dcache64(static_cast<addr64_t>(view->getVirtualAddress()),
                                static_cast<unsigned>(view->getLength()), 0);
@@ -981,7 +1069,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                     latchStart = mach_absolute_time();
                     latchFrameCount = opd2404_dp_dpu_frame_count();
                     opd2404_dp_dpu_flip_ex(scratchIova, scratchStride, activeWidth, activeHeight,
-                                           false, 0u, 0u, false, 0u, 0u, dstTr, flip);
+                                           false, isTen ? fmt : 0u, isTen ? srcTr : 0u,
+                                           false, 0u, 0u, dstTr, flip);
                     __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                     OSSafeReleaseNULL(view);
                     if (latchTimer) latchTimer->setTimeoutUS(2000);
@@ -1355,10 +1444,13 @@ public:
             transferred = false;
             opd2404_dp_dpu_stop();
             releaseDirectSlots();
-            if (ensureScratch(activeWidth, activeHeight)) {
-                opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride);
-            } else {
-                opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
+            const bool started = ensureScratch(activeWidth, activeHeight)
+                ? opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride)
+                : opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
+            if (!started) {
+                IOLog("PadExternalDisplay: mode switch FAILED -> %ux%u@%uHz (timingID=%u)\n",
+                      activeWidth, activeHeight, vsyncHz, activeTimingID);
+                return kIOReturnNotReady;
             }
             announcePowered(true);
             armFallbackVsync();
@@ -1411,12 +1503,16 @@ public:
                     const uint32_t fmt = native_legacy_surface_format(surface);
                     const uint32_t planes = native_legacy_surface_planes(surface);
                     const uint64_t stride = extSurfaceStride(surface);
+                    const uint64_t allocBytes = native_legacy_surface_allocation(surface);
+                    const uint64_t minRowBytes = static_cast<uint64_t>(width) * (extIsHalf(fmt, planes) ? 8u : 4u);
                     if (native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
                         (extIsBgra(fmt, planes) || extIsTen(fmt, planes) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
+                        stride >= minRowBytes && stride <= 0xffffu && (stride & 3u) == 0u &&
+                        stride * height <= allocBytes && stride * height <= memory->getLength() &&
                         native_legacy_surface_bounds(width, height, stride,
-                                                     native_legacy_surface_allocation(surface),
+                                                     allocBytes,
                                                      memory->getLength())) {
                         reason = 0;
                         accepted = true;
