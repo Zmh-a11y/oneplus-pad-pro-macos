@@ -404,8 +404,14 @@ _WIN_USB_DEVICE_RE = re.compile(r"VID_(?:1D6B&PID_0104|18D1&PID_D001)(?:&MI_\w+)
 
 def discover_posix_ports(serial=None):
     if sys.platform == "darwin":
-        tree = plistlib.loads(subprocess.check_output(["ioreg", "-a", "-p", "IOService"]))
-        roots = [tree] if isinstance(tree, dict) else (tree if isinstance(tree, list) else [])
+        def _query_ioreg(cmd):
+            try:
+                raw = subprocess.check_output(cmd)
+                tree = plistlib.loads(raw)
+            except Exception:
+                return []
+            return [tree] if isinstance(tree, dict) else (tree if isinstance(tree, list) else [])
+
         def walk(node, identity=None, vid=None, pid=None):
             if not isinstance(node, dict):
                 return
@@ -417,7 +423,19 @@ def discover_posix_ports(serial=None):
                 yield name, identity, vid, pid
             for child in (node.get("IORegistryEntryChildren") or []):
                 yield from walk(child, identity, vid, pid)
-        entries = [row for root in roots for row in walk(root)]
+
+        # macOS 需加 -l 才能列出 IOUSBHostDevice 的完整属性字典；无命中时回退全树兼容旧环境与测试桩。
+        entries = [
+            row
+            for root in _query_ioreg(["ioreg", "-a", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"])
+            for row in walk(root)
+        ]
+        if not entries:
+            entries = [
+                row
+                for root in _query_ioreg(["ioreg", "-a", "-p", "IOService"])
+                for row in walk(root)
+            ]
         exact = sorted({name for name, ident, _, _ in entries if not serial or ident == serial})
         if not serial:
             dev_glob = sorted(str(p) for p in Path("/dev").glob("cu.usbmodem*"))

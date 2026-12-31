@@ -23,6 +23,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2297,10 +2298,28 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
     if (config_.externalCdpHttp.empty()) {
         if (access(config_.chromeBin.c_str(), X_OK) != 0) {
             std::lock_guard<std::mutex> lk(stateMu_);
-            snapshot_.error = "Chrome not installed at " + config_.chromeBin;
+            snapshot_.error = "Chrome not installed at " + config_.chromeBin +
+                              " (请安装 Google Chrome 至 /Applications/Google Chrome.app)";
             snapshot_.updatedAt = wallSec();
             return false;
         }
+        auto clearQuarantine = [&](const std::string &path) -> bool {
+            if (path.empty()) return false;
+            if (getxattr(path.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) < 0)
+                return false;
+            if (removexattr(path.c_str(), "com.apple.quarantine", XATTR_NOFOLLOW) == 0) {
+                logLine("cleared com.apple.quarantine on " + path);
+                return true;
+            }
+            return false;
+        };
+        auto deriveChromeAppRoot = [](const std::string &binPath) -> std::string {
+            const size_t pos = binPath.find(".app/");
+            return pos == std::string::npos ? std::string() : binPath.substr(0, pos + 4);
+        };
+        const std::string chromeAppRoot = deriveChromeAppRoot(config_.chromeBin);
+        (void)clearQuarantine(config_.chromeBin);
+        (void)clearQuarantine(chromeAppRoot);
         seedProfileFromWebApp(profileDir_, config_.webappDir);
         mkdirsRecursive(profileDir_, 0700);
         reapStaleProfileChrome();
@@ -2317,7 +2336,19 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
             buildConsolidatedChromeArgs(config_.chromeBin, profileDir_, port, loginWindow, config_.loginUrl);
         pid_t pid = spawnDetachedGroup(args);
         if (pid <= 0) {
-            setError("Failed to spawn Chrome");
+            // 若 Chrome 仍带有隔离属性导致首次拦截，再尝试清除隔离属性后重试一次。
+            if (clearQuarantine(chromeAppRoot) || clearQuarantine(config_.chromeBin)) {
+                pid = spawnDetachedGroup(args);
+            }
+        }
+        if (pid <= 0) {
+            const bool quarantined =
+                getxattr(config_.chromeBin.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0 ||
+                (!chromeAppRoot.empty() &&
+                 getxattr(chromeAppRoot.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0);
+            setError(quarantined
+                         ? "Failed to spawn Chrome (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"/Applications/Google Chrome.app\")"
+                         : "Failed to spawn Chrome (请确认 Google Chrome 可正常启动)");
             noteLaunchFailure();
             return false;
         }

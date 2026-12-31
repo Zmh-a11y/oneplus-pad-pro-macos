@@ -268,6 +268,10 @@ def make_board_userland(root):
     supplicant = make_supplicant(root / "addon")
     gpu_cdhash = make_gpu_bundle(root / "addon")
     baa_hashes = make_baa_compat_libs(root / "addon")
+    diag_bin = root / "addon" / build_pad_companion.DIAG_BIN
+    diag_bin.parent.mkdir(parents=True, exist_ok=True)
+    diag_bin.write_bytes(b"#!/bin/sh\necho ok\n")
+    diag_bin.chmod(0o755)
     modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
     hashes = [signed_package(module, root / name)
               for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]

@@ -212,6 +212,22 @@ inline bool combineAffine(const AffineMatrix &a, const AffineMatrix &b, AffineMa
     }
     return validAffine(out);
 }
+// macOS 27.3（26C62）IOMFB/CoreBrightness 通过不同位置槽位（含 loc=9 夜览矩阵）下发显示矩阵。
+// 按槽位序号升序组合全部活跃槽位，生成合并后的基础显示仿射矩阵。
+constexpr unsigned kMaxColorMatrixLocations = 16u;
+inline bool composeColorMatrixSlots(const AffineMatrix *slots, uint32_t activeMask, AffineMatrix &out) {
+    out = unityAffine;
+    if (!slots) return false;
+    uint32_t mask = activeMask & ((1u << kMaxColorMatrixLocations) - 1u);
+    while (mask) {
+        const unsigned loc = static_cast<unsigned>(__builtin_ctz(mask));
+        mask &= mask - 1u;
+        AffineMatrix next{};
+        if (!combineAffine(slots[loc], out, next)) return false;
+        out = next;
+    }
+    return true;
+}
 // Decode Apple 26C62 IOMobileFramebufferLegacy layer transform (request + 0x268 + l*4)
 // into SM8650 SSPP flip bits (bit 0 = FLIP_LR, bit 1 = FLIP_UD).
 // Empirically verified via live WindowServer CATransform3D on OPD2404:

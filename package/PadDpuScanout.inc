@@ -400,7 +400,11 @@ void padSyncValidatedState() {
 static bool padDetachEnabled() {
     unsigned enabled = 1;
     PE_parse_boot_argn("opd2404-dpu-detach", &enabled, sizeof(enabled));
-    return enabled != 0;
+    if (enabled == 0) return false;
+    if (&opd2404_dpu_two_layer &&
+        __atomic_load_n(&opd2404_dpu_two_layer, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    return true;
 }
 
 bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t dispW, uint32_t dispH,
@@ -509,6 +513,10 @@ bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t dispW, ui
     }
     if (!padPlanRoute(plan) || (plan.blank && !(updated & known))) {
         if (outReason) *outReason = 3;
+        return false;
+    }
+    if (!detach && (plan.activeMask & ~1u)) {
+        if (outReason) *outReason = 2;
         return false;
     }
     if (outPlan) *outPlan = plan;
@@ -2009,6 +2017,7 @@ static IOReturn padHzAction(OSObject *owner, void *arg0, void *operation, void *
     if (uintptr_t(operation)==PadSetGamut) return self->padSetGamut(reqHz);
     if (uintptr_t(operation)==PadReleaseDma45) return self->padReleaseDma45();
     if (uintptr_t(operation)==PadSetDim) return self->padSetDim(reqHz);
+    if (uintptr_t(operation)==PadSyncNightShift) return self->padSyncNightShift();
     if (uintptr_t(operation)==PadEndCapture) {
         self->padWbClosing=true;
         self->padWaitForCapture();
@@ -2086,6 +2095,9 @@ bool padInitialize() {
     padInitVblank(loop);
     padReadDscHandoff();
     padInitPanelMonitor(loop);
+    if (padColor && !padBlanked && &opd2404_night_shift_kelvin &&
+        __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) != 0)
+        (void)padSyncNightShift();
     auto *stats = OSSerializer::forTarget(nullptr, padSerializeScanout);
     if (stats) {
         setProperty("CaihongScanout", stats);
@@ -3009,6 +3021,11 @@ void padProgramLayerState(const bool *active, const uint32_t *addr, const unsign
     padVigWasOnTop = vigTop;
     padVigWasUbwc = vigUbwc;
     padDmaWasUbwc = dmaUbwc;
+    if (simpleFull) {
+        const uint32_t f0 = fmt ? fmt[0] : 0u;
+        const uint8_t t0 = tr ? tr[0] : 0u;
+        padVigWasExtFmt = (f0 == 0x6c313072u || f0 == 0x52476841u || t0 != 0u);
+    }
     if (route.borrowed) padDpuCount(padDpuPerf.rmBorrows);
     if (route.usesDma45) padDpuCount(padDpuPerf.rmDma45);
     if (route.usesMr) padDpuCount(padDpuPerf.rmMultiRect);
@@ -3587,7 +3604,8 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         finishTransfer(request, true);
         return true;
     }
-    const bool cursorOnly = !(route.activeMask & ~3u) && !padCurActive[2] && !padCurActive[3] &&
+    const bool cursorOnly = !padPending && !padChangingMode && !padBlanked &&
+                            !(route.activeMask & ~3u) && !padCurActive[2] && !padCurActive[3] &&
                             !video[0].enabled() && !video[1].enabled() &&
                             !plan.layers[0].updated && active[0] && slots[0] >= 0 && slots[0] == shownSlot &&
                             (active[1] ? (padShownSlot1 >= 0 && slots[1] == padShownSlot1)

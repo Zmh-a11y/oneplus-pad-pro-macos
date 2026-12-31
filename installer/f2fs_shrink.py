@@ -17,6 +17,10 @@ F2FS_SUPER_OFFSET = 1024
 F2FS_SUPER_BACKUP_OFFSET = 4096 + 1024
 F2FS_BLOCK_SIZE = 4096
 RAW_SUPER_HEAD_BYTES = 8192
+# ColorOS 17（Android 17 / 内核 6.1.157）重启会递增 F2FS 超级块中 0xeca 处的单字节计数，
+# 在 AES-XTS 加密卷上表现为两个 4 KiB 副本中各 16 字节密文块漂移（0xec0..0xecf 与 0x1ec0..0x1ecf）；
+# 屏蔽该 32 字节易变区后，其余 8160/8192 字节仍保持逐字节严格 SHA-256 绑定。
+RAW_SUPER_VOLATILE_SLICES = ((0xEC0, 0xED0), (0x1EC0, 0x1ED0))
 PRE_SHRUNK_CMDLINE_KEY = "pad.f2fs_shrunk"
 CMDLINE_PATH = Path("/proc/cmdline")
 ALIGN_8M = 8 << 20
@@ -199,15 +203,29 @@ def parse_pre_shrunk_cmdline(text: str) -> tuple[int, int, str] | None:
     return int(match[1]), int(match[2]), match[3]
 
 
-def read_raw_super_head_sha256(device_path) -> str:
+def mask_raw_super_head(raw: bytes) -> bytes:
+    if len(raw) != RAW_SUPER_HEAD_BYTES:
+        raise F2fsShrinkError("加密数据分区的超级块读取不完整")
+    buf = bytearray(raw)
+    for start, stop in RAW_SUPER_VOLATILE_SLICES:
+        buf[start:stop] = b"\x00" * (stop - start)
+    return bytes(buf)
+
+
+def digest_raw_super_head(raw: bytes, *, mask_volatile: bool = True) -> str:
+    if len(raw) != RAW_SUPER_HEAD_BYTES:
+        raise F2fsShrinkError("加密数据分区的超级块读取不完整")
+    payload = mask_raw_super_head(raw) if mask_volatile else raw
+    return hashlib.sha256(payload).hexdigest()
+
+
+def read_raw_super_head_sha256(device_path, *, mask_volatile: bool = True) -> str:
     try:
         with Path(device_path).open("rb") as stream:
             raw = stream.read(RAW_SUPER_HEAD_BYTES)
     except OSError as exc:
         raise F2fsShrinkError("无法读取加密数据分区的超级块") from exc
-    if len(raw) != RAW_SUPER_HEAD_BYTES:
-        raise F2fsShrinkError("加密数据分区的超级块读取不完整")
-    return hashlib.sha256(raw).hexdigest()
+    return digest_raw_super_head(raw, mask_volatile=mask_volatile)
 
 
 def verify_pre_shrunk_volume(device_path, token, *, partition_bytes: int | None = None) -> F2fsVolumeInfo:
@@ -219,7 +237,10 @@ def verify_pre_shrunk_volume(device_path, token, *, partition_bytes: int | None 
     if not isinstance(token, tuple) or len(token) != 3:
         raise F2fsShrinkError("预缩容凭证格式无效")
     size, used, expected = token
-    if read_raw_super_head_sha256(device_path) != expected:
+    # 兼容新屏蔽摘要（抗 ColorOS 17 重启 32 字节漂移）与旧版未屏蔽摘要。
+    masked_digest = read_raw_super_head_sha256(device_path, mask_volatile=True)
+    legacy_digest = read_raw_super_head_sha256(device_path, mask_volatile=False)
+    if expected not in (masked_digest, legacy_digest):
         raise F2fsShrinkError("加密数据分区的预缩容校验指纹不匹配或已失效，请重新运行预缩容引导")
     actual_size = partition_bytes
     if actual_size is None:

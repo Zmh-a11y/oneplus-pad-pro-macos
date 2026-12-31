@@ -1352,6 +1352,7 @@ def _prompt_partition_allocation(args, plan: dict, budget: dict | None, *, promp
         high = budget["max_android_gib"] if budget else None
         default_val = budget["auto_android_gib"] if budget else 128
         range_tip = f"{low} ~ {high}" if high is not None else f">= {low}"
+        print("提示：ColorOS 存储设置会按十进制容量档位进位显示（如设为 128 GiB 约 137.4 GB 会显示 256 GB 档位；若希望显示 128 GB 可设为 110 ~ 118 GiB）。")
         while True:
             raw = prompt_fn(f"请输入分配给 Android 数据分区的容量（整数 GiB，范围 {range_tip}）[{default_val}]: ").strip().lower()
             if raw in ("q", "quit"):
@@ -2169,7 +2170,7 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
     lower = blocks if blocks is not None else sb["block_count"]
     if not used <= size <= target or shrunk > target or not lower <= new_sb["block_count"] <= sb["block_count"]:
         raise ValueError("在线缩容后的 F2FS 容量与目标不符")
-    digest = hashlib.sha256(read(raw, head_blocks)).hexdigest()
+    digest = f2fs_shrink.digest_raw_super_head(read(raw, head_blocks))
     token = f2fs_shrink.format_pre_shrunk_token(shrunk, used, digest)
     if blocks is not None:
         checkpoint_stage("volume_verified")

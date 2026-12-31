@@ -4,6 +4,8 @@
 struct PadColor {
     pad_dpu::Gamma table;
     pad_dpu::AffineMatrix base, swap, applied;
+    pad_dpu::AffineMatrix baseSlots[pad_dpu::kMaxColorMatrixLocations];
+    uint32_t baseActiveMask;
     uint32_t originalPcc[4][34], originalGc[4], originalPa[4];
     uint32_t location;
     uint32_t colorId;
@@ -36,6 +38,9 @@ bool padPrepareColor() {
         if (!padColor) return false;
         pad_dpu::linearGamma(padColor->table);
         padColor->base = padColor->swap = padColor->applied = pad_dpu::unityAffine;
+        for (unsigned i = 0; i < pad_dpu::kMaxColorMatrixLocations; ++i)
+            padColor->baseSlots[i] = pad_dpu::unityAffine;
+        padColor->baseActiveMask = 0u;
         padColor->colorId = padActiveColorID;
         if (padQdcmAvailable && padActiveColorID >= kDisplayColorID + 4u)
             padColor->igcMode = padColor->gamutMode = 4u;
@@ -469,6 +474,10 @@ bool padRestoreColor(bool handoff=false) {
     if (ok) {
         s.dirty = false;
         s.lastAppliedNightShiftKelvin = -1;
+        if (!handoff && &opd2404_night_shift_kelvin) {
+            const IOReturn nsRc = padSyncNightShift();
+            if (nsRc != kIOReturnSuccess && nsRc != kIOReturnNotReady) ok = false;
+        }
     }
     return ok;
 }
@@ -479,6 +488,60 @@ struct PadColorRequest {
     void *output;
     uint32_t location, function;
 };
+IOReturn padCommitColorMatrix(const pad_dpu::AffineMatrix &swapM,
+                              const pad_dpu::AffineMatrix &baseM,
+                              int nsKelvin, bool recordDiagProduct) {
+    auto &s = *padColor;
+    const bool nsChanged = (s.lastAppliedNightShiftKelvin != nsKelvin);
+    pad_dpu::AffineMatrix product{};
+    if (!pad_dpu::combineAffine(swapM, baseM, product)) {
+        ++padColorDiag.denied;
+        return kIOReturnUnsupported;
+    }
+    if (nsKelvin != 0) {
+        const PadNightShiftGain ns = opd2404_night_shift_compute(nsKelvin);
+        if (ns.active) {
+            const uint32_t gains[3] = { ns.r_q12, ns.g_q12, ns.b_q12 };
+            for (unsigned row = 0; row < 3u; ++row) {
+                for (unsigned col = 0; col < 3u; ++col) {
+                    const unsigned idx = row * 3u + col;
+                    product.m.q[idx] = static_cast<int64_t>(
+                        (static_cast<__int128>(product.m.q[idx]) * static_cast<__int128>(gains[row])) /
+                        static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
+                }
+                product.offset[row] = static_cast<int64_t>(
+                    (static_cast<__int128>(product.offset[row]) * static_cast<__int128>(gains[row])) /
+                    static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
+            }
+        }
+    }
+    const bool use = !pad_dpu::isUnityAffine(product);
+    if (s.dirty || nsChanged || memcmp(&product, &s.applied, sizeof(product))) {
+        const auto rc = padColorApply(16u, nullptr, &product, false, use);
+        if (rc != kIOReturnSuccess) return rc;
+    }
+    s.applied = product;
+    s.lastAppliedNightShiftKelvin = nsKelvin;
+    s.pcc = use;
+    if (recordDiagProduct) {
+        padColorDiag.last[0] = padColorDiag.last[1] = padColorDiag.last[2] = 0;
+        memcpy(padColorDiag.last + 3, product.m.q, sizeof(product.m.q));
+        memcpy(padColorDiag.last + 12, product.offset, sizeof(product.offset));
+    }
+    return kIOReturnSuccess;
+}
+IOReturn padSyncNightShift() {
+    if (!padColor || !primary) return kIOReturnNotReady;
+    auto &s = *padColor;
+    const int nsKelvin = (&opd2404_night_shift_kelvin != nullptr)
+        ? __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) : 0;
+    const bool nsChanged = (s.lastAppliedNightShiftKelvin != nsKelvin);
+    if (!s.dirty && !nsChanged) return kIOReturnSuccess;
+    const IOReturn rc = padCommitColorMatrix(s.swap, s.base, nsKelvin, true);
+    if (rc == kIOReturnSuccess && !padColorDiag.matrices && nsKelvin != 0)
+        ++padColorDiag.matrices;
+    return rc;
+}
 IOReturn padColorChange(const PadColorRequest &req) {
     if (!padColor || !primary) return kIOReturnNotReady;
     auto &s=*padColor;
@@ -486,8 +549,8 @@ IOReturn padColorChange(const PadColorRequest &req) {
         if (!req.output) return kIOReturnBadArgument;
         if (req.op == PadReadGC) memcpy(req.output,&s.table,sizeof(s.table));
         else {
-            if (req.location != s.location) return kIOReturnUnsupported;
-            memcpy(req.output,&s.base.m,sizeof(s.base.m));
+            if (req.location >= pad_dpu::kMaxColorMatrixLocations) return kIOReturnUnsupported;
+            memcpy(req.output,&s.baseSlots[req.location].m,sizeof(s.baseSlots[req.location].m));
         }
         return kIOReturnSuccess;
     }
@@ -512,7 +575,8 @@ IOReturn padColorChange(const PadColorRequest &req) {
     ++padColorDiag.matrices;
     padColorDiag.loc=req.location;
     padColorDiag.func=req.function;
-    if ((!swap && !req.input) || req.location>3 || req.function>3) return kIOReturnBadArgument;
+    if ((!swap && !req.input) || req.location>=pad_dpu::kMaxColorMatrixLocations || req.function>3u)
+        return kIOReturnBadArgument;
     pad_dpu::AffineMatrix m = pad_dpu::unityAffine;
     if (req.input) {
         if (swap) {
@@ -528,44 +592,46 @@ IOReturn padColorChange(const PadColorRequest &req) {
         } else {
             memcpy(&m.m,req.input,sizeof(m.m));
             m.offset[0] = m.offset[1] = m.offset[2] = 0;
+            if (!pad_dpu::validMatrix(m.m)) {
+                ++padColorDiag.denied;
+                return kIOReturnUnsupported;
+            }
         }
     }
     const int nsKelvin = (&opd2404_night_shift_kelvin != nullptr)
         ? __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) : 0;
     const bool nsChanged = (s.lastAppliedNightShiftKelvin != nsKelvin);
     if (!s.dirty && !nsChanged && swap && !memcmp(&s.swap,&m,sizeof(m))) return kIOReturnSuccess;
-    pad_dpu::AffineMatrix product{};
-    if (!pad_dpu::combineAffine(swap ? m : s.swap, swap ? s.base : m, product)) {
-        ++padColorDiag.denied;
-        return kIOReturnUnsupported;
-    }
-    if (nsKelvin != 0) {
-        const PadNightShiftGain ns = opd2404_night_shift_compute(nsKelvin);
-        if (ns.active) {
-            const uint32_t gains[3] = { ns.r_q12, ns.g_q12, ns.b_q12 };
-            for (unsigned row = 0; row < 3u; ++row) {
-                for (unsigned col = 0; col < 3u; ++col) {
-                    const unsigned idx = row * 3u + col;
-                    product.m.q[idx] = static_cast<int64_t>(
-                        (static_cast<__int128>(product.m.q[idx]) * static_cast<__int128>(gains[row])) /
-                        static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
-                }
-                product.offset[row] = static_cast<int64_t>(
-                    (static_cast<__int128>(product.offset[row]) * static_cast<__int128>(gains[row])) /
-                    static_cast<__int128>(OPD2404_NIGHT_SHIFT_Q12_ONE));
-            }
+    pad_dpu::AffineMatrix nextBase = s.base;
+    uint32_t nextBaseMask = s.baseActiveMask;
+    if (!swap) {
+        const bool slotIsUnity = pad_dpu::isUnityAffine(m);
+        if (slotIsUnity) nextBaseMask &= ~(1u << req.location);
+        else nextBaseMask |= (1u << req.location);
+        if (!s.dirty && !nsChanged && nextBaseMask == s.baseActiveMask &&
+            !memcmp(&s.baseSlots[req.location], &m, sizeof(m))) {
+            s.location = req.location;
+            return kIOReturnSuccess;
+        }
+        pad_dpu::AffineMatrix savedSlot = s.baseSlots[req.location];
+        s.baseSlots[req.location] = m;
+        const bool composedOk = pad_dpu::composeColorMatrixSlots(s.baseSlots, nextBaseMask, nextBase);
+        s.baseSlots[req.location] = savedSlot;
+        if (!composedOk) {
+            ++padColorDiag.denied;
+            return kIOReturnUnsupported;
         }
     }
-    const bool use = !pad_dpu::isUnityAffine(product);
-    if (s.dirty || nsChanged || memcmp(&product,&s.applied,sizeof(product))) {
-        const auto rc=padColorApply(16u,nullptr,&product,false,use);
-        if (rc!=kIOReturnSuccess) return rc;
+    const IOReturn rc = padCommitColorMatrix(swap ? m : s.swap, nextBase, nsKelvin, !swap || nsKelvin != 0);
+    if (rc != kIOReturnSuccess) return rc;
+    if (swap) {
+        s.swap = m;
+    } else {
+        s.baseSlots[req.location] = m;
+        s.baseActiveMask = nextBaseMask;
+        s.base = nextBase;
+        s.location = req.location;
     }
-    s.applied=product;
-    s.lastAppliedNightShiftKelvin = nsKelvin;
-    s.pcc=use;
-    if (swap) s.swap=m;
-    else { s.base=m; s.location=req.location; }
     return kIOReturnSuccess;
 }
 IOReturn padColorRequest(PadColorRequest req) {

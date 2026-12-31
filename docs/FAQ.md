@@ -48,6 +48,7 @@
 ### 1. 不清空原厂 Android 数据安装，需要准备多少剩余空间？
 - 启用保留原厂 Android 数据模式时，安装器会通过 **F2FS 在线无损缩容** 在不格式化的前提下从 `userdata` 末尾腾出空间划分给 macOS。
 - 若原有 Android 分区剩余空间不足以容纳 macOS 系统卷与基础工作区，电脑端引导脚本在只读预检阶段会自动提示空间不足，并提示清理 Android 文件后重试或改用清空重装模式，不会在空间不足时盲目动刀破坏分区表。
+- ColorOS 的存储空间展示会按十进制容量档位进位（例如为 Android 分配 `128 GiB` 约 137.4 GB 时会进位显示为 `256 GB` 档位）；若希望 Android 系统设置中显示为 `128 GB` 档位，可在自定义分区时设为 `110 ~ 118 GiB`。
 - 操作前仍强烈建议对平板内的照片、聊天记录与文档做好完整外部备份。
 
 ### 2. 电脑端线刷（`install-windows.bat` / `host-usb`）支持保留原厂数据吗？需要准备代理吗？
@@ -121,9 +122,17 @@ sudo /private/var/ngpu/bin/pad-torch off
 - 后台电源守护进程 `pad-powerd` 会监听 macOS 系统设置中的“低电量模式”开关：开启后自动将 Adreno 750 GPU 性能档位收紧至节能上限（同时保留屏幕动态刷新率，不破坏高刷体验），关闭低电量模式或进程退出时精准还原原始档位。
 - 当电量降至 `3%` 及以下且持续处于净放电状态（含接入弱充头但依然掉电超过 30 秒的场景），连续确认后会提前刷新磁盘缓存并触发系统保护性睡眠，避免直接耗尽硬掉电导致 APFS 文件系统损坏。
 
-### 7. Apple 账户登录与 App Store 下载应用有哪些注意事项？
+### 7. Apple 账户登录、App Store、Apple Music 与常见运行排障
 - **账户登录方式**：通过「Apple 账户密码 + 受信任设备或短信六位验证码」完成登录；由于设备缺少 Apple 安全芯片，暂不支持通行密钥（Passkey）弹窗与依赖安全芯片的高级数据保护。
 - **App Store 应用范围**：支持跨区搜索与安装原生 `arm64` 及通用架构 Mac 应用；仅限 iPhone/iPad 的移动应用及纯 Intel（`x86_64`）应用受平台与架构边界限制，不予展示或无法运行。
+- **Apple Music 在线播放**：在线流媒体播放依赖本机已安装的 Google Chrome（`/Applications/Google Chrome.app`）。首次下载安装 Chrome 后，请至少手动打开一次以解除 macOS 下载隔离，或执行 `xattr -dr com.apple.quarantine "/Applications/Google Chrome.app"`。
+- **网页或 Electron 应用悬停闪烁**：若在 Edge、Chrome 或 Electron 类应用中遇到悬停偶发闪屏，可在终端临时切换为全帧单层合成对比验证（即时生效，无需重启）：
+  ```sh
+  sudo sysctl -w hw.opd2404_dpu_two_layer=0
+  # 如需恢复多图层直出：
+  sudo sysctl -w hw.opd2404_dpu_two_layer=1
+  ```
+- **未登录 iCloud 时的系统同步后台日志**：未登录 Apple 账户时，macOS 自带的 `SafariBookmarksSyncAgent`、`AuthenticationServicesAgent` 等同步代理可能偶发重启日志，属于未鉴权环境下的系统常驻探测行为，不影响正常使用；如不需要 iCloud 同步，可在当前用户下按需暂停对应用户态代理（重启或 `launchctl enable` 可随时恢复）。
 
 ---
 

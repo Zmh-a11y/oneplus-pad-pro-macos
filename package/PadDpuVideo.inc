@@ -73,7 +73,7 @@ void padProgramVideo(unsigned i, uint32_t addr, const pad_dpu::Video &v) {
     padWrite(p+0x34, 0x201u);
     padWrite(p+0x38, (padOpModeSaved[i] & ~1u) | (1u<<31));
     padWrite(p+0x44, 0);
-    padWrite(p+0x48, padFetchCfgSaved[i]);
+    padWrite(p+0x48, padFetchCfgSaved[i] ? padFetchCfgSaved[i] : 0x000c0087u);
     const unsigned csc = p+0x1a04;
     const int16_t *c = pad_dpu::csc(v);
     for (unsigned j=0; j<9; j+=2) {

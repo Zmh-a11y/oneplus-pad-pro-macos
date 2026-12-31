@@ -48,6 +48,7 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 ### 1. How much free space is needed to keep existing Android data?
 - Host-assisted installation uses **online lossless F2FS shrinking** to carve space from the end of `userdata` without formatting.
 - If free space is insufficient for macOS volumes, the installer notifies you safely instead of forcing a broken partition layout. Always keep external backups of irreplaceable photos and files before repartitioning.
+- ColorOS rounds decimal storage tiers upward in Settings (for example, allocating `128 GiB` / ~137.4 GB reports as the `256 GB` tier). If you want ColorOS Settings to stay in the `128 GB` tier, choose `110–118 GiB` for Android.
 
 ### 2. Does Host-Assisted USB Bootstrap (`install-windows.bat` / `host-usb`) preserve Android data? Do I need a proxy?
 - **Host-Assisted Bootstrap (`install-windows.bat` / `pad_install.py bootstrap`)**: Currently the single supported flashing method. It preserves existing Android data by default via online F2FS shrink (requires Magisk / KernelSU / APatch root in booted Android) and lets your computer cache & push downloads over USB; if you prefer a fresh layout without keeping Android data, pass `-EraseAndroidData` (`--erase-userdata`).
@@ -96,9 +97,17 @@ Click the tablet icon in the top-right menu bar:
 - **Rear Torch CLI**: Read status without sudo (`/private/var/ngpu/bin/pad-torch status`), or control with `sudo /private/var/ngpu/bin/pad-torch on 60 30` / `off`. Closing the lid or entering sleep shuts the torch off automatically.
 - **Low Power Mode, Typing Palm Rejection & Critical Guard**: Enabling macOS Low Power Mode caps Adreno 750 GPU performance tier cleanly while preserving dynamic refresh rate; official magnetic keyboard typing automatically suppresses accidental trackpad contacts for 300 ms across both wired Pogo and Bluetooth modes (without blocking shortcuts, ongoing drags, or physical clicks); at `<= 3%` sustained net discharge, `pad-powerd` flushes filesystem caches and triggers protective sleep to prevent APFS corruption.
 
-### 5. What should I know about Apple Account sign-in and App Store downloads?
+### 5. Apple Account, App Store, Apple Music, and Runtime Troubleshooting
 - **Account sign-in**: Sign in with your Apple Account password plus a 6-digit trusted-device or SMS verification code. Because the tablet does not include an Apple Secure Enclave, Passkey prompts and Advanced Data Protection are not supported.
 - **App Store app availability**: Cross-region search and installation are supported for native `arm64` and Universal Mac apps. iPhone/iPad-only apps and Intel-only (`x86_64`) apps are not shown or cannot run due to platform and architecture limits.
+- **Apple Music streaming**: Online playback requires Google Chrome installed at `/Applications/Google Chrome.app`. Open Chrome manually once after installation to clear Gatekeeper quarantine, or run `xattr -dr com.apple.quarantine "/Applications/Google Chrome.app"`.
+- **Browser / Electron hover flicker**: If you encounter hover flicker in Edge, Chrome, or Electron apps, you can toggle full single-layer composition at runtime without rebooting:
+  ```sh
+  sudo sysctl -w hw.opd2404_dpu_two_layer=0
+  # Re-enable multi-layer direct scanout:
+  sudo sysctl -w hw.opd2404_dpu_two_layer=1
+  ```
+- **Sync agent crash logs when signed out of iCloud**: Without an active Apple Account, macOS user agents such as `SafariBookmarksSyncAgent` and `AuthenticationServicesAgent` may periodically log restarts. This is harmless; if you do not use iCloud sync, you can pause those user agents reversibly with `launchctl` and re-enable them anytime.
 
 ---
 

@@ -616,7 +616,7 @@ class OnlineBootstrapTests(TemporaryCase):
                 text = self.boot.read_bytes()[44:1580].split(b"\0", 1)[0].decode()
                 self.assertTrue(text.startswith("quiet pad.f2fs_shrunk="))
                 self.assertEqual(fs.parse_pre_shrunk_cmdline(text),
-                                 (minimum, 48 * GIB, hashlib.sha256(b"y" * 8192).hexdigest()))
+                                 (minimum, 48 * GIB, fs.digest_raw_super_head(b"y" * 8192)))
                 return subprocess.CompletedProcess(argv, 0, "", "")
             reply = {"current-slot": "b", "unlocked": "yes", "product": "OPD2404"}[argv[-1]]
             return subprocess.CompletedProcess(argv, 0, "", f"{argv[-1]}: {reply}")

@@ -221,7 +221,7 @@ struct Video {
 // 有界已映射 DMA 热缓冲池（仅缓存内核自有缓冲 b->cpu != nullptr，并在挂起或恢复时全量清空）
 constexpr unsigned kWarmPoolSlots = 24;
 constexpr uint64_t kWarmPoolMaxBytes = 256ULL << 20;
-constexpr uint64_t kWarmZeroMaxBytes = 2ULL << 20;
+constexpr uint64_t kWarmZeroMaxBytes = 4ULL << 20;
 struct WarmBufferEntry {
     QcomIrisBuffer buf;
     uint64_t stamp;
@@ -728,6 +728,7 @@ bool startPlatform()
             return false;
         }
         bzero(memory->getBytesNoCopy(), region);
+        cleanToPoc(memory->getBytesNoCopy(), region);
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
         if (rc) { memory->complete(); memory->release(); fail(StQueues, rc); return false; }
@@ -804,7 +805,10 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
         }
         IOLockUnlock(warmLock);
         if (hit.memory) {
-            if (bytes <= kWarmZeroMaxBytes && hit.cpu) bzero(hit.cpu, (size_t)bytes);
+            if (bytes <= kWarmZeroMaxBytes && hit.cpu) {
+                bzero(hit.cpu, (size_t)bytes);
+                cleanToPoc(hit.cpu, (size_t)bytes);
+            }
             *b = hit;
             return 0;
         }
@@ -816,6 +820,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     if (!memory) return -ENOMEM;
     if (memory->prepare() != kIOReturnSuccess) { memory->release(); return -ENOMEM; }
     bzero(memory->getBytesNoCopy(), (size_t)bytes);
+    cleanToPoc(memory->getBytesNoCopy(), (size_t)bytes);
     uint32_t iova = 0;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) { memory->complete(); memory->release(); return rc; }
