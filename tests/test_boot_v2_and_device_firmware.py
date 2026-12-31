@@ -235,6 +235,62 @@ class BootV2Tests(unittest.TestCase):
         self.assertEqual(builder.extract_ramdisk_file(only_files, "run/upstream-ath12k/fw_m3"), b"M3_DATA")
         self.assertEqual(builder._read_v2_cmdline(only_files.read_bytes()[:4096]), long_base)
 
+    def test_v2_cmdline_splits_on_space_and_nul_terminates_fields(self):
+        # 复现实机在电量达到 100% 时 512 字节边界恰好落在 pad.charging=1 内部的场景
+        prefix = " ".join(f"arg{i:02d}=val{i:02d}" for i in range(36))
+        pad_len = 512 - len("pad.charging=") - len(prefix) - 2
+        self.assertGreater(pad_len, 4)
+        cmdline = (
+            f"{prefix} {'x' * pad_len} pad.charging=1 pad.battery_percent=100 "
+            "pad.host_usb=1 pad.source_model=OPD2404"
+        )
+        # 确认原切片位置 512 正好切在 pad.charging= 与 1 之间
+        self.assertTrue(cmdline[:512].endswith("pad.charging="))
+        self.assertTrue(cmdline[512:].startswith("1 "))
+
+        header = bytearray(builder.PAGE)
+        builder._write_v2_cmdline(header, cmdline)
+
+        # boot_img_hdr_v2 的 cmdline[512] 和 extra_cmdline[1024] 都必须以 NUL 结尾
+        self.assertEqual(header[64 + 511], 0)
+        self.assertEqual(header[608 + 1023], 0)
+        part1 = bytes(header[64:576]).split(b"\0", 1)[0]
+        part2 = bytes(header[608:1632]).split(b"\0", 1)[0]
+        self.assertTrue(part1.endswith(b" "))
+        self.assertTrue(part2.startswith(b"pad.charging=1 "))
+        self.assertEqual(builder._read_v2_cmdline(header), cmdline)
+
+        # 无论 ABL 直连还是在两段之间补空格，pad.* 键值都必须保持完整
+        for joined in ((part1 + part2).decode("ascii"), (part1 + b" " + part2).decode("ascii")):
+            tokens = joined.split()
+            self.assertIn("pad.charging=1", tokens)
+            self.assertIn("pad.battery_percent=100", tokens)
+            self.assertIn("pad.host_usb=1", tokens)
+            self.assertNotIn("pad.charging=", tokens)
+
+        # 正好 511 字节写入 cmdline 时保留末尾 NUL 且不占用 extra_cmdline
+        exact_511 = "a" * 511
+        header_511 = bytearray(builder.PAGE)
+        builder._write_v2_cmdline(header_511, exact_511)
+        self.assertEqual(header_511[64 + 511], 0)
+        self.assertEqual(header_511[608:1632], bytes(1024))
+        self.assertEqual(builder._read_v2_cmdline(header_511), exact_511)
+
+        # 单一超长无空格 token 仍应保证两段各自 NUL 结尾且无损回读
+        single_token = "k=" + "v" * 600
+        header_single = bytearray(builder.PAGE)
+        builder._write_v2_cmdline(header_single, single_token)
+        self.assertEqual(header_single[64 + 511], 0)
+        self.assertEqual(header_single[608 + 1023], 0)
+        self.assertEqual(builder._read_v2_cmdline(header_single), single_token)
+
+        # 按空格回退后若 extra_cmdline 超过 1023 字节必须明确报错，不得静默改写 header 长度
+        over_extra = ("a" * 450) + " " + ("b" * 1024)
+        header_over = bytearray(builder.PAGE)
+        with self.assertRaisesRegex(ValueError, "过长"):
+            builder._write_v2_cmdline(header_over, over_extra)
+        self.assertEqual(len(header_over), builder.PAGE)
+
 
 class DeviceFirmwareTests(unittest.TestCase):
     def setUp(self):

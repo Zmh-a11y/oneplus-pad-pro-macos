@@ -1969,6 +1969,10 @@ class TabletRuntime:
                 if expected or summary:
                     wifi = self.backup / "addon/firmware/ath12k/WCN7850/hw2.0"
                     files = {name: (wifi / name).read_bytes() for name in device_firmware.WIFI_FIRMWARE}
+                    for opt in device_firmware.OPTIONAL_WIFI_FIRMWARE:
+                        opt_path = wifi / opt
+                        if opt_path.is_file():
+                            files[opt] = opt_path.read_bytes()
                     addon = self.backup / "addon" / device_firmware.VPU_ADDON
                     vpu = addon.read_bytes() if addon.is_file() else None
                     if summary and device_firmware.firmware_digest(self.fw_blobs, files, vpu) != summary:

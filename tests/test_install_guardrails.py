@@ -266,3 +266,110 @@ class InstallGuardrails(unittest.TestCase):
             with self.assertRaises(ValueError):
                 device_firmware.verify_live_fdt_zap_compatibility(_make_fdt(nodes), zap)
         device_firmware.verify_live_fdt_zap_compatibility(_make_fdt(fixtures.zap_nodes()), zap)
+
+    def test_local_unlock_disk_verifies_optional_board2_in_firmware_and_wifi_digests(self):
+        from tests.test_touch_keyboard_and_live_update import _make_blob, _make_fake_board2
+
+        class FakeLocalDisk(tablet_setup.LocalDisk):
+            def __init__(self, mem):
+                self._mem = mem
+                self.gpt_progress = None
+                self.step_progress = None
+
+            def read_gpt(self):
+                return self._mem.read_gpt()
+
+            def partition_size(self, name):
+                if name == "metadata":
+                    return 64 * tablet_setup.MIB
+                return self._mem.partition_size(name)
+
+            def node(self, name):
+                return Path("/dev/mock-" + name)
+
+            def dump(self, name, path):
+                return self._mem.dump(name, path)
+
+            def read_partition(self, name):
+                return self._mem.read_partition(name)
+
+            def digest(self, name, size=None):
+                return self._mem.digest(name, size)
+
+            def require_recovery(self, **_kwargs):
+                return None
+
+            def preflight_boot_slot(self, _slot):
+                return None
+
+        blobs = {
+            "opd2404-nt36532-fw": fixtures.make_valid_nt36532_fw(seed=51),
+            "opd2404-a750-gmu-fw": fixtures.make_valid_gmu_fw(),
+            "opd2404-a750-sqe-fw": fixtures.make_valid_sqe_fw(),
+            "opd2404-a750-zap-fw": fixtures.make_valid_zap_fw(),
+        }
+        amss = _make_blob(b"guardrail-amss")
+        m3 = _make_blob(b"guardrail-m3")
+        bdf = _make_blob(b"guardrail-bdf")
+        regdb = _make_blob(b"guardrail-regdb")
+        board2 = _make_fake_board2(bdf, regdb)
+        board2_other = _make_fake_board2(_make_blob(b"guardrail-bdf-2"), regdb)
+        vpu = _make_blob(b"guardrail-vpu")
+
+        wifi_with_board2 = {
+            "amss.bin": amss,
+            "m3.bin": m3,
+            "board.bin": bdf,
+            "regdb.bin": regdb,
+            "board-2.bin": board2,
+        }
+        wifi_without_board2 = {k: v for k, v in wifi_with_board2.items() if k != "board-2.bin"}
+
+        def run_unlock(staged_wifi, expected_wifi):
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "run"
+                run_dir.mkdir()
+                mem = MemoryDevice()
+                mem.info["wifi_sha256"] = device_firmware.wifi_digest(expected_wifi)
+                mem.info["firmware_sha256"] = device_firmware.firmware_digest(blobs, expected_wifi, vpu)
+                runtime = tablet_setup.TabletRuntime()
+                runtime.disk = FakeLocalDisk(mem)
+                runtime.info = lambda **_kwargs: dict(mem.info)
+
+                def fake_verify_required(*, slot, labels_dir, linux_fw_dir):
+                    ath_dir = Path(linux_fw_dir) / "ath12k/WCN7850/hw2.0"
+                    ath_dir.mkdir(parents=True, exist_ok=True)
+                    for name, data in staged_wifi.items():
+                        (ath_dir / name).write_bytes(data)
+                    (Path(linux_fw_dir) / device_firmware.VPU_FILE).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(linux_fw_dir) / device_firmware.VPU_FILE).write_bytes(vpu)
+                    return dict(blobs)
+
+                real_read_bytes = Path.read_bytes
+
+                def fake_read_bytes(path_obj):
+                    if path_obj == Path("/sys/firmware/fdt"):
+                        return _make_fdt(fixtures.zap_nodes())
+                    return real_read_bytes(path_obj)
+
+                try:
+                    with (patch.object(tablet_setup, "RUN", run_dir),
+                          patch.object(tablet_setup, "LABELS", Path(tmp) / "labels"),
+                          patch.object(tablet_setup, "_run", return_value="1"),
+                          patch.object(device_firmware, "verify_required_firmware", side_effect=fake_verify_required),
+                          patch.object(Path, "read_bytes", autospec=True, side_effect=fake_read_bytes)):
+                        runtime.execute(
+                            "unlock-disk",
+                            dict(action="install", confirmed=True, erase_userdata=True,
+                                 serial=mem.info["serial"], version="0.6.70", android_gib=64),
+                        )
+                finally:
+                    runtime.close()
+
+        # 含可选 board-2.bin 时，平板侧校验摘要必须与主机在线检查一致
+        run_unlock(wifi_with_board2, wifi_with_board2)
+        # 不含 board-2.bin 时继续向后兼容
+        run_unlock(wifi_without_board2, wifi_without_board2)
+        # board-2.bin 内容与在线检查不一致时必须拒绝
+        with self.assertRaisesRegex(ValueError, "固件与在线检查记录不一致"):
+            run_unlock(wifi_with_board2 | {"board-2.bin": board2_other}, wifi_with_board2)
