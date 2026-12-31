@@ -12,6 +12,7 @@
  *   旋转生效后通过分布式通知 org.opd2404.rotated.didChange 通知 PadCompanion 与虚拟键盘。
  */
 #import <Foundation/Foundation.h>
+#import <AppKit/NSWorkspace.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -660,11 +661,31 @@ static void release_cover_watch(void) {
     }
 }
 
+// All timer and workspace events are serialized on the main run loop.
+static bool gPanelAsleep;
+static bool gParked;
+static uint64_t gWakeGraceUntil;
+// PadPowerButton.cpp can wake the panel directly. Bound missed-notification
+// recovery to one retry after the driver wakes, at 0.5 Hz while asleep.
+static const double kMissedWakeRetry = 2.0;
+
+static bool driver_says_asleep(void) {
+    int off = -1;
+    size_t n = sizeof off;
+    return sysctlbyname("hw.opd2404_display_sleep", &off, &n, NULL, 0) == 0 &&
+           n == sizeof off && off == 1;
+}
+
+static bool can_park(bool cgAsleep, uint64_t now, uint64_t graceUntil) {
+    return cgAsleep && now >= graceUntil && driver_says_asleep();
+}
+
 static void step_rotation_once(bool forceReadSensor) {
     if (gRotationInFlight) return;
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
-    if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
+    gPanelAsleep = disp && CGDisplayIsAsleep(disp);
+    if (!disp || gPanelAsleep || !session_is_on_console()) {
         /* 唤醒或切回本会话时，其他会话可能已经改写触控服务；同时重置低通滤波状态。 */
         gLastSyncedTouchDeg = -1;
         opd2404_accel_filter_init(&gAccelFilter);
@@ -971,13 +992,40 @@ int main(int argc, char **argv) {
         NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
                                                              repeats:YES
                                                                block:^(NSTimer * _Nonnull t) {
-            (void)t;
-            step_rotation_once(false);
+            @autoreleasepool {
+                // Park only after both CG and the board driver report sleep.
+                if (gParked && driver_says_asleep()) {
+                    t.fireDate = [NSDate dateWithTimeIntervalSinceNow:kMissedWakeRetry];
+                    return;
+                }
+                gParked = false;
+                step_rotation_once(false);
+                if (!gRotationInFlight &&
+                    can_park(gPanelAsleep, monotonic_ms(), gWakeGraceUntil)) {
+                    gParked = true;
+                    t.fireDate = [NSDate dateWithTimeIntervalSinceNow:kMissedWakeRetry];
+                }
+            }
         }];
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        void (^resume)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            gParked = false;
+            // A notification may precede CG and driver state changes.
+            // Keep the normal 100 ms cadence for 15 ticks before parking again.
+            gWakeGraceUntil = monotonic_ms() + 1500;
+            pollTimer.fireDate = [NSDate date];
+        };
+        id screenWake = [workspace addObserverForName:NSWorkspaceScreensDidWakeNotification
+                                               object:nil queue:NSOperationQueue.mainQueue usingBlock:resume];
+        id systemWake = [workspace addObserverForName:NSWorkspaceDidWakeNotification
+                                               object:nil queue:NSOperationQueue.mainQueue usingBlock:resume];
 
         step_rotation_once(true);
         CFRunLoopRun();
 
+        [workspace removeObserver:screenWake];
+        [workspace removeObserver:systemWake];
         [pollTimer invalidate];
         CGDisplayRemoveReconfigurationCallback(display_reconfig_cb, NULL);
         if (sigTerm) dispatch_source_cancel(sigTerm);
