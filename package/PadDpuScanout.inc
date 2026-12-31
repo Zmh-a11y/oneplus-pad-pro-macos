@@ -1812,6 +1812,11 @@ static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     const uint64_t idleNs = swapIdleNs < inputIdleNs ? swapIdleNs : inputIdleNs;
     unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
                                                      : (idleNs >= 2000000000ULL ? minHz : 0u);
+    // 前台 GPU 持续渲染时豁免 30 Hz 空闲降频，最低保持 60 Hz 避免无输入渲染动画掉帧。
+    if (target && target < 60u && &opd2404_gpu_busy_pct &&
+        __atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) >= 35u) {
+        target = 60u;
+    }
     if (target && target < minHz) {
         target = minHz;
     }
@@ -1872,7 +1877,12 @@ bool padColdBringup(bool pulseReset) {
     if (pulseReset) (void)padPulsePanelReset();
     if (!padSendDcs(padDcsOn)) return failCold(12u);
     if (padDsc && padDsc->verified && !padDscSendPps()) return failCold(13u);
-    if (!padSameDcs(mode->select, padPanelModes[0].select) && !padSendDcs(mode->select)) return failCold(14u);
+    bool rateFallback120 = false;
+    if (!padSameDcs(mode->select, padPanelModes[0].select) && !padSendDcs(mode->select)) {
+        // 唤醒切非默认刷新率被面板拒绝时，安全回退到 120 Hz 默认模式并如实上报真实刷新率。
+        mode = &padPanelModes[0];
+        rateFallback120 = true;
+    }
     if (padCabcMode && padProgramCabcDcs(padCabcMode) != kIOReturnSuccess) return failCold(14u);
     markCold(74u);
     // Program exact target-Hz DSI0/1 timings directly (DSI_TIMING_DB_MODE=0) BEFORE
@@ -1956,8 +1966,8 @@ bool padColdBringup(bool pulseReset) {
     padApplyBorderAndDim(padCurBg, padDimArgb, true);
     if (padDimArgb || (padCurBg & 0x00ffffffu)) padCommitCtlFlush(0x3c0u, true);
     (void)padRestoreColor();
-    if (vsyncHz != mode->hz) {
-        padUpdateRefresh(mode->hz, false);
+    if (rateFallback120 || vsyncHz != mode->hz) {
+        padUpdateRefresh(mode->hz, rateFallback120);
     }
     padPeriodEst = {};
     padLastHwVblankAbs = 0;

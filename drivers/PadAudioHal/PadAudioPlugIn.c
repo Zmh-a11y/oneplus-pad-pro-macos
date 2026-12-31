@@ -125,6 +125,7 @@ static int mapType(uint32_t type, void **out) {
 }
 
 static void syncSpeakerDspControls(void);
+static void loadPersistedSpeakerState(void);
 
 static int connectService(void) {
     if (gControl) return 0;
@@ -324,6 +325,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     (void)d;
     gHost = host;
     pthread_mutex_lock(&gLock);
+    loadPersistedSpeakerState();
     const int connected = connectService();
     if (!connected) {
         gDpAdvertised = gDpOut && (gControl->state & PadAudioDpAvailable);
@@ -430,6 +432,39 @@ static void syncSpeakerDspControls(void) {
     __atomic_store_n(&gDspCtl->in_mute, gInMute ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
+#define kPadSpeakerStateKey CFSTR("OPD2404SpeakerStateV1")
+
+static void loadPersistedSpeakerState(void) {
+    if (!gHost || !gHost->CopyFromStorage) return;
+    CFPropertyListRef raw = NULL;
+    if (gHost->CopyFromStorage(gHost, kPadSpeakerStateKey, &raw) != 0 || !raw) return;
+    if (CFGetTypeID(raw) == CFDataGetTypeID()) {
+        CFDataRef data = (CFDataRef)raw;
+        const CFIndex len = CFDataGetLength(data);
+        if (len == (CFIndex)PAD_AUDIO_STATE_BYTES) {
+            PadAudioPersistedState st;
+            if (pad_audio_state_decode(CFDataGetBytePtr(data), (uint32_t)len, &st)) {
+                gVolume = st.volume;
+                gVolumeL = st.volume_l;
+                gVolumeR = st.volume_r;
+                gMute = st.mute;
+            }
+        }
+    }
+    CFRelease(raw);
+}
+
+static void persistSpeakerState(void) {
+    if (!gHost || !gHost->WriteToStorage) return;
+    const PadAudioPersistedState st = { gVolume, gVolumeL, gVolumeR, gMute };
+    uint8_t buf[PAD_AUDIO_STATE_BYTES];
+    pad_audio_state_encode(&st, buf);
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)sizeof(buf));
+    if (!data) return;
+    (void)gHost->WriteToStorage(gHost, kPadSpeakerStateKey, data);
+    CFRelease(data);
+}
+
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
     if (!a || (size > 0 && !data)) return kAudioHardwareBadPropertySizeError;
     if (isVolObj(o) && size >= sizeof(Float32)) {
@@ -448,12 +483,15 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
                 diag->volume_sets += 1;
             }
             syncSpeakerDspControls();
+            persistSpeakerState();
         } else if (o == kVolumeL) {
             gVolumeL = v;
             syncSpeakerDspControls();
+            persistSpeakerState();
         } else if (o == kVolumeR) {
             gVolumeR = v;
             syncSpeakerDspControls();
+            persistSpeakerState();
         } else if (o == kInVolume) {
             gInVolume = v;
             syncSpeakerDspControls();
@@ -473,7 +511,7 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (isMuteObj(o) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
         const UInt32 m = (*(const UInt32 *)data) ? 1u : 0u;
-        if (o == kMute) { gMute = m; syncSpeakerDspControls(); }
+        if (o == kMute) { gMute = m; syncSpeakerDspControls(); persistSpeakerState(); }
         else if (o == kInMute) { gInMute = m; syncSpeakerDspControls(); }
         else if (o == kDpMute) gDpMute = m;
         else gHphMute = m;

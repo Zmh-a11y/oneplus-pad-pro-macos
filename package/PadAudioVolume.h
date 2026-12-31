@@ -156,6 +156,70 @@ static inline float pad_audio_vol_scalar_to_gain(float scalar) {
     if (scalar >= 1.0f) return 1.0f;
     return powf(10.0f, pad_audio_vol_scalar_to_db(scalar) / 20.0f);
 }
+
+/* 内置扬声器音量/静音持久化状态编解码（16 字节定长小端，含魔数、版本与异或校验） */
+#define PAD_AUDIO_STATE_MAGIC   0x50414456u /* 'PADV' */
+#define PAD_AUDIO_STATE_VERSION 1u
+#define PAD_AUDIO_STATE_BYTES   16u
+
+typedef struct {
+    float volume;
+    float volume_l;
+    float volume_r;
+    uint32_t mute;
+} PadAudioPersistedState;
+
+static inline uint16_t pad_audio_clamp_scalar_milli(float v) {
+    if (isnan(v)) return 1000u; /* NaN 回退安全默认 */
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 1000u;
+    return (uint16_t)(v * 1000.0f + 0.5f);
+}
+
+static inline void pad_audio_state_encode(const PadAudioPersistedState *st, uint8_t out[PAD_AUDIO_STATE_BYTES]) {
+    if (!st || !out) return;
+    const uint16_t vm = pad_audio_clamp_scalar_milli(st->volume);
+    const uint16_t vl = pad_audio_clamp_scalar_milli(st->volume_l);
+    const uint16_t vr = pad_audio_clamp_scalar_milli(st->volume_r);
+    const uint16_t flags = (st->mute ? 1u : 0u);
+    const uint32_t w0 = PAD_AUDIO_STATE_MAGIC;
+    const uint32_t w1 = ((uint32_t)PAD_AUDIO_STATE_VERSION) | ((uint32_t)flags << 16);
+    const uint32_t w2 = ((uint32_t)vm) | ((uint32_t)vl << 16);
+    const uint32_t w3 = ((uint32_t)vr) | (((w0 ^ w1 ^ w2 ^ (uint32_t)vr) & 0xffffu) << 16);
+    const uint32_t words[4] = { w0, w1, w2, w3 };
+    for (unsigned i = 0u; i < 4u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)(words[i] & 0xffu);
+        out[i * 4u + 1u] = (uint8_t)((words[i] >> 8) & 0xffu);
+        out[i * 4u + 2u] = (uint8_t)((words[i] >> 16) & 0xffu);
+        out[i * 4u + 3u] = (uint8_t)((words[i] >> 24) & 0xffu);
+    }
+}
+
+static inline bool pad_audio_state_decode(const uint8_t *buf, uint32_t len, PadAudioPersistedState *out) {
+    if (!buf || !out || len != PAD_AUDIO_STATE_BYTES) return false;
+    uint32_t words[4];
+    for (unsigned i = 0u; i < 4u; ++i) {
+        words[i] = ((uint32_t)buf[i * 4u + 0u]) |
+                   ((uint32_t)buf[i * 4u + 1u] << 8) |
+                   ((uint32_t)buf[i * 4u + 2u] << 16) |
+                   ((uint32_t)buf[i * 4u + 3u] << 24);
+    }
+    const uint32_t w0 = words[0], w1 = words[1], w2 = words[2], w3 = words[3];
+    if (w0 != PAD_AUDIO_STATE_MAGIC || (w1 & 0xffffu) != PAD_AUDIO_STATE_VERSION) return false;
+    const uint16_t flags = (uint16_t)(w1 >> 16);
+    if ((flags & ~1u) != 0u) return false;
+    const uint16_t vm = (uint16_t)(w2 & 0xffffu);
+    const uint16_t vl = (uint16_t)(w2 >> 16);
+    const uint16_t vr = (uint16_t)(w3 & 0xffffu);
+    const uint16_t chk = (uint16_t)(w3 >> 16);
+    const uint16_t expect = (uint16_t)((w0 ^ w1 ^ w2 ^ (uint32_t)vr) & 0xffffu);
+    if (chk != expect || vm > 1000u || vl > 1000u || vr > 1000u) return false;
+    out->volume = (float)vm / 1000.0f;
+    out->volume_l = (float)vl / 1000.0f;
+    out->volume_r = (float)vr / 1000.0f;
+    out->mute = (flags & 1u) ? 1u : 0u;
+    return true;
+}
 #endif /* !KERNEL && !XNU_KERNEL_PRIVATE */
 
 #ifdef __cplusplus

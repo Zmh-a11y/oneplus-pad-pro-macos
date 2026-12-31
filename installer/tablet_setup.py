@@ -347,6 +347,9 @@ def _probe_power_supply(power_root: Path = POWER_SUPPLY_ROOT, *, wait_seconds: f
         charging = False
         for entry in entries:
             name_low = entry.name.lower()
+            # 跳过外设电池（如蓝牙键鼠/手写笔 scope=Device），防止外设低电误报为平板整机电量。
+            if _read(entry / "scope").strip().lower() == "device":
+                continue
             ps_type = _read(entry / "type").strip().lower()
             is_battery = ps_type == "battery" or (not ps_type and name_low in ("qcom-battmgr-bat", "battery"))
             if is_battery:

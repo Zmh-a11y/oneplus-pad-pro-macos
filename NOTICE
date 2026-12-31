@@ -133,12 +133,17 @@ yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, with standalone GPL-2.0-only
     (installer/executor.py).
   - 0b860d3a6c2854904583360677c0b757bf83ca1a: FDT ramoops base relocation helper
     for 8 GB memory layout compatibility (tools/boot_hook.py).
+  - b626e61, e54a3d1, 2dda257: installer power_supply scope=Device filtering
+    (installer/tablet_setup.py), Pogo cover 0% battery filter and charging-state
+    decoding (package/PadPogoUart.inc, package/PadPogoHid.inc), and cold-wake
+    refresh-rate fallback reporting (package/PadDpuScanout.inc).
 
 limingerf/UniXNU-tb710fu (BSD-2-Clause-Patent)
   https://github.com/limingerf/UniXNU-tb710fu
   Cross-reference for Snapdragon 8 Gen 3 (SM8650) macOS 27.3 peripheral
-  bring-up (sensors, WCN7850 Wi-Fi/BT, power modes, and NativeMetal VFD/FP16
-  rendering patches).
+  bring-up (sensors, WCN7850 Wi-Fi/BT, power modes, NativeMetal VFD/FP16
+  rendering patches, and speaker volume/mute persistence across HAL restarts
+  adapted via AudioServerPlugInHostRef storage in drivers/PadAudioHal/).
 
 olivezane/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
   https://github.com/olivezane/UniXNU-caihong
@@ -195,6 +200,10 @@ GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
   - 1a69ffdb46942c7b5679783b435024f41a8dbbd5 (#224): x18-safe qsort Bionic shim
     and nested outermost Darwin x18 slot preservation for Apple Music 7.1.0+
     CoreFP (package/corefp-helper/).
+  - d5b61a9, eebae31, 86384e6: native Lock Screen OSK focus guard
+    (userland/osk/app/PadFocusMonitor.mm), Fn/Search + grave (~) -> Esc mapping
+    (package/PadPogoHid.inc, package/PadPogoUart.inc), and active GPU rendering
+    exemption from 30 Hz idle panel refresh drop (package/PadDpuScanout.inc).
 
 yzddmr6/ErhaiStatus & yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
   https://github.com/yzddmr6/ErhaiStatus

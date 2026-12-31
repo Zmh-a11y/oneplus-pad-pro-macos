@@ -443,6 +443,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                     case 0x50: remapped = 0x4a; break; // Left -> Home
                     case 0x4f: remapped = 0x4d; break; // Right -> End
                     case 0x2a: remapped = 0x4c; break; // Backspace -> Forward Delete
+                    case 0x35: remapped = 0x29; break; // Grave (~) -> Escape
                     default:   merged[0] |= 0x01u; break; // Left Control combo fallback
                     }
                     merged[slot] = remapped;
@@ -642,23 +643,29 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             wakeDeadline = 0;
                         } else if (sub == 0x0e && rx.frame[4] >= 4) {
                             // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_STATUS_CMD
-                            lastBattLevel = rx.frame[7];
+                            const uint8_t pktLevel = rx.frame[7];
                             lastBattRaw = rx.frame[8];
                             lastBattCharge = (lastBattRaw >> 4) & 0x03;
-                            haveBattLevel = true;
-                            POGO_SET(battValid, 1);
-                            POGO_SET(battLevel, lastBattLevel);
                             POGO_SET(battCharge, lastBattCharge);
                             POGO_SET(battRawState, lastBattRaw);
                             POGO_SET(battLastSub, sub);
                             POGO_COUNT(battPackets);
-                            if (keyboard)
+                            // 过滤上电初始化期偶发 0% 虚假电量包，仅上报有效范围 [1..100]。
+                            if (pktLevel >= 1 && pktLevel <= 100) {
+                                lastBattLevel = pktLevel;
+                                haveBattLevel = true;
+                                POGO_SET(battValid, 1);
+                                POGO_SET(battLevel, lastBattLevel);
+                                if (keyboard)
+                                    opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
+                            } else if (haveBattLevel && keyboard) {
                                 opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
+                            }
                         } else if (sub == 0x08 && rx.frame[4] >= 3) {
                             // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_LEVEL_CMD
                             POGO_SET(battLastSub, sub);
                             POGO_COUNT(battPackets);
-                            if (rx.frame[4] >= 4 && rx.frame[7] <= 100) {
+                            if (rx.frame[4] >= 4 && rx.frame[7] >= 1 && rx.frame[7] <= 100) {
                                 lastBattLevel = rx.frame[7];
                                 haveBattLevel = true;
                                 POGO_SET(battValid, 1);

@@ -720,6 +720,7 @@ static inline uint8_t remapSearchComboKey(uint8_t usage)
     case 0x50: return 0x4a; // Left -> Home
     case 0x4f: return 0x4d; // Right -> End
     case 0x2a: return 0x4c; // Backspace -> Forward Delete
+    case 0x35: return 0x29; // Grave (~) -> Escape
     default:   return usage;
     }
 }
@@ -768,14 +769,17 @@ static void pogoSetChildBattery(IORegistryEntry *parent, unsigned depth, uint32_
 extern "C" void opd2404_pogo_battery(IOService *service, uint8_t level, uint8_t chargeState,
                                      uint8_t rawState, int chargeCurrentMa)
 {
-    if (!service) return;
-    const uint8_t clamped = level > 100 ? 100 : level;
-    const uint32_t flags = (chargeState ? 1u : 0u) | (chargeCurrentMa > 0 ? 2u : 0u);
+    if (!service || level == 0 || level > 100) return;
+    const uint8_t clamped = level;
+    // Tinno 磁吸键盘充电状态编码：3=充电中、2=已充满、0/1=未充电。
+    const bool isCharging = (chargeState == 3u) || (chargeCurrentMa > 0);
+    const bool isFull = (chargeState == 2u);
+    const uint32_t flags = (isCharging ? 1u : 0u) | ((isCharging || isFull) ? 2u : 0u);
     service->setProperty("BatteryPercent", uint32_t(clamped), 32);
     service->setProperty("BatteryStatusFlags", flags, 32);
     service->setProperty("HasBattery", true);
     service->setProperty("Accessory Category", "Keyboard");
-    if (OSDictionary *info = OSDictionary::withCapacity(4)) {
+    if (OSDictionary *info = OSDictionary::withCapacity(6)) {
         auto setNum = [&](const char *k, uint32_t v) {
             if (OSNumber *n = OSNumber::withNumber(v, 32)) {
                 info->setObject(k, n);
@@ -785,6 +789,8 @@ extern "C" void opd2404_pogo_battery(IOService *service, uint8_t level, uint8_t 
         setNum("Level", clamped);
         setNum("ChargeState", chargeState);
         setNum("RawState", rawState);
+        info->setObject("IsCharging", isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+        info->setObject("FullyCharged", isFull ? kOSBooleanTrue : kOSBooleanFalse);
         if (chargeCurrentMa >= 0) setNum("ChargeCurrentMa", uint32_t(chargeCurrentMa));
         service->setProperty("CaihongCoverBattery", info);
         info->release();
