@@ -124,7 +124,7 @@ struct Session {
     PadBatteryHeat heat;
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
     bool pumpIcl, pumpAck, restoreAck, pumpAttempt, pumpFailed, recovering, prepareSleep, sleepSafe;
-    bool pumpPrepAck, pumpCandidate, pumpPhyActive, pumpBuckConfirmed;
+    bool pumpPrepAck, pumpCandidate;
     bool pumpStepDownSent, recoverStepDownSent, recoverFromExternalIclZero, chgEnableRetrySent;
     uint32_t pumpHoldUa;
     uint64_t pollStart, pumpDeadline, retryAt, classifyUntil, pumpStepDownDeadline, recoverDeadline;
@@ -315,42 +315,13 @@ bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
 
 // Called with glinkLock held. Never mix a VOOC PHY exchange and a regular
 // PD/QC SET. A SET ACK is not evidence of the voltage or current on the wire.
-void pumpStop(Session *s, PadVoocFault cause = PadVoocOk) {
-    // Identification enqueues the suspend SET only on an empty queue. A
-    // role change may race dispatch. Do not suspend the buck after giving
-    // the port back. Already dispatched commands still require recovery.
-    if (s->pumpAttempt && s->pumpIcl && !s->pumpAck && s->cmdHead != s->cmdTail) {
-        const auto &cmd = s->cmdQueue[s->cmdHead];
-        if (cmd.op == kUsbSet && cmd.id == kUsbPropIcl && !cmd.value) {
-            s->cmdHead = uint8_t((s->cmdHead + 1) & 15);
-            s->pumpIcl = false;
-        }
-    }
-    // Preparation starts with an empty queue. Do not send the remaining
-    // hold/FV pair after a failed SET, a role change, unplug or sleep.
-    if (s->pumpAttempt && !s->pumpPhyActive) {
-        while (s->cmdHead != s->cmdTail) {
-            const auto &cmd = s->cmdQueue[s->cmdHead];
-            if (cmd.op == kBatterySet && cmd.id == kBattPropFv) {
-                s->cmdHead = uint8_t((s->cmdHead + 1) & 15);
-                break;
-            }
-            if (cmd.op != kUsbSet || cmd.id != kUsbPropIcl || cmd.value != s->pumpHoldUa) break;
-            s->cmdHead = uint8_t((s->cmdHead + 1) & 15);
-        }
-    }
+void pumpStop(Session *s) {
     (void)opd2404_svooc_update(nullptr,&s->chg);
     s->retryAt = 0;
-    if (cause != PadVoocOk && s->chg.voocFault != PadVoocStop &&
-        s->chg.voocFault != PadVoocProtection && s->chg.voocFault != PadVoocIo)
-        s->chg.voocFault = cause;
-    // Adapter type alone is not evidence of a VOOC peer. A silent probe
-    // must give D+/D- back to normal charging for this attachment.
-    if (s->pumpPhyActive && s->chg.voocSessionFrames &&
-        (s->chg.voocFault == PadVoocTimeout || s->chg.voocFault == PadVoocArm) &&
+    if ((s->chg.voocFault == PadVoocTimeout || s->chg.voocFault == PadVoocArm) &&
         s->chg.voocRetries < 2 && !s->prepareSleep)
         clock_interval_to_deadline(1000u << s->chg.voocRetries,kMillisecondScale,&s->retryAt);
-    s->pumpPrepAck = s->pumpPhyActive = s->pumpBuckConfirmed = false;
+    s->pumpPrepAck = false;
     s->pumpStepDownSent = false;
     s->pumpStepDownDeadline = 0;
     s->pumpFailed = true;
@@ -364,29 +335,19 @@ void pumpStop(Session *s, PadVoocFault cause = PadVoocOk) {
     s->changed = true;
 }
 
-// Recheck ownership immediately before GLINK dispatch, even between polls.
-bool stalePumpSuspend(const Session *s, const SetCmd &cmd, bool valid, uint32_t generation,
-                      uint32_t status, bool supplying) {
-    if (!s->pumpAttempt || !s->pumpIcl || s->pumpAck || cmd.op != kUsbSet ||
-        cmd.id != kUsbPropIcl || cmd.value) return false;
-    return supplying || !valid || generation != s->pumpGeneration || !padWallSink(status) ||
-        !&opd2404_usb_device_enumerated || opd2404_usb_device_enumerated() ||
-        !&opd2404_dp_is_active || opd2404_dp_is_active();
-}
-
 void pumpAck(Session *s, bool accepted) {
     const SetCmd &cmd = s->activeCmd;
     if (cmd.op != kUsbSet || cmd.id != kUsbPropIcl) return;
     if (s->pumpAttempt && !s->pumpIcl && cmd.value == s->pumpHoldUa) {
         if (accepted) s->pumpPrepAck = true;
-        else pumpStop(s, PadVoocBuck);
+        else { pumpStop(s); s->chg.voocFault = PadVoocBuck; }
         s->changed = true;
         return;
     }
     if (!s->pumpIcl) return;
     if (cmd.value == 0 && s->pumpAttempt) {
         if (accepted) s->pumpAck = true;
-        else pumpStop(s, PadVoocBuck);
+        else { pumpStop(s); s->chg.voocFault = PadVoocBuck; }
     } else if (cmd.value == 500000 && s->recovering) {
         s->restoreAck = accepted;
     }
@@ -423,8 +384,7 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         s->recoverStepDownSent = false;
         s->recoverFromExternalIclZero = false;
         s->recoverDeadline = 0;
-        c.voocSessionFrames = c.voocRetries = c.voocFault = c.voocPhase = c.voocModel = c.voocCode = 0;
-        c.voocIdentified = false;
+        c.voocRetries = c.voocFault = c.voocPhase = c.voocModel = c.voocCode = 0;
     }
     // Fresh sink-only evidence is required for every sample, including after
     // a UCSI role change. No fallback from a missing field to a default wall port.
@@ -471,38 +431,28 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
     }
     // Share this poll's sink and cell evidence with evaluateFastCharge, even
     // while waiting for OTG initialization or a fresh ICL readback.
-    s->pumpCandidate = wall && fresh && padVoocCellCap(soc,temp,v[Voltage]/1000) &&
+    s->pumpCandidate = wall && fresh && opd2404_charge_request_code(temp) &&
         &opd2404_charge_limit_pct && soc < __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE);
-    const bool canProbe = s->pumpAttempt || (s->pumpCandidate && opd2404_svooc_available());
-    // No dual-pump worker: do not keep an identified PD/QC adapter in
-    // classification forever. Its normal OVP, 5 V and ICL gates still apply.
-    const bool standardPd = wall && v[AdapterType] >= 6 && v[AdapterType] <= 8 && !v[AdapterSubtype];
-    if (s->pumpCandidate && !canProbe && (standardPd || v[AdapterSubtype] == 4) &&
-        !s->recovering && !s->pumpIcl && opd2404_svooc_stopped(false))
-        s->pumpCandidate = false;
-    const bool permitted = allow && s->pumpCandidate && canProbe &&
+    const bool permitted = allow && s->pumpCandidate && (s->pumpAttempt || opd2404_svooc_available()) &&
         opd2404_sc8547_eval_policy(soc,temp,running ? PAD_CHARGE_PROTO_SVOOC_CP : PAD_CHARGE_PROTO_DCP,
                                    v[UsbVoltage]/1000,lastIbus);
     const bool idle = !s->cmdWaiting && s->cmdHead == s->cmdTail;
-    // 2 s for the preparation pair, then the PHY owns its identification
-    // timer. ICL=0 starts an independent 1.5 s suspend/readback window.
-    const bool pending = !s->pumpPhyActive || (s->pumpIcl && !s->pumpBuckConfirmed);
     if (s->pumpAttempt && (!permitted || s->pumpErrors != c.cmdErr+c.cmdTimeout ||
-        (pending && now >= s->pumpDeadline) || (s->pumpBuckConfirmed && !buckReady))) {
-        pumpStop(s, !wall ? PadVoocPort : !fresh ? PadVoocGauge : !permitted ? PadVoocLimit : PadVoocBuck);
+        ((!s->pumpPrepAck || (s->pumpIcl && !buckReady)) && now >= s->pumpDeadline))) {
+        pumpStop(s);
+        if (!c.voocFault || c.voocFault == PadVoocPort)
+            c.voocFault = !wall ? PadVoocPort : !fresh ? PadVoocGauge : !permitted ? PadVoocLimit : PadVoocBuck;
     }
     // 先回到 5 V，等待 UCSI 与电源类型稳定。禁止与升压请求共用一轮。
     if (!s->pumpAttempt && permitted && !s->recovering && !s->pumpFailed && restored) {
         if (!at5 || c.pdRequestedMv > 5000 || c.qcRequestedMv > 5000) {
-            const bool purePdAtHv = standardPd && v[UsbVoltage] >= 7800000;
+            const bool purePdAtHv = valid(AdapterType) && v[AdapterType] >= 6 && v[AdapterType] <= 8 &&
+                valid(AdapterSubtype) && v[AdapterSubtype] == 0 &&
+                valid(UsbVoltage) && v[UsbVoltage] >= 7800000;
             if (purePdAtHv && c.pdRequestedMv != 5000) {
                 s->pumpFailed = true;
                 s->pumpStepDownSent = false;
                 s->pumpStepDownDeadline = 0;
-                // evaluateFastCharge runs next. A fresh classification window
-                // would immediately tear down an already verified 9 V PD sink.
-                // Keep normal thermal, limit, taper and overvoltage decisions.
-                if (v[UsbVoltage] <= 9600000) s->classifyUntil = now;
                 return false;
             }
             if (!s->pumpStepDownSent && idle) {
@@ -541,10 +491,7 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
                 s->pumpGeneration = generation;
                 s->pumpErrors = c.cmdErr+c.cmdTimeout;
                 s->restoreAck = s->pumpAck = s->pumpPrepAck = false;
-                s->pumpPhyActive = s->pumpBuckConfirmed = false;
                 c.voocFault = PadVoocOk;
-                c.voocSessionFrames = 0;
-                c.voocIdentified = false;
                 clock_interval_to_deadline(2000,kMillisecondScale,&s->pumpDeadline);
             }
         } else {
@@ -560,21 +507,15 @@ bool pumpControl(Session *s, const PadBatteryReading &r, bool source) {
         in.buckReady = buckReady;
         // ICL=0 ACK can precede both the limit and the current readbacks.
         const bool iclOk = s->pumpIcl || (at5 && restored && uint32_t(v[UsbLimit]) <= s->pumpHoldUa);
-        const bool fvOk = valid(BatteryVoltageMax) && v[BatteryVoltageMax] >= 4000000 &&
-                          uint32_t(v[BatteryVoltageMax]) <= opd2404_charge_float_mv(temp)*1000u;
-        if (!iclOk || !fvOk) {
-            // SET success can precede the next hardware GET. Only wait at
-            // 5 V while the PHY is still off; never feed it stale evidence.
-            if (s->pumpPhyActive || !at5) pumpStop(s, PadVoocBuck);
+        if (!iclOk || !valid(BatteryVoltageMax) || v[BatteryVoltageMax] < 4000000 ||
+            uint32_t(v[BatteryVoltageMax]) > opd2404_charge_float_mv(temp)*1000u) {
+            pumpStop(s);
+            c.voocFault = PadVoocBuck;
         } else if (!opd2404_svooc_update(&in,&c)) {
             pumpStop(s);
-        } else {
-            s->pumpPhyActive = true;
-            s->pumpBuckConfirmed = buckReady;
-            if (c.voocIdentified && !s->pumpIcl && enqueueSetCmd(s,kUsbSet,kUsbPropIcl,0)) {
-                s->pumpIcl = true;
-                clock_interval_to_deadline(1500,kMillisecondScale,&s->pumpDeadline);
-            }
+        } else if (c.voocIdentified && !s->pumpIcl && enqueueSetCmd(s,kUsbSet,kUsbPropIcl,0)) {
+            s->pumpIcl = true;
+            clock_interval_to_deadline(1500,kMillisecondScale,&s->pumpDeadline);
         }
     }
     if (s->pumpAttempt) {
@@ -1773,11 +1714,6 @@ int run(Session *s) {
                 const bool staleBoost = staleOtgBoost(s,cmd,valid,portGeneration,portStatus);
                 const bool supplying = s->otgOnline || s->chg.otgRequested || s->vbusBoostApplied == 1 ||
                     (valid && (portStatus & (3u << 19)) == (3u << 19));
-                if (stalePumpSuspend(s,cmd,valid,portGeneration,portStatus,supplying)) {
-                    pumpStop(s,PadVoocPort); // removes this unsent suspend from the queue
-                    IOLockUnlock(glinkLock);
-                    continue;
-                }
                 const bool staleCharge = (cmd.op == kUsbSet && cmd.id == kUsbPropIcl &&
                     ((!cmd.value && !s->pumpAttempt) || (cmd.value > 500000 && supplying))) ||
                     (cmd.op == kBatterySet && (cmd.id == kBattPropPdConfig || cmd.id == kBattPropQcConfig) &&

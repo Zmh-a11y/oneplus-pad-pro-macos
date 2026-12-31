@@ -1412,13 +1412,19 @@ static inline PadPowerSummary opd2404_summarize_power_ex(
             ? opd2404_vi_to_deci_w(ext->pump_vbus_mv, ext->pump_ibus_ma) : -1;
         int usb_dw = (chg && chg->usb_voltage_mv > 0 && chg->usb_current_ma > 0)
             ? opd2404_vi_to_deci_w(chg->usb_voltage_mv, chg->usb_current_ma) : -1;
-        /* Adapter ratings and battery-side power cannot measure USB input.
-         * Prefer the direct reading over a voltage/current approximation. */
-        if (out.input_deci_w < 0 && pump_dw > 0) {
+        int adp_dw = (chg && chg->adapter_watts > 0) ? (chg->adapter_watts * 10) : -1;
+
+        if (pump_dw > out.input_deci_w) {
             out.input_deci_w = pump_dw;
         }
         if (out.input_deci_w < 0 && usb_dw > 0) {
             out.input_deci_w = usb_dw;
+        }
+        if (out.input_deci_w < 0 && bd.power_deci_w > 0 && is_charging) {
+            out.input_deci_w = bd.power_deci_w;
+        }
+        if (out.input_deci_w < 0 && adp_dw > 0) {
+            out.input_deci_w = adp_dw;
         }
         if (out.load_deci_w < 0 && out.input_deci_w > 0) {
             if (is_charging && out.battery_deci_w > 0 && out.input_deci_w > out.battery_deci_w) {

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Compiled with the actual functions inserted by test_boot_report.py.
+// Compiled with the actual functions inserted by test_pad_runtime_policies.py.
 #include <cassert>
 #include <cstdint>
 /* RATE */
 /* RETRY */
-/* WATTS */
 static int gRxLock;
 static bool want, cancelAtLock, locked;
 static uint64_t gTsfSample, gTsfTicks;
@@ -40,7 +39,4 @@ int main() {
     cancelAtLock = true;
     opd2404_ath12k_awdl_tsf(124);
     assert(!want && gTsfSample == 123 && !locked);
-    assert(!padVoocAdapterWatts(0x6f) && !padVoocAdapterWatts(0));
-    assert(padVoocAdapterWatts(0x2c) == 67);
-    assert(padVoocAdapterWatts(0x28) == 65);
 }

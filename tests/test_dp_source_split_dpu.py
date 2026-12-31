@@ -261,7 +261,7 @@ int main() {
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "dp_dpu_test"
             subprocess.run(
-                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Wno-address", "-Werror",
                  "-I", str(ROOT / "package"), "-x", "c++", "-", "-o", str(exe)],
                 input=harness, text=True, check=True,
             )

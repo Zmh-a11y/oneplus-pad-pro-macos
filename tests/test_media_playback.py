@@ -75,6 +75,30 @@ class PlaybackTests(unittest.TestCase):
             }
         """)
 
+    def test_mic_safety_covers_batched_capture(self):
+        # Compile the HAL reply with the pinned Sheng period and the board's output margin.
+        src = HAL.read_text(encoding="utf-8")
+        reply = src.split("case kAudioDevicePropertySafetyOffset:", 1)[1].split("case ", 1)[0]
+        abi = (ROOT / "package/PadAudioAbi.h").read_text(encoding="utf-8")
+        margin = next(line for line in abi.splitlines()
+                      if line.startswith("#define PAD_AUDIO_SAFETY_OFFSET_FRAMES "))
+        self.run_c(margin + r"""
+            #include <assert.h>
+            #define SHENG_AUDIO_PERIOD_FRAMES 480u
+            #define REPLY(type, value) offset[isMic] = (value)
+            int main(void) {
+                unsigned offset[2] = {0};
+                for (unsigned isMic = 0; isMic < 2; ++isMic) {
+        """ + reply + r"""
+                }
+                assert(offset[0] == 192u);
+                // Sweep the request end across a DMA period. The producer publishes
+                // whole periods, here delayed by one extra period after capture.
+                const unsigned p = SHENG_AUDIO_PERIOD_FRAMES;
+                for (unsigned end = 512; end < 512 + p; ++end) {
+                    unsigned published = (end + offset[1] - p) / p * p;
+                    assert(end <= published);
+                }
                 assert(offset[1] <= 2 * p);
                 return 0;
             }

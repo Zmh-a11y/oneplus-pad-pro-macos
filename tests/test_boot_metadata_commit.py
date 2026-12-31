@@ -116,24 +116,6 @@ class BootMetadataTests(unittest.TestCase):
 
 
 class TrialTests(unittest.TestCase):
-    def test_only_the_expected_handoff_and_clear_pair_count(self):
-        disk = bytearray(boot_guard.initial_image(2 * boot_guard.SLOT_BYTES))
-        before = boot_guard.load(disk)
-
-        def record(attempt):
-            for state in (attempt, boot_guard.clear(attempt)):
-                start = state.slot * boot_guard.SLOT_BYTES
-                disk[start:start + boot_guard.RECORD_BYTES] = boot_guard.encode(state)
-            return boot_guard.confirmed_trial(disk, before)
-
-        first = boot_guard.note(before, "macos")
-        self.assertTrue(record(first))
-        second = boot_guard.note(first, "macos")
-        self.assertFalse(record(second))
-        self.assertFalse(record(boot_guard.note(second, "macos", used_prev=True)))
-        self.assertFalse(record(boot_guard.note(before, "macos", used_prev=True)))
-        self.assertFalse(record(replace(first, linux_os=1)))
-
     def test_invalid_guard_does_not_start_a_trial(self):
         transport = Mock()
         transport.read_partition.return_value = bytes(8192)

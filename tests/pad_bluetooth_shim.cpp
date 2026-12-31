@@ -42,10 +42,10 @@ static void scan(PadBtVscShim &s, uint8_t type, uint8_t sees) {
     receive(s, {0x04, 0x0e, 4, 1, 0x0b, 0x20, 0}, 3);
 }
 static void randomAddress(PadBtVscShim &s, uint8_t status, size_t piece) {
-    const bool previous = s.hasRandomAddress;
+    const bool previous = s.engine.hw_rand_addr_valid != 0u;
     in = {0x01, 0x05, 0x20, 6, 1, 2, 3, 4, 5, 0x46};
     assert(s.pullFrame(take) == 1 && s.txHave == 10); s.consumeForwarded();
-    assert(s.hasRandomAddress == previous);
+    assert((s.engine.hw_rand_addr_valid != 0u) == previous);
     receive(s, {0x04, 0x0e, 4, 1, 0x05, 0x20, status}, piece);
 }
 
@@ -117,9 +117,9 @@ static void testRxBackpressure() {
     memcpy(huge.data() + 17, event, sizeof(event));
     out.clear();
     assert(s.forwardRealRx(huge.data(), huge.size(), deliver) == huge.size());
-    assert(!s.hasRandomAddress && out.empty() && s.rxChipFramer.oversize == 1);
+    assert(!s.engine.hw_rand_addr_valid && out.empty() && s.rxChipFramer.oversize == 1);
     receive(s, {4, 0x0e, 4, 1, 5, 0x20, 0}, 1);
-    assert(s.hasRandomAddress);
+    assert(s.engine.hw_rand_addr_valid);
 
     s.reset();
     out.clear();
@@ -170,10 +170,14 @@ static void testDeferredAddress() {
         assert(s.needsTick() && !s.txRunnable(true, 4400)); // don't poll a held command
         if (mode == 0) {
             receive(s, {4, 0x0e, 4, 1, 5, 0x20, 0}, 1);
-            assert(s.hasRandomAddress);
+            assert(s.engine.hw_rand_addr_valid);
         } else if (mode == 1) {
-            receive(s, {4, 0x0f, 4, 0x0c, 1, 5, 0x20}, 1);
-            assert(!s.hasRandomAddress);
+            out.clear();
+            const std::vector<uint8_t> cs = {4, 0x0f, 4, 0x0c, 1, 5, 0x20};
+            for (size_t at = 0; at < cs.size(); ++at)
+                assert(s.forwardRealRx(&cs[at], 1, deliver) == 1);
+            assert(out == std::vector<uint8_t>({4, 0x0e, 4, 1, 5, 0x20, 0x0c}));
+            assert(!s.engine.hw_rand_addr_valid);
         } else {
             assert(!s.popInternalCmd(511, cmd, &len));
             s.tick(512);
@@ -214,7 +218,17 @@ static void testScanFailure() {
         }
         assert(!s.engine.host_scan_q_cnt && !s.engine.host_cmd_inflight_cnt);
         s.tick(511);
-        assert(s.popInternalCmd(511, cmd, &len) && len == 10 && cmd[1] == 5);
+        if (mode == 1) {
+            // 超时后保守假定扫描可能已在芯片端生效：必须先下发 0x200C(关扫描) 再发 0x2005。
+            assert(s.popInternalCmd(511, cmd, &len) && len == 6 && cmd[1] == 0x0c && cmd[4] == 0);
+            out.clear();
+            const std::vector<uint8_t> scanOffCc = {4, 0x0e, 4, 1, 0x0c, 0x20, 0};
+            for (size_t at = 0; at < scanOffCc.size(); ++at)
+                assert(s.forwardRealRx(&scanOffCc[at], 1, deliver, 512) == 1);
+            assert(s.popInternalCmd(512, cmd, &len) && len == 10 && cmd[1] == 5);
+        } else {
+            assert(s.popInternalCmd(511, cmd, &len) && len == 10 && cmd[1] == 5);
+        }
     }
 }
 
@@ -248,11 +262,11 @@ int main() {
     static_assert(sizeof(s.txBuf) == 4400 && sizeof(s.rxChipBuf) == 4400 && sizeof(s.rxBuf) == 16384);
     const uint8_t event[] = {0x04, 0x0e, 4, 1, 0x05, 0x20, 0};
     accept = 6;
-    assert(s.forwardRealRx(event, 6, deliver) == 6 && !s.hasRandomAddress);
-    assert(s.forwardRealRx(event + 6, 1, deliver) == 1 && s.hasRandomAddress);
+    assert(s.forwardRealRx(event, 6, deliver) == 6 && !s.engine.hw_rand_addr_valid);
+    assert(s.forwardRealRx(event + 6, 1, deliver) == 1 && s.engine.hw_rand_addr_valid);
     s.reset();
     receive(s, {0x02, 1, 0, 7, 0, 0x04, 0x0e, 4, 1, 0x05, 0x20, 0}, 3);
-    assert(!s.hasRandomAddress); // ACL data, not a command completion
+    assert(!s.engine.hw_rand_addr_valid); // ACL data, not a command completion
     for (unsigned octets : {0u, 27u, 121u, 251u, 512u}) {
         in = {0x01, 0x22, 0x20, 6, 1, 0, uint8_t(octets), uint8_t(octets >> 8), 0, 1};
         assert(s.pullFrame(take) == 1 && s.txHave == 10);

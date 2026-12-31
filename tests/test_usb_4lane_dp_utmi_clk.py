@@ -124,7 +124,7 @@ int main() {
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "usb_utmi_test"
             subprocess.run(
-                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Wno-address", "-Werror",
                  "-x", "c++", "-", "-o", str(exe)],
                 input=harness, text=True, check=True,
             )

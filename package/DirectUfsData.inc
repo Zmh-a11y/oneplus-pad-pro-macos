@@ -948,7 +948,7 @@ static void padUfsCompletionThread (void *, wait_result_t)
       if (assert_wait (event, THREAD_UNINT) != THREAD_WAITING) continue;
       // Pair the exchange with padUfsNotifyAsyncSubmit. Either the recheck below sees
       // a submit made before arming, or the issuer wakes the already registered wait.
-      __atomic_exchange_n (&gPadAsyncIdleWait, true, __ATOMIC_ACQ_REL);
+      (void)__atomic_exchange_n (&gPadAsyncIdleWait, true, __ATOMIC_ACQ_REL);
     }
     if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE) ||
         (!active && __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE))) {
@@ -956,7 +956,7 @@ static void padUfsCompletionThread (void *, wait_result_t)
     } else {
       thread_block (THREAD_CONTINUE_NULL);
     }
-    if (!active) __atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL);
+    if (!active) (void)__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL);
   }
 }
 
