@@ -30,6 +30,7 @@ extern void opd2404_cpu_idle_nudge_wfi_cores(void) __attribute__((weak_import));
 extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern void opd2404_sched_set_pcore_rotation(uint64_t preferred_bitmask, uint64_t migration_bitmask) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs[] __attribute__((weak_import));
 extern volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));
 extern uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern uint32_t opd2404_direct_latches __attribute__((weak_import));
@@ -556,8 +557,12 @@ void governorThread(void *, wait_result_t) {
             if (cpuss > maxCpuTempMc && cpuss < 150000) maxCpuTempMc = cpuss;
         }
 
-        const uint32_t gpuBusyPct = &opd2404_gpu_busy_pct
-            ? __atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) : 100u;
+        // A stopped GPU governor leaves its last sample behind. Let the gaming
+        // window decay even if the compositor keeps submitting frames.
+        const bool gpuSampleValid = &opd2404_gpu_busy_pct && &native_gpu_dcvs &&
+            __atomic_load_n(&native_gpu_dcvs[0], __ATOMIC_ACQUIRE);
+        const uint32_t gpuBusyPct = gpuSampleValid
+            ? __atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) : 0u;
         const uint32_t curBeforeMiss = &opd2404_display_cadence
             ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
         const uint32_t beforeMissDelta = curBeforeMiss - prevBeforeMiss;
@@ -698,7 +703,8 @@ void governorThread(void *, wait_result_t) {
         // 4. GPU-saturated 3D (activeGaming && gpuSaturated):
         //    v415 low-voltage CPU knee (1.21-1.40 GHz) + L3 1152 MHz + DDR lvl 2 so CPU die
         //    heat never pushes Adreno 750 into the 95 C thermal wall.
-        const bool warmUiGpu = !activeGaming && framing && (gpuBusyPct >= 25u);
+        // Keep the warm UI caps while framing without a GPU sample.
+        const bool warmUiGpu = !activeGaming && framing && (!gpuSampleValid || gpuBusyPct >= 25u);
         const bool lpmActive = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0;
         const int lpmCapMHzRaw = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
         const uint32_t lpmBigCapKHz = (lpmActive && lpmCapMHzRaw > 0)

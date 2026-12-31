@@ -534,7 +534,7 @@ static void padGovernA750()
     unsigned ceiling = 4, extended = 0, average = 0;
     PE_get_default("opd2404-gpu-stock-dvfs", &extended, sizeof(extended));
     PE_get_default("opd2404-gpu-average-bw", &average, sizeof(average));
-    native_gpu_dcvs[0] = 1;
+    __atomic_store_n(&native_gpu_dcvs[0], 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&padDcvsState, 3u, __ATOMIC_RELAXED);
     __atomic_store_n(&padDcvsPeakMHz, padGpuMHz[level], __ATOMIC_RELAXED);
     bool eligible = false;
@@ -1213,13 +1213,14 @@ static void padGovernA750()
                     ((beforeMissDelta >= 1u || sumBeforeMiss >= 1u) &&
                      (avgPct >= 10u || percent >= 18u)));
     }
+    // Stop advertising the last busy sample before issuing the final idle vote.
+    __atomic_store_n(&native_gpu_dcvs[0], 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
     if (ifpcPaused) padA750KeepaliveSet(false);
     if (padA750HfiHealthy()) {
         meter.release();
         if (level > 1 || lastMeasured) (void)padGpuVote(1);
     }
-    native_gpu_dcvs[0] = 0;
     __atomic_store_n(&padDcvsState, 4u, __ATOMIC_RELAXED);
 }
 
