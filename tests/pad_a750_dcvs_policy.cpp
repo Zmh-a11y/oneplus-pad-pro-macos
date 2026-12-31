@@ -136,8 +136,9 @@ int main() {
         assert(gw.isActive(UINT64_MAX - 1ull));
         assert(!gw.isActive(UINT64_MAX));
 
-        // 144 Hz floor: 680 MHz (lvl 8) cool, 578 MHz (lvl 6) at >=78C, 0 at >=85C.
-        assert(pad_a750::gpuInputBoostFloorLevel(144, 500, 12u) == 8u);
+        // 144 Hz floor: 734 MHz (lvl 9) cool, 578 MHz (lvl 6) at >=78C, 0 at >=85C.
+        // 120 Hz floor: 680 MHz (lvl 8) cool, 578 MHz (lvl 6) at >=78C, 0 at >=85C.
+        assert(pad_a750::gpuInputBoostFloorLevel(144, 500, 12u) == 9u);
         assert(pad_a750::gpuInputBoostFloorLevel(120, 779, 12u) == 8u);
         assert(pad_a750::gpuInputBoostFloorLevel(144, 780, 12u) == 6u);
         assert(pad_a750::gpuInputBoostFloorLevel(144, 849, 12u) == 6u);

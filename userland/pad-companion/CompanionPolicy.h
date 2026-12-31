@@ -60,6 +60,7 @@ static inline uint64_t opd2404_osk_command_for_mode_key(const char *mode_key) {
 #define OPD2404_COMPANION_PREF_REV_TRACKPAD    "ReverseTrackpadScroll"
 #define OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT  "ShowMenuBarTelemetry"
 #define OPD2404_COMPANION_PREF_BETA_CHANNEL    "AllowPrereleaseUpdates"
+#define OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE "DisableAutoUpdateCheck"
 #define OPD2404_COMPANION_PREF_BAR_CPU         "BarShowCpu"
 #define OPD2404_COMPANION_PREF_BAR_MEM         "BarShowMemory"
 #define OPD2404_COMPANION_PREF_BAR_NET         "BarShowNetwork"
@@ -839,6 +840,10 @@ static inline bool opd2404_sysctl_key_is_allowed_write(const char *key) {
 }
 
 /* 硬件级夜览暖色温（0=关闭，2700..6500K；UI 提供 0/4800/3800/3000 四档） */
+static inline bool opd2404_should_run_silent_update_check(bool disableAutoUpdatePref) {
+    return !disableAutoUpdatePref;
+}
+
 static inline int opd2404_night_shift_clamp_kelvin(int kelvin) {
     if (kelvin <= 0) return 0;
     if (kelvin < 2700) return 2700;

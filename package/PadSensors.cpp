@@ -193,6 +193,7 @@ struct SensorsState {
     uint32_t hallSeeCloseStreak = 0;
     uint32_t hallLastMsgId = 0;
     volatile int32_t hallSleepEnabled = 1;
+    volatile uint32_t wakeHallResubReq = 0;
 
     // QRTR state
     uint32_t remoteNode = kQrtrNodeBroadcast;
@@ -1224,6 +1225,11 @@ void sensorsThread(void *, wait_result_t)
             pollHallGpio();
             nextHallMs = now + 50ULL;
         }
+        if (__atomic_exchange_n(&gSens.wakeHallResubReq, 0u, __ATOMIC_ACQ_REL) != 0u &&
+            gSens.sscFound && gSens.sens[kSensHall].hasSuid && !gSens.sens[kSensHall].events) {
+            gSens.sens[kSensHall].subFallback = true;
+            subscribeSensor(kSensHall, true);
+        }
         // Keep AppleHIDALSService primed if PadAlsHid started after the initial ALS sample
         if (gSens.alsPrimeValid && gSens.sens[kSensAls].events && opd2404_als_hid_update && opd2404_als_hid_stats) {
             static uint64_t nextAlsSyncMs = 0;
@@ -1312,6 +1318,10 @@ extern "C" int opd2404_sensors_refresh_hall_on_wake(void)
         IOLog("OPD2404 Hall: %s on wake (chg=%u)\n", closed ? "closed" : "open", gSens.hallChanges);
     }
     publishClamshell(closed);
+    if (gSens.sscFound && gSens.sens[kSensHall].hasSuid && !gSens.sens[kSensHall].events) {
+        __atomic_store_n(&gSens.wakeHallResubReq, 1u, __ATOMIC_RELEASE);
+        if (gSens.lock) IOLockWakeup(gSens.lock, &gSens.rxCount, false);
+    }
     return closed ? 1 : 0;
 }
 

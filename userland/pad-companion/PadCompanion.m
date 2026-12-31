@@ -2093,11 +2093,15 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     /* 启动时主动探查后台是否已有进行中或刚完成的更新任务，恢复实时进度显示 */
     [self pollOtaStatus];
 
-    /* 开机静默检测一次 GitHub 最新版本，不弹窗打扰 */
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf checkUpdatesSilently:YES];
-    });
+    /* 开机静默检测一次 GitHub 最新版本，不弹窗打扰；支持 DisableAutoUpdateCheck 偏好跳过 */
+    const BOOL disableAutoUpdate = [[NSUserDefaults standardUserDefaults]
+        boolForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
+    if (opd2404_should_run_silent_update_check(disableAutoUpdate ? true : false)) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf checkUpdatesSilently:YES];
+        });
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {

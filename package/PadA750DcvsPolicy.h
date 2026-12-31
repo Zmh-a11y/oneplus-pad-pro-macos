@@ -59,6 +59,10 @@ struct GpuInputBoostWindow {
 // Subordinate to thermal cooling/emergency and LPM at the caller.
 inline constexpr unsigned gpuInputBoostFloorLevel(int activePanelHz, int tempDeciC, unsigned ceiling) {
     if (tempDeciC >= 850 || ceiling < 6u) return 0u;
+    if (activePanelHz >= 140) {
+        if (tempDeciC >= 780) return 6u; // 578 MHz
+        return (ceiling >= 9u) ? 9u : ceiling; // 734 MHz for 144 Hz (6.94 ms frame budget)
+    }
     if (activePanelHz >= 120) {
         if (tempDeciC >= 780) return 6u; // 578 MHz
         return (ceiling >= 8u) ? 8u : ceiling; // 680 MHz

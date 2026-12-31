@@ -353,6 +353,50 @@ struct Geometry {
         return std::clamp((fullProgress - 0.4) / 0.35, 0.0, 1.0);
     }
 
+    static bool isFiniteRect(const Rect &r) {
+        return std::isfinite(r.x) && std::isfinite(r.y) &&
+               std::isfinite(r.width) && std::isfinite(r.height) &&
+               r.width > 0.0 && r.height > 0.0;
+    }
+
+    // 校验停靠态面板几何是否完整贴底全宽，防止捏合中断/旋转残留半形变矩形。
+    static bool isValidDockedFrame(const Rect &frame, const Rect &screen) {
+        if (!isFiniteRect(frame) || !isFiniteRect(screen)) return false;
+        const Rect want = dockedRect(screen);
+        return std::abs(frame.x - want.x) <= 2.0 &&
+               std::abs(frame.y - want.y) <= 2.0 &&
+               std::abs(frame.width - want.width) <= 2.0 &&
+               std::abs(frame.height - want.height) <= 2.0;
+    }
+
+    // 校验悬浮迷你面板几何是否处于屏幕可见范围且保持标准方形尺寸。
+    static bool isValidFloatingFrame(const Rect &frame, const Rect &screen) {
+        if (!isFiniteRect(frame) || !isFiniteRect(screen)) return false;
+        const Size want = floatingSize(screen);
+        if (std::abs(frame.width - want.width) > 2.0 || std::abs(frame.height - want.height) > 2.0) {
+            return false;
+        }
+        return frame.minX() >= screen.minX() - 2.0 &&
+               frame.minY() >= screen.minY() - 2.0 &&
+               frame.maxX() <= screen.maxX() + 2.0 &&
+               frame.maxY() <= screen.maxY() + 2.0;
+    }
+
+    // 几何健康自愈：任意非法、越界或半形变残留矩形均收敛为标准合法矩形。
+    static Rect sanitizeFrameForMode(PresentationMode mode, const Rect &frame, const Rect &screen) {
+        if (!isFiniteRect(screen)) return dockedRect({0.0, 0.0, 1500.0, 1060.0});
+        if (mode == PresentationMode::Floating) {
+            if (isValidFloatingFrame(frame, screen)) return frame;
+            const Size fl = floatingSize(screen);
+            if (isFiniteRect(frame)) {
+                return clampAndSnapFloating({frame.x, frame.y, fl.width, fl.height}, screen, true);
+            }
+            const Point orig = planFloatingOriginAvoidFocus({}, fl, screen);
+            return {orig.x, orig.y, fl.width, fl.height};
+        }
+        return isValidDockedFrame(frame, screen) ? frame : dockedRect(screen);
+    }
+
     // 144 Hz 临界/微欠阻尼弹簧步进（返回是否已收敛）
     static bool springStep(double &value,
                            double &velocity,

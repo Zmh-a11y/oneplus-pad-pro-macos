@@ -355,6 +355,8 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     if (!modeKey.length) return;
     if ([modeKey isEqualToString:@"floating"]) {
         [self handleRemoteModeCommand:PAD_OSK_CMD_FLOATING];
+    } else if ([modeKey isEqualToString:@"reset"]) {
+        [self resetKeyboardGeometry];
     } else if ([modeKey isEqualToString:@"docked"] || [modeKey isEqualToString:@"portrait"]) {
         [self handleRemoteModeCommand:PAD_OSK_CMD_DOCKED];
     } else if ([modeKey isEqualToString:@"layout"]) {
@@ -367,7 +369,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 - (void)handleRemoteModeCommand:(uint64_t)cmd {
     switch (cmd) {
         case PAD_OSK_CMD_DOCKED:
-            [self switchPresentationTo:PresentationMode::Docked animated:YES];
+            [self stopMorphAnimator];
+            _hasUserFloatingOrigin = NO;
+            _floatingFrame = NSZeroRect;
+            [self switchPresentationTo:PresentationMode::Docked animated:NO];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
                 _lastManualShowSec = CACurrentMediaTime();
@@ -420,19 +425,42 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     }
 }
 
+- (void)resetKeyboardGeometry {
+    [self stopMorphAnimator];
+    [_keyView resetAllTouches];
+    [_hid releaseAllKeys];
+    _hasUserFloatingOrigin = NO;
+    _floatingFrame = NSZeroRect;
+    _preferredMode = PresentationMode::Docked;
+    [self layoutForCurrentModeAnimated:NO];
+}
+
 - (void)handleScreenChanged {
     [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
+    NSScreen *scr = resolveBuiltinScreen();
+    if (scr && _hasUserFloatingOrigin) {
+        const pad::osk::Rect scrRect = rectFromNSRect(scr.frame);
+        if (!Geometry::isValidFloatingFrame(rectFromNSRect(_floatingFrame), scrRect)) {
+            _hasUserFloatingOrigin = NO;
+            _floatingFrame = NSZeroRect;
+        }
+    }
     [self layoutForCurrentModeAnimated:NO];
 }
 
 - (void)handleSleepOrResign {
+    const BOOL wasMorphing = _animatingMorph;
+    [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
     [_callout hide];
     [_variantsPanel hide];
     [_modeMenu hide];
+    if (wasMorphing) {
+        [self layoutForCurrentModeAnimated:NO];
+    }
 }
 
 - (void)handleScreenLocked {
@@ -542,13 +570,15 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     CGFloat cornerRadius;
     if (_effectiveMode == PresentationMode::Floating) {
         const pad::osk::Size flSz = Geometry::floatingSize(scrRect);
-        if (!_hasUserFloatingOrigin || NSIsEmptyRect(_floatingFrame)) {
+        const pad::osk::Rect curFl = rectFromNSRect(_floatingFrame);
+        if (!_hasUserFloatingOrigin || !Geometry::isValidFloatingFrame(curFl, scrRect)) {
             const pad::osk::Point orig = Geometry::planFloatingOriginAvoidFocus(
                 rectFromNSRect(_focusedFrameInScreen), flSz, visRect);
             targetFrame = {orig.x, orig.y, flSz.width, flSz.height};
+            _hasUserFloatingOrigin = NO;
         } else {
             targetFrame = Geometry::clampAndSnapFloating(
-                {_floatingFrame.origin.x, _floatingFrame.origin.y, flSz.width, flSz.height}, scrRect, true);
+                {curFl.x, curFl.y, flSz.width, flSz.height}, scrRect, true);
         }
         _floatingFrame = nsRectFromRect(targetFrame);
         cornerRadius = Geometry::kFloatingCornerRadius;
@@ -559,6 +589,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         _morphProgress = 1.0;
     }
 
+    targetFrame = Geometry::sanitizeFrameForMode(_effectiveMode, targetFrame, scrRect);
     [self applyPanelFrame:targetFrame cornerRadius:cornerRadius];
 }
 
@@ -686,6 +717,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)hidePanelAnimated:(BOOL)animated {
+    const BOOL wasMorphing = _animatingMorph;
     [self stopMorphAnimator];
     [_callout hide];
     [_variantsPanel hide];
@@ -693,6 +725,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [_keyView resetAllTouches];
     [self clearQuickTypeContext];
     [_hid releaseAllKeys];
+    if (wasMorphing) {
+        [self layoutForCurrentModeAnimated:NO];
+    }
     if (!_shown) return;
     _shown = NO;
     if (_visibleToken >= 0) notify_set_state(_visibleToken, (uint64_t)getpid() << 1);
@@ -1033,7 +1068,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     const pad::osk::Rect dockedR = Geometry::dockedRect(scrRect);
     const pad::osk::Size flSz = Geometry::floatingSize(scrRect);
     pad::osk::Rect flR = rectFromNSRect(_floatingFrame);
-    if (flR.isEmpty()) {
+    if (!Geometry::isValidFloatingFrame(flR, scrRect)) {
         const pad::osk::Point orig = Geometry::planFloatingOriginAvoidFocus(
             rectFromNSRect(_focusedFrameInScreen), flSz, rectFromNSRect(scr.visibleFrame));
         flR = {orig.x, orig.y, flSz.width, flSz.height};

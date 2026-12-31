@@ -132,6 +132,12 @@ static InputContextKind classifyContext(NSString *role,
     return InputContextKind::Normal;
 }
 
+static BOOL isInNativeLockScreen(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session isKindOfClass:[NSDictionary class]]) return NO;
+    return [session[@"CGSSessionScreenIsLocked"] boolValue] ? YES : NO;
+}
+
 static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     if (CGRectIsEmpty(topLeftRect)) return NSZeroRect;
     NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
@@ -363,6 +369,10 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 
 // 统一密码态切换入口：确保任意路径首次观测到 SecureEventInput 激活或强制重唤起时立即通知键盘
 - (BOOL)syncSecureEventInputForceReopen:(BOOL)forceReopen {
+    if (isInNativeLockScreen()) {
+        _secureActive = NO;
+        return NO;
+    }
     const BOOL nowSecure = IsSecureEventInputEnabled() ? YES : NO;
     if (nowSecure) {
         const BOOL transitioned = (!_secureActive || _currentContext != InputContextKind::Password);
@@ -502,6 +512,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 }
 
 - (void)handleBackgroundDirectTouch {
+    if (isInNativeLockScreen()) return;
     const CFTimeInterval now = CACurrentMediaTime();
     // 手动收起后的短窗口内跳过补发激活事件，防止触控余波把键盘重新顶出；
     // 直触回调不携带实时手指坐标，严禁读取陈旧的 [NSEvent mouseLocation] 强行解除手动收起抑制。
