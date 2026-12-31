@@ -191,11 +191,25 @@ int main() {
         assert((d.padRead(0x55000u + 0x2000u * i + 0x1700u) & 1u) == 1u);
     }
 
-    // 4. 验证休眠唤醒 padRestoreColor(false) 自动重放当前夜览色温
+    // 4. 验证休眠唤醒 padRestoreColor(false) 自动重放当前夜览色温且仅触发单次 DSPP Flush（不双 Flush）
     d.regs.clear();
     d.padColor->dirty = true;
+    const uint32_t flushesBeforeRestore = d.flushCount;
     assert(d.padRestoreColor(false));
+    assert(d.flushCount == flushesBeforeRestore + 1u);
     assert(d.padColor->lastAppliedNightShiftKelvin == 3000);
+    for (unsigned i = 0; i < 4u; ++i) {
+        assert((d.padRead(0x55000u + 0x2000u * i + 0x1700u) & 1u) == 1u);
+    }
+
+    // 4b. 休眠期间色温从 3000K 变为 4000K：padRestoreColor 跳过冗余 PCC 块并仅通过 padSyncNightShift 提交一次 PCC
+    opd2404_night_shift_kelvin = 4000;
+    d.regs.clear();
+    d.padColor->dirty = true;
+    const uint32_t flushesBeforeChange = d.flushCount;
+    assert(d.padRestoreColor(false));
+    assert(d.padColor->lastAppliedNightShiftKelvin == 4000);
+    assert(d.flushCount <= flushesBeforeChange + 2u);
     for (unsigned i = 0; i < 4u; ++i) {
         assert((d.padRead(0x55000u + 0x2000u * i + 0x1700u) & 1u) == 1u);
     }
@@ -323,9 +337,9 @@ class V0681Tier3FixesTests(unittest.TestCase):
         ):
             ports = usb_transport.discover_posix_ports("PAD-MAC-L1")
         self.assertEqual(ports, ["/dev/cu.usbmodem5501"])
-        self.assertEqual(calls[0], ["ioreg", "-a", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"])
+        self.assertEqual(calls[0], ["ioreg", "-a", "-r", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"])
 
-        # 首次 -l 查询返回空树时自动回退到全树查询
+        # 首次 -r -l 查询返回空树时依次回退全树 -l 与紧凑全树查询
         calls.clear()
 
         def fake_fallback(cmd):
@@ -341,8 +355,49 @@ class V0681Tier3FixesTests(unittest.TestCase):
         ):
             ports_fb = usb_transport.discover_posix_ports("PAD-MAC-FB")
         self.assertEqual(ports_fb, ["/dev/cu.usbmodem6602"])
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1], ["ioreg", "-a", "-p", "IOService"])
+        self.assertEqual(calls, [
+            ["ioreg", "-a", "-r", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"],
+            ["ioreg", "-a", "-l", "-p", "IOService"],
+            ["ioreg", "-a", "-p", "IOService"],
+        ])
+
+        # 首次返回无关设备（非目标序列号）时仍会触发回退并在合并结果中命中目标
+        calls.clear()
+        unrelated_tree = [
+            {
+                "kUSBSerialNumberString": "OTHER-MODEM",
+                "idVendor": 0x1234,
+                "idProduct": 0x5678,
+                "IORegistryEntryChildren": [{"IOCalloutDevice": "/dev/cu.usbmodem1111"}],
+            }
+        ]
+
+        def fake_multi_device(cmd):
+            calls.append(cmd)
+            if "-c" in cmd:
+                return plistlib.dumps(unrelated_tree)
+            return plistlib.dumps(fallback_tree)
+
+        with (
+            patch.object(usb_transport.sys, "platform", "darwin"),
+            patch.object(usb_transport.subprocess, "check_output", side_effect=fake_multi_device),
+            patch.object(Path, "glob", return_value=[]),
+        ):
+            ports_multi = usb_transport.discover_posix_ports("PAD-MAC-FB")
+        self.assertEqual(ports_multi, ["/dev/cu.usbmodem6602"])
+        self.assertEqual(calls[:2], [
+            ["ioreg", "-a", "-r", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"],
+            ["ioreg", "-a", "-l", "-p", "IOService"],
+        ])
+
+        # 全部 ioreg 查询均失败时保留并抛出原始异常，避免掩盖工具缺失根因
+        with (
+            patch.object(usb_transport.sys, "platform", "darwin"),
+            patch.object(usb_transport.subprocess, "check_output", side_effect=FileNotFoundError("ioreg missing")),
+            patch.object(Path, "glob", return_value=[]),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                usb_transport.discover_posix_ports("PAD-MAC-L1")
 
     def test_two_layer_sysctl_cursor_guard_chrome_quarantine_and_iris_cache_contracts(self):
         ks = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")

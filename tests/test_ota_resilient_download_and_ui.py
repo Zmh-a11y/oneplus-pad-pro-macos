@@ -365,6 +365,24 @@ class OtaResilientDownloadAndUITests(unittest.TestCase):
             self.assertEqual((current / "Payloads/kernel.macho").read_bytes(), wifi_kernel() + make_policy_anchor())
             self.assertEqual((esp / "EFI/PREV/UniXNU/Payloads/kernel.macho").read_bytes(), b"v0.6.65-beta.1")
             self.assertIn(b"OPD2404!", (current / "Payloads/kernel.macho.adt").read_bytes())
+
+            # 预置同版本缓存标记文件并调用 --reinstall，验证强制清理本地发布包缓存并重新通过 HTTP 拉取全部归档
+            rel_cache = cache / "release-v0.6.65-beta.2"
+            stale_marker = rel_cache / "stale-cache.marker"
+            stale_marker.write_bytes(b"stale")
+            gets_before = state["gets"]
+            proc_reinstall = subprocess.run(
+                [sys.executable, *py_flags, str(binary), "--yes", "--reinstall",
+                 "--esp-dir", str(esp), "--cache-dir", str(cache),
+                 "--release-base", f"http://127.0.0.1:{server.server_port}",
+                 "--version", "v0.6.65-beta.2"],
+                cwd=self.base, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45,
+                env={**os.environ, "no_proxy": "127.0.0.1", "PYTHONIOENCODING": "utf-8"},
+            )
+            self.assertEqual(proc_reinstall.returncode, 0, proc_reinstall.stderr + proc_reinstall.stdout)
+            self.assertFalse(stale_marker.exists())
+            self.assertGreaterEqual(state["gets"] - gets_before, 5)
+            self.assertEqual((current / "Payloads/kernel.macho").read_bytes(), wifi_kernel() + make_policy_anchor())
         finally:
             server.shutdown()
             server.server_close()
@@ -484,8 +502,68 @@ int main(void) {
         subprocess.run([str(exe)], check=True)
 
         hdr_text = header.read_text(encoding="utf-8")
-        for token in ('"-C", "-"', "PAD_GH_PKG_PARTIAL", "padGhDetectSystemProxy", "PadGhCancelled", "unlink(pkg)"):
+        for token in ('"-C", "-"', "PAD_GH_PKG_PARTIAL", "padGhDetectSystemProxy", "PadGhCancelled", "unlink(pkg)",
+                      "force_reinstall", '"--reinstall"'):
             self.assertIn(token, hdr_text)
+
+        if sys.platform.startswith("linux"):
+            fn_start = hdr_text.index("static inline PadGithubStatus PadGithubRunUpdateForChannelEx(")
+            fn_stop = hdr_text.index("static inline PadGithubStatus PadGithubRunRollbackEx(", fn_start)
+            fn_body = hdr_text[fn_start:fn_stop]
+            argv_exe = self.base / "reinstall_argv"
+            argv_src = r'''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+typedef enum {
+    PadGhOK = 0, PadGhInvalidArgument, PadGhCacheError, PadGhBusy,
+    PadGhDownloadFailed, PadGhDigestMismatch, PadGhSignatureFailed,
+    PadGhExtractionFailed, PadGhPythonFailed, PadGhUpdateFailed,
+    PadGhCancelled
+} PadGithubStatus;
+typedef struct { const char *p; } PadGhPart;
+typedef struct { bool force_reinstall; } PadGhRunOpts;
+#define PAD_GH_UPDATE "/private/var/ngpu/bin/pad-update"
+#define PAD_GH_PYTHON "/private/var/db/opd2404-update/pyruntime/Python.framework/Versions/Current/bin/python3"
+#define PAD_GH_RUNTIME "/private/var/db/opd2404-update/pyruntime"
+static bool padGhVersion(const char *s, PadGhPart c[3], const char **p) { (void)s; (void)c; *p = NULL; return true; }
+static bool padGhProxyValid(const char *s) { (void)s; return true; }
+static const char *padGhResolveOtaPubkey(bool *req) { *req = false; return NULL; }
+static bool padGhDetectSystemProxy(char *b, size_t n) { (void)b; (void)n; return false; }
+static PadGithubStatus PadGithubEnsurePythonEx(const char *p, const char **out, const PadGhRunOpts *o) {
+    (void)p; (void)o; *out = PAD_GH_PYTHON; return PadGhOK;
+}
+static int seen_reinstall = 0;
+static int seen_prerelease = 0;
+static char seen_ver[32] = {0};
+static int padGhRunEx(const char *const argv[], const char *rt, char *out, size_t cap, const PadGhRunOpts *o) {
+    (void)rt; (void)out; (void)cap; (void)o;
+    seen_reinstall = 0; seen_prerelease = 0; seen_ver[0] = 0;
+    for (int i = 0; argv[i]; ++i) {
+        if (!strcmp(argv[i], "--reinstall")) seen_reinstall = 1;
+        if (!strcmp(argv[i], "--prerelease")) seen_prerelease = 1;
+        if (!strcmp(argv[i], "--version") && argv[i + 1]) snprintf(seen_ver, sizeof(seen_ver), "%s", argv[i + 1]);
+    }
+    return 0;
+}
+''' + fn_body + r'''
+int main(void) {
+    PadGhRunOpts o = { .force_reinstall = false };
+    assert(PadGithubRunUpdateForChannelEx("0.6.81", false, NULL, &o) == PadGhOK);
+    assert(seen_reinstall == 0 && !strcmp(seen_ver, "0.6.81"));
+    o.force_reinstall = true;
+    assert(PadGithubRunUpdateForChannelEx("0.6.81", false, NULL, &o) == PadGhOK);
+    assert(seen_reinstall == 1 && !strcmp(seen_ver, "0.6.81"));
+    assert(PadGithubRunUpdateForChannelEx(NULL, true, NULL, &o) == PadGhOK);
+    assert(seen_reinstall == 1 && seen_prerelease == 1 && seen_ver[0] == 0);
+    return 0;
+}
+'''
+            subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(argv_exe)],
+                           input=argv_src, text=True, check=True)
+            subprocess.run([str(argv_exe)], check=True)
 
     @unittest.skipUnless(CC and sys.platform.startswith("linux"), "需要 Linux 本地套接字与 C 编译器")
     def test_boot_switch_detail_roundtrip(self):
@@ -510,7 +588,15 @@ int main(void) {
 static int gate = 1;
 static int authorized(int fd) { (void)fd; return gate; }
 static int next_target(unsigned id) { (void)id; return 0; }
-static int start_ota_job(const char *v, int pre) { (void)v; (void)pre; return 0; }
+static char last_ota_ver[64] = {0};
+static int last_ota_pre = -1;
+static int last_ota_reinstall = -1;
+static int start_ota_job(const char *v, int pre, int force_reinstall) {
+    snprintf(last_ota_ver, sizeof(last_ota_ver), "%s", v ? v : "");
+    last_ota_pre = pre;
+    last_ota_reinstall = force_reinstall;
+    return 0;
+}
 static uint64_t clock_gettime_nsec_np(int id) { (void)id; return 0; }
 static int sysctlbyname(const char *name, void *data, size_t *len, void *val, size_t size) {
     (void)val; (void)size;
@@ -553,6 +639,21 @@ int main(void) {
     query("restart fastboot\n", "OK\n");
     query("shutdown\n", "OK\n");
     query("restart none\n", "ERR");
+    query("ota-start\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "") && last_ota_pre == 0 && last_ota_reinstall == 0);
+    query("ota-start --prerelease\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "") && last_ota_pre == 1 && last_ota_reinstall == 0);
+    query("ota-start --reinstall\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "") && last_ota_pre == 0 && last_ota_reinstall == 1);
+    query("ota-start --reinstall --prerelease\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "") && last_ota_pre == 1 && last_ota_reinstall == 1);
+    query("ota-start --prerelease --reinstall\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "") && last_ota_pre == 1 && last_ota_reinstall == 1);
+    query("ota-start --reinstall v0.6.81\n", "OK\n");
+    assert(!strcmp(last_ota_ver, "v0.6.81") && last_ota_pre == 0 && last_ota_reinstall == 1);
+    query("ota-start --reinstall --rollback\n", "ERR invalid version\n");
+    query("ota-start --prerelease v0.6.81\n", "ERR invalid version\n");
+    query("ota-start \n", "ERR invalid version\n");
     g_ota_state = 1;
     query("shutdown\n", "ERR updating");
     query("restart android\n", "ERR updating");
@@ -603,15 +704,24 @@ int main(void) {
             "取消更新",
             "隐藏到状态栏",
             "回读校验新系统载荷",
+            "重刷最新版",
+            "放弃并重置",
+            "updateWindowRequestReinstall",
         ):
             self.assertIn(token, text)
 
+        popover = (ROOT / "userland/pad-companion/CaihongStatusPopover.h").read_text(encoding="utf-8")
+        for token in ("重刷最新版", "popoverReinstallLatestNow"):
+            self.assertIn(token, popover)
+
         bootd = (ROOT / "userland/boot-switch/boot-switch.c").read_text(encoding="utf-8")
-        for token in ('"ota-detail"', '"ota-cancel"', "PadGithubRunUpdateForChannelEx", "json_escape"):
+        for token in ('"ota-detail"', '"ota-cancel"', '"--reinstall"', "PadGithubRunUpdateForChannelEx", "json_escape"):
             self.assertIn(token, bootd)
 
         comp = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
-        for token in ('#import "CaihongUpdateWindow.h"', "CaihongUpdateWindowDelegate", "ota-detail", "ota-cancel", "popoverShowUpdateWindow"):
+        for token in ('#import "CaihongUpdateWindow.h"', "CaihongUpdateWindowDelegate", "ota-detail", "ota-cancel",
+                      "ota-start --reinstall", "popoverShowUpdateWindow", "popoverReinstallLatestNow",
+                      "updateWindowRequestReinstall"):
             self.assertIn(token, comp)
 
 

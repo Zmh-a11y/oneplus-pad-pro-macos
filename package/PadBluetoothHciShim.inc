@@ -18,8 +18,9 @@ struct PadBtVscShim {
     static constexpr size_t kTxBufCap = PAD_BT_PKT_MAX;
     static constexpr size_t kRxBufCap = 16384u;
     static constexpr size_t kReplyReserve = 64u;
-    // One LE-ready event, one ATT reply per security slot and a failed address command.
-    static constexpr size_t kTickReserve = 14u + 14u * PAD_BT_LESEC_LINKS_MAX + 7u;
+    // Peak single-tick emission: expire_inflight (7+4+34+34 = 79 B) + lerdy (14 B) +
+    // lesec (14 * PAD_BT_LESEC_LINKS_MAX = 56 B) + rand_addr fail CC (7 B) = 156 B; reserve 256 B.
+    static constexpr size_t kTickReserve = 256u;
 
     // 4400B H4 出站帧重组缓冲（/dev/cu.BLTH -> WCN7850）
     uint8_t txBuf[PAD_BT_PKT_MAX];
@@ -338,8 +339,7 @@ struct PadBtVscShim {
     // Match the worker's pop/pull constraints. Bytes beyond a fairness limit
     // need another pass, but a held command must wait for the controller.
     bool txRunnable(bool ttyQueued, size_t space) const {
-        if (engine.chip_q_count && !engine.host_cmd_inflight_cnt && !engine.intern_inflight_op &&
-            space >= PAD_BT_CHIP_Q_PKT_MAX) return true;
+        if (pad_bt_chip_q_head_runnable(&engine) && space >= PAD_BT_CHIP_Q_PKT_MAX) return true;
         if (txReady) return space >= txHave;
         if (scoSliceCount) return space >= scoSliceLen[scoSliceHead];
         if (rxFreeSpace() < kReplyReserve) return false;

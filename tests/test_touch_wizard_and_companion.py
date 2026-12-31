@@ -379,7 +379,8 @@ class PackagingTests(unittest.TestCase):
             manifest = json.loads((folder / "manifest.json").read_bytes())
             self.assertEqual(manifest, json.loads((folder / "report.json").read_bytes()))
             self.assertEqual(manifest["cdhash"], cdhash)
-            self.assertEqual(set(manifest["files"]), {"bin/pad-companion", module.PLIST, "bin/pad-update", "bin/pad-diag.sh"})
+            self.assertEqual(set(manifest["files"]), {"bin/pad-companion", module.PLIST, "bin/pad-update"})
+            self.assertTrue((folder / "bin/pad-diag.sh").is_file())
         self.assertEqual(calls[-1][1:4], [f"-S{module.SRC.with_name('entitlements.plist')}",
                                          "-Hsha256", f"-I{module.IDENT}"])
         self.assertEqual(switch.verify_macho_cdhash(data, module.IDENT)["cdhash"], cdhash)

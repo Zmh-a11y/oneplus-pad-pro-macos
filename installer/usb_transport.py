@@ -404,12 +404,18 @@ _WIN_USB_DEVICE_RE = re.compile(r"VID_(?:1D6B&PID_0104|18D1&PID_D001)(?:&MI_\w+)
 
 def discover_posix_ports(serial=None):
     if sys.platform == "darwin":
+        any_ok = False
+        last_err = None
+
         def _query_ioreg(cmd):
+            nonlocal any_ok, last_err
             try:
                 raw = subprocess.check_output(cmd)
                 tree = plistlib.loads(raw)
-            except Exception:
+            except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError) as exc:
+                last_err = exc
                 return []
+            any_ok = True
             return [tree] if isinstance(tree, dict) else (tree if isinstance(tree, list) else [])
 
         def walk(node, identity=None, vid=None, pid=None):
@@ -424,19 +430,52 @@ def discover_posix_ports(serial=None):
             for child in (node.get("IORegistryEntryChildren") or []):
                 yield from walk(child, identity, vid, pid)
 
-        # macOS 需加 -l 才能列出 IOUSBHostDevice 的完整属性字典；无命中时回退全树兼容旧环境与测试桩。
-        entries = [
-            row
-            for root in _query_ioreg(["ioreg", "-a", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"])
-            for row in walk(root)
-        ]
-        if not entries:
-            entries = [
+        def _merge_rows(merged, rows):
+            for name, ident, vid, pid in rows:
+                prev = merged.get(name)
+                if prev is None:
+                    merged[name] = (ident, vid, pid)
+                else:
+                    merged[name] = (
+                        prev[0] or ident,
+                        prev[1] if prev[1] is not None else vid,
+                        prev[2] if prev[2] is not None else pid,
+                    )
+
+        def _match_from(merged):
+            rows = [(name, ident, vid, pid) for name, (ident, vid, pid) in merged.items()]
+            exact = sorted({name for name, ident, _, _ in rows if not serial or ident == serial})
+            fallback = sorted({
+                name for name, ident, vid, pid in rows
+                if (ident == "caihong-installer"
+                    or (isinstance(vid, int) and isinstance(pid, int)
+                        and (f"{vid:04x}", f"{pid:04x}") in INSTALLER_USB_VID_PIDS))
+            })
+            return exact, fallback
+
+        # macOS 需加 -r -l 才能以 IOUSBHostDevice 为根递归展开完整属性字典；
+        # 若首次查询为空或未命中目标序列号，依次回退全树 -l 与紧凑全树以兼容非标准节点与旧测试桩。
+        merged = {}
+        _merge_rows(
+            merged,
+            (
                 row
-                for root in _query_ioreg(["ioreg", "-a", "-p", "IOService"])
+                for root in _query_ioreg(["ioreg", "-a", "-r", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"])
                 for row in walk(root)
-            ]
-        exact = sorted({name for name, ident, _, _ in entries if not serial or ident == serial})
+            ),
+        )
+        exact, fallback = _match_from(merged)
+        need_fallback = (not merged) or (bool(serial) and not exact and len(fallback) != 1)
+        if need_fallback:
+            for fb_cmd in (["ioreg", "-a", "-l", "-p", "IOService"], ["ioreg", "-a", "-p", "IOService"]):
+                _merge_rows(merged, (row for root in _query_ioreg(fb_cmd) for row in walk(root)))
+                exact, fallback = _match_from(merged)
+                if (not serial and merged) or (serial and exact):
+                    break
+
+        if not any_ok and last_err is not None:
+            raise last_err
+
         if not serial:
             dev_glob = sorted(str(p) for p in Path("/dev").glob("cu.usbmodem*"))
             return sorted(set(exact) | set(dev_glob))
@@ -448,12 +487,6 @@ def discover_posix_ports(serial=None):
         )
         if dev_serial_hits:
             return dev_serial_hits
-        fallback = sorted({
-            name for name, ident, vid, pid in entries
-            if (ident == "caihong-installer"
-                or (isinstance(vid, int) and isinstance(pid, int)
-                    and (f"{vid:04x}", f"{pid:04x}") in INSTALLER_USB_VID_PIDS))
-        })
         return fallback if len(fallback) == 1 else []
     exact = []
     fallback = []

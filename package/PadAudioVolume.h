@@ -185,7 +185,9 @@ static inline void pad_audio_state_encode(const PadAudioPersistedState *st, uint
     const uint32_t w0 = PAD_AUDIO_STATE_MAGIC;
     const uint32_t w1 = ((uint32_t)PAD_AUDIO_STATE_VERSION) | ((uint32_t)flags << 16);
     const uint32_t w2 = ((uint32_t)vm) | ((uint32_t)vl << 16);
-    const uint32_t w3 = ((uint32_t)vr) | (((w0 ^ w1 ^ w2 ^ (uint32_t)vr) & 0xffffu) << 16);
+    const uint32_t acc = w0 ^ w1 ^ w2 ^ (uint32_t)vr;
+    const uint16_t chk = (uint16_t)((acc ^ (acc >> 16)) & 0xffffu);
+    const uint32_t w3 = ((uint32_t)vr) | ((uint32_t)chk << 16);
     const uint32_t words[4] = { w0, w1, w2, w3 };
     for (unsigned i = 0u; i < 4u; ++i) {
         out[i * 4u + 0u] = (uint8_t)(words[i] & 0xffu);
@@ -212,7 +214,8 @@ static inline bool pad_audio_state_decode(const uint8_t *buf, uint32_t len, PadA
     const uint16_t vl = (uint16_t)(w2 >> 16);
     const uint16_t vr = (uint16_t)(w3 & 0xffffu);
     const uint16_t chk = (uint16_t)(w3 >> 16);
-    const uint16_t expect = (uint16_t)((w0 ^ w1 ^ w2 ^ (uint32_t)vr) & 0xffffu);
+    const uint32_t acc = w0 ^ w1 ^ w2 ^ (uint32_t)vr;
+    const uint16_t expect = (uint16_t)((acc ^ (acc >> 16)) & 0xffffu);
     if (chk != expect || vm > 1000u || vl > 1000u || vr > 1000u) return false;
     out->volume = (float)vm / 1000.0f;
     out->volume_l = (float)vl / 1000.0f;

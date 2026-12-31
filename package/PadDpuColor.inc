@@ -457,10 +457,15 @@ IOReturn padSelectColorId(uint32_t colorID) {
 bool padRestoreColor(bool handoff=false) {
     if (!padColor) return true;
     PadColor &s = *padColor;
+    const bool hasNs = (&opd2404_night_shift_kelvin != nullptr);
+    const int curNs = hasNs ? __atomic_load_n(&opd2404_night_shift_kelvin, __ATOMIC_ACQUIRE) : 0;
+    const bool nsNeedsSync = !handoff && hasNs && (s.lastAppliedNightShiftKelvin != curNs);
     bool ok = true;
-    const uint32_t blocks = (s.pcc || s.dirty ? 16u : 0) | (s.gc || s.dirty ? 32u : 0);
+    const uint32_t pccBlock = (!nsNeedsSync && (s.pcc || s.dirty)) ? 16u : 0u;
+    const uint32_t gcBlock = (s.gc || s.dirty) ? 32u : 0u;
+    const uint32_t blocks = pccBlock | gcBlock;
     if (blocks && (!handoff || s.saved)) {
-        const IOReturn rc = padColorApply(blocks,&s.table,&s.applied,!handoff && s.gc,!handoff && s.pcc);
+        const IOReturn rc = padColorApply(blocks,&s.table,&s.applied,!handoff && s.gc,!handoff && !nsNeedsSync && s.pcc);
         ok &= (rc == kIOReturnSuccess);
     }
     if (!handoff) {
@@ -471,13 +476,19 @@ bool padRestoreColor(bool handoff=false) {
         if (s.igcMode) ok &= (padSetIgcInternal(s.igcMode, s.igcManual) == kIOReturnSuccess);
         if (s.gamutMode) ok &= (padSetGamutInternal(s.gamutMode, s.gamutManual) == kIOReturnSuccess);
     }
-    if (ok) {
-        s.dirty = false;
-        s.lastAppliedNightShiftKelvin = -1;
-        if (!handoff && &opd2404_night_shift_kelvin) {
-            const IOReturn nsRc = padSyncNightShift();
-            if (nsRc != kIOReturnSuccess && nsRc != kIOReturnNotReady) ok = false;
+    bool nsSynced = !nsNeedsSync;
+    if (ok && nsNeedsSync) {
+        // 仅当目标夜览色温与上次下发不一致时，延迟交由 padSyncNightShift() 执行单次 PCC 合成提交，避免双次 DSPP Flush。
+        const IOReturn nsRc = padSyncNightShift();
+        if (nsRc == kIOReturnSuccess) {
+            nsSynced = true;
+        } else if (nsRc != kIOReturnNotReady) {
+            ok = false;
         }
+    }
+    if (ok) {
+        if (nsSynced) s.dirty = false;
+        if (handoff) s.lastAppliedNightShiftKelvin = -1;
     }
     return ok;
 }

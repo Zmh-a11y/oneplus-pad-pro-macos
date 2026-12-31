@@ -772,8 +772,8 @@ extern "C" void opd2404_pogo_battery(IOService *service, uint8_t level, uint8_t 
     if (!service || level == 0 || level > 100) return;
     const uint8_t clamped = level;
     // Tinno 磁吸键盘充电状态编码：3=充电中、2=已充满、0/1=未充电。
-    const bool isCharging = (chargeState == 3u) || (chargeCurrentMa > 0);
     const bool isFull = (chargeState == 2u);
+    const bool isCharging = !isFull && ((chargeState == 3u) || (chargeCurrentMa > 0));
     const uint32_t flags = (isCharging ? 1u : 0u) | ((isCharging || isFull) ? 2u : 0u);
     service->setProperty("BatteryPercent", uint32_t(clamped), 32);
     service->setProperty("BatteryStatusFlags", flags, 32);

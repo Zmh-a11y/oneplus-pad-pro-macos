@@ -2303,23 +2303,40 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
             snapshot_.updatedAt = wallSec();
             return false;
         }
+        auto deriveChromeAppRoot = [](const std::string &binPath) -> std::string {
+            const size_t macosPos = binPath.rfind("/Contents/MacOS/");
+            if (macosPos != std::string::npos && macosPos >= 4 &&
+                binPath.compare(macosPos - 4, 4, ".app") == 0) {
+                return binPath.substr(0, macosPos);
+            }
+            const size_t appPos = binPath.rfind(".app/");
+            return (appPos == std::string::npos || appPos == 0) ? std::string() : binPath.substr(0, appPos + 4);
+        };
+        auto hasQuarantineAttr = [](const std::string &path) -> bool {
+            return !path.empty() &&
+                   getxattr(path.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0;
+        };
         auto clearQuarantine = [&](const std::string &path) -> bool {
-            if (path.empty()) return false;
-            if (getxattr(path.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) < 0)
-                return false;
+            if (!hasQuarantineAttr(path)) return false;
             if (removexattr(path.c_str(), "com.apple.quarantine", XATTR_NOFOLLOW) == 0) {
                 logLine("cleared com.apple.quarantine on " + path);
                 return true;
             }
+            logLine("failed to clear com.apple.quarantine on " + path +
+                    " (errno=" + std::to_string(errno) + ")");
             return false;
         };
-        auto deriveChromeAppRoot = [](const std::string &binPath) -> std::string {
-            const size_t pos = binPath.find(".app/");
-            return pos == std::string::npos ? std::string() : binPath.substr(0, pos + 4);
-        };
         const std::string chromeAppRoot = deriveChromeAppRoot(config_.chromeBin);
+        const std::string chromeFrameworksDir =
+            chromeAppRoot.empty() ? std::string() : (chromeAppRoot + "/Contents/Frameworks");
+        auto isChromeQuarantined = [&]() -> bool {
+            return hasQuarantineAttr(config_.chromeBin) ||
+                   hasQuarantineAttr(chromeAppRoot) ||
+                   hasQuarantineAttr(chromeFrameworksDir);
+        };
         (void)clearQuarantine(config_.chromeBin);
         (void)clearQuarantine(chromeAppRoot);
+        (void)clearQuarantine(chromeFrameworksDir);
         seedProfileFromWebApp(profileDir_, config_.webappDir);
         mkdirsRecursive(profileDir_, 0700);
         reapStaleProfileChrome();
@@ -2336,17 +2353,7 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
             buildConsolidatedChromeArgs(config_.chromeBin, profileDir_, port, loginWindow, config_.loginUrl);
         pid_t pid = spawnDetachedGroup(args);
         if (pid <= 0) {
-            // 若 Chrome 仍带有隔离属性导致首次拦截，再尝试清除隔离属性后重试一次。
-            if (clearQuarantine(chromeAppRoot) || clearQuarantine(config_.chromeBin)) {
-                pid = spawnDetachedGroup(args);
-            }
-        }
-        if (pid <= 0) {
-            const bool quarantined =
-                getxattr(config_.chromeBin.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0 ||
-                (!chromeAppRoot.empty() &&
-                 getxattr(chromeAppRoot.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0);
-            setError(quarantined
+            setError(isChromeQuarantined()
                          ? "Failed to spawn Chrome (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"/Applications/Google Chrome.app\")"
                          : "Failed to spawn Chrome (请确认 Google Chrome 可正常启动)");
             noteLaunchFailure();
@@ -2367,7 +2374,23 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
     }
 
     if (!attachWs(config_.attachTimeoutSec)) {
-        setError("Failed to attach to Chrome CDP target");
+        const bool quarantinedAfterSpawn = config_.externalCdpHttp.empty() && [&]() -> bool {
+            const size_t macosPos = config_.chromeBin.rfind("/Contents/MacOS/");
+            const std::string appRoot =
+                (macosPos != std::string::npos && macosPos >= 4 &&
+                 config_.chromeBin.compare(macosPos - 4, 4, ".app") == 0)
+                    ? config_.chromeBin.substr(0, macosPos)
+                    : std::string();
+            const std::string fwDir = appRoot.empty() ? std::string() : (appRoot + "/Contents/Frameworks");
+            return getxattr(config_.chromeBin.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0 ||
+                   (!appRoot.empty() &&
+                    getxattr(appRoot.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0) ||
+                   (!fwDir.empty() &&
+                    getxattr(fwDir.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0);
+        }();
+        setError(quarantinedAfterSpawn
+                     ? "Failed to attach to Chrome CDP target (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"/Applications/Google Chrome.app\")"
+                     : "Failed to attach to Chrome CDP target");
         teardownChrome("no devtools target", false);
         noteLaunchFailure();
         return false;

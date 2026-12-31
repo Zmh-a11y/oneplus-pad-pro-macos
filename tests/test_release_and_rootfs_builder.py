@@ -385,9 +385,15 @@ class ReleaseTests(TempCase):
                      "kernel/prelink/" + release.KIT + "/fileset_segmented.py",
                      "kernel/prelink/" + release.PROFILE, "userland/addon/bin/coverd",
                      "userland/boot-switch/" + switch.BINARY, "userland/pad-companion/" + companion.BINARY,
+                     "userland/addon/bin/pad-diag.sh",
                      "userland/pad-osk/" + osk.BINARY, "userland/wifi-service/" + wifi_svc.BINARY,
                      "host_tools/lzfse", "host_tools/mkapfs", "host_tools/apfsck"):
             self.assertTrue((dest / name).is_file(), name)
+        diag_bytes = (dest / "userland/addon/bin/pad-diag.sh").read_bytes()
+        self.assertTrue(diag_bytes.startswith(b"#!/bin/sh\n"))
+        self.assertNotIn(b"\r\n", diag_bytes)
+        comp_manifest = json.loads((dest / "userland/pad-companion/report.json").read_text(encoding="utf-8"))
+        self.assertNotIn("bin/pad-diag.sh", comp_manifest["files"])
         self.assertFalse(list(dest.rglob("unrelated.o")))
         job = dest / "userland/addon" / prebuilt.WIFI_SUPPLICANT[-1]
         self.assertEqual(plistlib.loads(job.read_bytes())["ThrottleInterval"], 1)

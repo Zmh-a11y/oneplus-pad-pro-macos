@@ -373,12 +373,35 @@ void phyInit() {
 }
 
 static bool gUtmiPipeSelected = false;
+static IOLock *gQmpLock = nullptr;
+
+// 串行化 QMP USB3/DP COM 模式切换、PHY 重初始化与 QSCRATCH UTMI/PIPE 时钟切换，
+// 防止 dpWorker 与 usb-role 线程交错写寄存器导致 COM/PIPE 时钟状态撕裂。
+static IOLock *qmpLock() {
+    IOLock *l = __atomic_load_n(&gQmpLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&gQmpLock, &empty, fresh, false,
+                                     __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return empty;
+    }
+    return fresh;
+}
+
+struct QmpGuard {
+    IOLock *lock;
+    QmpGuard() : lock(qmpLock()) { if (lock) IOLockLock(lock); }
+    ~QmpGuard() { if (lock) IOLockUnlock(lock); }
+};
 
 // Mainline Linux drivers/usb/dwc3/dwc3-qcom.c: dwc3_qcom_select_utmi_clk().
 // QSCRATCH_GENERAL_CFG (+0x08): bit 8 = PIPE_UTMI_CLK_DIS, bit 0 = PIPE_UTMI_CLK_SEL,
 // bit 3 = PIPE3_PHYSTATUS_SW. Required whenever QMP USB3 PHY PIPE clock is unavailable
 // (including 4-lane DisplayPort Pin Assignment C/E where QMP powers down USB3 PCS).
-void selectUtmiClock() {
+void selectUtmiClockLocked() {
     if (!gScratch.va) return;
     volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
     *cfg = *cfg | (1u << 8); barrier(); IOSleep(1);
@@ -387,7 +410,7 @@ void selectUtmiClock() {
     __atomic_store_n(&gUtmiPipeSelected, true, __ATOMIC_RELEASE);
 }
 
-void selectPipeClock() {
+void selectPipeClockLocked() {
     if (!gScratch.va) return;
     volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
     *cfg = *cfg | (1u << 8); barrier(); IOSleep(1);
@@ -416,7 +439,8 @@ void vbusOverride(bool on) {
 // OPD2404 stock DTS wires GPIO29 as function "usb_phy" (hardware TYPEC portselect).
 // When PMIC GLINK altmode explicitly provides orientation (useSwOri == true), drive SW_PORTSELECT;
 // otherwise leave SW_PORTSELECT_MUX=0 so QMP follows the hardware GPIO29 usb_phy pin directly.
-bool qmpInit(bool useSwOri, bool reverse) {
+// Must be called with gQmpLock held.
+bool qmpInitLocked(bool useSwOri, bool reverse) {
     Region tlmm = {};
     if (mapRegion(tlmm, 0x0f100000ULL, 0x20000)) {
         const uint32_t cfg = tlmm.va[(29u * 0x1000u) / 4];
@@ -837,7 +861,7 @@ public:
         // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk, snps,dis_u3_susphy
         write(0x200, read(0x200) & ~((1u << 6) | (1u << 8)));
         write(0x2c0, read(0x2c0) & ~(1u << 17));
-        if (!gSuperSpeed) write(0x700, read(0x700) & ~7u); // High Speed fallback
+        if (!__atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE)) write(0x700, read(0x700) & ~7u); // High Speed fallback
         native_usb_stats[16] = read(0x700);
         native_usb_stats[17] = read(0x110);
         native_usb_stats[18] = read(0x200);
@@ -895,9 +919,13 @@ bool bringUp() {
     stage(7);
     phyInit();
     IOSleep(2);
-    const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
-    gSuperSpeed = qmpInit(ori >= 0, ori == 1);
-    if (!gSuperSpeed) selectUtmiClock();
+    {
+        QmpGuard qmpGuard;
+        const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
+        const bool ss = qmpInitLocked(ori >= 0, ori == 1);
+        __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
+        if (!ss) selectUtmiClockLocked();
+    }
     stage(8);
     Region window = {};
     if (!mapRegion(window, kAppleWindow, 0x1000)) { stage(-8); return false; }
@@ -1045,15 +1073,17 @@ static bool setCoreRole(int role) {
 }
 
 static void followOrientation() {
+    QmpGuard qmpGuard;
     const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
     // If DisplayPort already owns the QMP combo PHY, PadDp::phyEnsureComDpMode() already
     // configured kComTypecCtrl orientation & kComPhyModeCtrl; do not tear down the combo PHY.
     if (&opd2404_dp_phy_active && opd2404_dp_phy_active()) return;
     const uint32_t reverse = ori < 0 ? 2u : uint32_t(ori == 1);
-    if (gSuperSpeed && reverse != native_usb_stats[34]) {
-        gSuperSpeed = qmpInit(ori >= 0, ori == 1);
+    if (__atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE) && reverse != native_usb_stats[34]) {
+        const bool ss = qmpInitLocked(ori >= 0, ori == 1);
+        __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
         ++gQmpReinitCount;
-        if (!gSuperSpeed) selectUtmiClock();
+        if (!ss) selectUtmiClockLocked();
     }
 }
 
@@ -1165,7 +1195,7 @@ static void hostStats();
 
 // 仅向本端口分配标准总线电流，沿用系统已声明的较低限额。
 static uint32_t hostBudget() {
-    uint32_t ma = gSuperSpeed ? 900u : 500u;
+    uint32_t ma = __atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE) ? 900u : 500u;
     gHostResources = false;
     OSDictionary *match = IOService::serviceMatching("AppleUSBHostResources");
     OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
@@ -1391,7 +1421,7 @@ static void roleThread(void *, wait_result_t) {
                 // If CC/Altmode orientation arrived after Host mode started and SuperSpeed port
                 // has not trained yet (CCS == 0), re-orient the QMP PHY so USB 3.x works either way.
                 const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
-                if (hostDomainOn() && ori >= 0 && gSuperSpeed &&
+                if (hostDomainOn() && ori >= 0 && __atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE) &&
                     static_cast<uint32_t>(ori == 1 ? 1u : 0u) != native_usb_stats[34] &&
                     (native_usb_stats[50] & 1u) == 0u) {
                     followOrientation();
@@ -1457,11 +1487,13 @@ extern "C" void qcom_dwc3_altmode(uint16_t svid, uint8_t, uint8_t, uint8_t,
 }
 
 extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
+    QmpGuard qmpGuard;
     // 4-lane DisplayPort (mode=2) dedicates all four QMP lanes to DP and stops the
     // QMP USB3 PCS PIPE clock. Switch DWC3 QSCRATCH to UTMI-as-PIPE BEFORE switching
     // QMP COM mode so USB 2.0 hubs/peripherals stay alive and xHCI HCRST/CNR never hangs.
     if (dpActive && fourLane) {
-        selectUtmiClock();
+        selectUtmiClockLocked();
+        __atomic_store_n(&gSuperSpeed, false, __ATOMIC_RELEASE);
     }
     Region phy = {};
     if (!mapRegion(phy, kQmpPhy, 0x3000)) return;
@@ -1484,10 +1516,19 @@ extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
     if (__atomic_load_n(&gUtmiPipeSelected, __ATOMIC_ACQUIRE)) {
         if (!dpActive && gGcc.va && !(&opd2404_dp_phy_active && opd2404_dp_phy_active())) {
             const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
-            gSuperSpeed = qmpInit(ori >= 0, ori == 1);
-            if (gSuperSpeed) selectPipeClock();
-        } else if (dpActive && !fourLane && usb3Ready) {
-            selectPipeClock();
+            const bool ss = qmpInitLocked(ori >= 0, ori == 1);
+            __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
+            if (ss) selectPipeClockLocked();
+        } else if (dpActive && !fourLane) {
+            // 从 4-lane DP 切回 2-lane DP+USB3 时 USB3 PCS 先前已被关闭，须先确认或重建 USB3 PCS，
+            // 严禁在 gSuperSpeed==false 时仅凭瞬态 status 位切回死的 PIPE 时钟。
+            bool ss = __atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE);
+            if (!ss && gGcc.va) {
+                const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
+                ss = qmpInitLocked(ori >= 0, ori == 1);
+                __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
+            }
+            if (ss && usb3Ready) selectPipeClockLocked();
         }
     }
 }
@@ -1702,7 +1743,8 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         "  ucsi: st=%u ver=0x%x conn=%d usb=%d partner=%d status=0x%x cci=0x%x chg=%u err=%u\n"
         "  xdci: start=%u pwr_on=%u pwr_off=%u forced=%u rc=0x%x ps=%u desc=%u/%u rst=0x%x dsts=0x%x gctl=0x%x ltssm=0x%x\n"
         "  xhci: fault=%u pm_err=%u budget_ma=%u resources=%u st=0x%x pm_req=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx sec=%u polls=%u iman1=0x%x iman2=0x%x\n",
-        static_cast<int>(native_usb_stats[0]), native_usb_stats[1], gDwc3Ver, gSuperSpeed ? 1u : 0u,
+        static_cast<int>(native_usb_stats[0]), native_usb_stats[1], gDwc3Ver,
+        __atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE) ? 1u : 0u,
         native_usb_stats[9], native_usb_stats[5], native_usb_stats[6],
         native_usb_stats[7], gSmmuIdr2, gSmmuTcr2,
         gfsr, cbfsr, (unsigned long long)cbfar, fsynr0, native_usb_stats[8], native_usb_stats[33],

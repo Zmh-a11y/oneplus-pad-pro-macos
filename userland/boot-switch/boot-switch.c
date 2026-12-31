@@ -797,6 +797,7 @@ typedef struct {
     enum OtaJobKind kind;
     char ver[48];
     int allow_prerelease;
+    int force_reinstall;
 } OtaJobArg;
 
 static void *ota_worker(void *arg)
@@ -804,11 +805,13 @@ static void *ota_worker(void *arg)
     enum OtaJobKind kind = OTA_JOB_UPDATE;
     char ver[48] = {0};
     int allow_prerelease = 0;
+    int force_reinstall = 0;
     if (arg) {
         OtaJobArg *job = (OtaJobArg *)arg;
         kind = job->kind;
         strlcpy(ver, job->ver, sizeof(ver));
         allow_prerelease = job->allow_prerelease;
+        force_reinstall = job->force_reinstall;
         free(job);
     }
     PadGhRunOpts opts;
@@ -822,6 +825,7 @@ static void *ota_worker(void *arg)
     } else {
         opts.commit_gate = ota_commit_gate;
         opts.cancel_flag = &g_ota_cancel_req;
+        opts.force_reinstall = (force_reinstall != 0);
         st = PadGithubRunUpdateForChannelEx(
             ver[0] ? ver : NULL, allow_prerelease != 0, NULL, &opts);
     }
@@ -883,9 +887,10 @@ static void *ota_worker(void *arg)
     return NULL;
 }
 
-static int start_ota_job(const char *version, int allow_prerelease)
+static int start_ota_job(const char *version, int allow_prerelease, int force_reinstall)
 {
     int is_rollback = (version && !strcmp(version, "--rollback"));
+    if (is_rollback && force_reinstall) return -2;
     PadGhPart core[3];
     const char *pre = NULL;
     if (!is_rollback && version &&
@@ -933,6 +938,7 @@ static int start_ota_job(const char *version, int allow_prerelease)
     arg->kind = is_rollback ? OTA_JOB_ROLLBACK : OTA_JOB_UPDATE;
     if (!is_rollback && version && *version) strlcpy(arg->ver, version, sizeof(arg->ver));
     arg->allow_prerelease = (!is_rollback && (allow_prerelease || pre != NULL)) ? 1 : 0;
+    arg->force_reinstall = (!is_rollback && force_reinstall) ? 1 : 0;
     pthread_t th;
     if (pthread_create(&th, NULL, ota_worker, arg) != 0) {
         free(arg);
@@ -1075,20 +1081,46 @@ static void serve_client(int fd)
             response = "OK idle\n";
         }
     } else if (!strcmp(line, "ota-rollback")) {
-        int rc = start_ota_job("--rollback", 0);
+        int rc = start_ota_job("--rollback", 0, 0);
         if (rc == 0) response = "OK\n";
         else if (rc == -1) response = "ERR busy\n";
         else response = "ERR ota-rollback\n";
     } else if (!strcmp(line, "ota-start") || !strncmp(line, "ota-start ", 10)) {
-        const char *arg = line[9] == ' ' ? line + 10 : NULL;
-        int rc;
-        if (arg && !strcmp(arg, "--prerelease")) {
-            rc = start_ota_job(NULL, 1);
-        } else if (arg && !strcmp(arg, "--rollback")) {
-            rc = -2;
-        } else {
-            rc = start_ota_job(arg, 0);
+        const char *p = line[9] == ' ' ? line + 10 : "";
+        const char *ver_tok = NULL;
+        char ver_buf[48] = {0};
+        int allow_pre = 0;
+        int reinstall = 0;
+        int bad_args = 0;
+        while (*p) {
+            while (*p == ' ') ++p;
+            if (!*p) break;
+            const char *tok_start = p;
+            while (*p && *p != ' ') ++p;
+            size_t tok_len = (size_t)(p - tok_start);
+            if (tok_len == 11 && !strncmp(tok_start, "--reinstall", 11)) {
+                reinstall = 1;
+            } else if (tok_len == 12 && !strncmp(tok_start, "--prerelease", 12)) {
+                allow_pre = 1;
+            } else if (tok_len >= 2 && tok_start[0] == '-' && tok_start[1] == '-') {
+                bad_args = 1;
+                break;
+            } else if (ver_tok != NULL || tok_len >= sizeof(ver_buf)) {
+                bad_args = 1;
+                break;
+            } else {
+                memcpy(ver_buf, tok_start, tok_len);
+                ver_buf[tok_len] = '\0';
+                ver_tok = ver_buf;
+            }
         }
+        if (line[9] == ' ' && !reinstall && !allow_pre && !ver_tok) {
+            bad_args = 1;
+        }
+        if (allow_pre && ver_tok != NULL) {
+            bad_args = 1;
+        }
+        int rc = bad_args ? -2 : start_ota_job(ver_tok, allow_pre, reinstall);
         if (rc == 0) response = "OK\n";
         else if (rc == -1) response = "ERR busy\n";
         else if (rc == -2) response = "ERR invalid version\n";

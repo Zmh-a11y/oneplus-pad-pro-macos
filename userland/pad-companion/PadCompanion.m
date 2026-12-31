@@ -1697,6 +1697,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, copy) NSString *lastCheckedUrl;
 @property (nonatomic, assign) BOOL lastCheckedPrerelease;
 @property (nonatomic, assign) BOOL allowPrereleaseUpdates;
+@property (nonatomic, assign) BOOL disableAutoUpdateCheck;
 @property (nonatomic, assign) BOOL autoFitRotatedWindows;
 @property (nonatomic, copy) NSString *oskLayoutMode;
 @property (nonatomic, strong) dispatch_queue_t axQueue;
@@ -1710,6 +1711,29 @@ typedef NS_ENUM(NSUInteger, PadPowerdSettingKey) {
     PadPowerdSettingAutoSleep = 4,
     PadPowerdSettingCount = 5,
 };
+
+static BOOL PadReadDisableAutoUpdateCheckPref(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id val = [defaults objectForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
+    if (val != nil) {
+        return [defaults boolForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
+    }
+    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+    Boolean valid = false;
+    Boolean disabled = CFPreferencesGetAppBooleanValue(
+        CFSTR(OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE),
+        CFSTR(PAD_COMPANION_ID), &valid);
+    return valid ? (disabled ? YES : NO) : NO;
+}
+
+static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
+    [[NSUserDefaults standardUserDefaults] setBool:disabled
+                                            forKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
+    CFPreferencesSetAppValue(CFSTR(OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE),
+                             disabled ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(PAD_COMPANION_ID));
+    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+}
 
 @implementation PadCompanionController {
     PadScrollTapContext _scrollCtx;
@@ -2052,6 +2076,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     [self syncPreferencesWithPowerdAllowRetry:YES];
     [self loadBarDisplayPreferences];
     self.allowPrereleaseUpdates = [defaults boolForKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
+    self.disableAutoUpdateCheck = PadReadDisableAutoUpdateCheckPref();
     if ([defaults objectForKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS] != nil) {
         self.autoFitRotatedWindows = [defaults boolForKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS];
     } else {
@@ -2094,9 +2119,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     [self pollOtaStatus];
 
     /* 开机静默检测一次 GitHub 最新版本，不弹窗打扰；支持 DisableAutoUpdateCheck 偏好跳过 */
-    const BOOL disableAutoUpdate = [[NSUserDefaults standardUserDefaults]
-        boolForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
-    if (opd2404_should_run_silent_update_check(disableAutoUpdate ? true : false)) {
+    if (opd2404_should_run_silent_update_check(self.disableAutoUpdateCheck ? true : false)) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weakSelf checkUpdatesSilently:YES];
@@ -2341,6 +2364,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     ctrl.reverseMouse = _scrollCtx.reverseMouse;
     ctrl.reverseTrackpad = _scrollCtx.reverseTrackpad;
     ctrl.allowPrerelease = self.allowPrereleaseUpdates;
+    ctrl.disableAutoUpdateCheck = self.disableAutoUpdateCheck;
     ctrl.checkingUpdate = self.checkingUpdate;
     ctrl.updatingOnline = self.updatingOnline;
     ctrl.otaPercent = self.otaPercent;
@@ -3900,7 +3924,9 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     });
 }
 
-- (void)launchOnlineUpdateCommandWithTag:(NSString *)cleanTag allowPrerelease:(BOOL)allowPre {
+- (void)launchOnlineUpdateCommandWithTag:(NSString *)cleanTag
+                         allowPrerelease:(BOOL)allowPre
+                          forceReinstall:(BOOL)forceReinstall {
     if (self.otaCommandPending || self.updatingOnline) return;
     NSString *normTag = nil;
     if (cleanTag.length > 0) {
@@ -3911,9 +3937,16 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     self.otaPendingTag = normTag;
     self.otaPendingPrerelease = allowPre;
 
-    NSString *cmd = normTag
-        ? [NSString stringWithFormat:@"ota-start %@", normTag]
-        : (allowPre ? @"ota-start --prerelease" : @"ota-start");
+    NSString *cmd = nil;
+    if (forceReinstall) {
+        cmd = normTag
+            ? [NSString stringWithFormat:@"ota-start --reinstall %@", normTag]
+            : (allowPre ? @"ota-start --reinstall --prerelease" : @"ota-start --reinstall");
+    } else {
+        cmd = normTag
+            ? [NSString stringWithFormat:@"ota-start %@", normTag]
+            : (allowPre ? @"ota-start --prerelease" : @"ota-start");
+    }
     /* 先显示准备状态，再异步发送指令。旧轮询结果不得覆盖新任务。 */
     NSUInteger generation = ++self.otaGeneration;
     self.otaCommandPending = YES;
@@ -3952,7 +3985,11 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     }];
 }
 
-- (void)runOnlineUpdateWithTag:(NSString *)tag {
+- (void)launchOnlineUpdateCommandWithTag:(NSString *)cleanTag allowPrerelease:(BOOL)allowPre {
+    [self launchOnlineUpdateCommandWithTag:cleanTag allowPrerelease:allowPre forceReinstall:NO];
+}
+
+- (void)runOnlineUpdateWithTag:(NSString *)tag forceReinstall:(BOOL)forceReinstall {
     if (self.updatingOnline || self.otaCommandPending) {
         if (self.otaJobIsRollback) {
             [self presentControlError:PadL(@"正在回退引导版本，请等待当前任务完成。",
@@ -3989,15 +4026,27 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *confirm = [[NSAlert alloc] init];
     confirm.alertStyle = NSAlertStyleInformational;
-    confirm.messageText = cleanTag
-        ? [NSString stringWithFormat:PadL(@"在线更新至 %@？", @"Update to %@?"), cleanTag]
-        : (self.allowPrereleaseUpdates
-           ? PadL(@"从预览版渠道在线更新系统？", @"Update from Pre-release Channel?")
-           : PadL(@"在线更新系统？", @"Update System Online?"));
-    confirm.informativeText = PadL(
-        @"更新将在本机直接完成并打开可视化进度看板，完整保留个人数据，旧版引导自动备份至回退槽。若网络波动会自动重试并从断点续传。\n\n通常约需 1~3 分钟。",
-        @"Runs directly on this tablet with a live progress dashboard. Personal data is preserved and previous boot files are backed up. Network drops auto-retry and resume.\n\nTypically takes 1-3 minutes.");
-    [confirm addButtonWithTitle:PadL(@"开始更新", @"Start Update")];
+    if (forceReinstall) {
+        confirm.messageText = cleanTag
+            ? [NSString stringWithFormat:PadL(@"重刷最新版本 %@？", @"Reinstall %@?"), cleanTag]
+            : (self.allowPrereleaseUpdates
+               ? PadL(@"重刷预览版渠道最新版本？", @"Reinstall Latest Pre-release?")
+               : PadL(@"重刷最新版本？", @"Reinstall Latest Release?"));
+        confirm.informativeText = PadL(
+            @"将清理该版本的本地缓存并重新下载完整更新包，再次组装写入启动分区。个人数据完整保留，当前引导自动备份至回退槽。\n\n通常约需 1~3 分钟。",
+            @"Clears the local package cache for this release, downloads a fresh copy, and rewrites the boot partition. Personal data is preserved and current boot files are backed up.\n\nTypically takes 1-3 minutes.");
+        [confirm addButtonWithTitle:PadL(@"开始重刷", @"Reinstall")];
+    } else {
+        confirm.messageText = cleanTag
+            ? [NSString stringWithFormat:PadL(@"在线更新至 %@？", @"Update to %@?"), cleanTag]
+            : (self.allowPrereleaseUpdates
+               ? PadL(@"从预览版渠道在线更新系统？", @"Update from Pre-release Channel?")
+               : PadL(@"在线更新系统？", @"Update System Online?"));
+        confirm.informativeText = PadL(
+            @"更新将在本机直接完成并打开可视化进度看板，完整保留个人数据，旧版引导自动备份至回退槽。若网络波动会自动重试并从断点续传。\n\n通常约需 1~3 分钟。",
+            @"Runs directly on this tablet with a live progress dashboard. Personal data is preserved and previous boot files are backed up. Network drops auto-retry and resume.\n\nTypically takes 1-3 minutes.");
+        [confirm addButtonWithTitle:PadL(@"开始更新", @"Start Update")];
+    }
     [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
     if ([confirm runModal] != NSAlertFirstButtonReturn) {
         return;
@@ -4006,13 +4055,23 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         return;
     }
 
-    [self launchOnlineUpdateCommandWithTag:cleanTag allowPrerelease:self.allowPrereleaseUpdates];
+    [self launchOnlineUpdateCommandWithTag:cleanTag
+                           allowPrerelease:self.allowPrereleaseUpdates
+                            forceReinstall:forceReinstall];
+}
+
+- (void)runOnlineUpdateWithTag:(NSString *)tag {
+    [self runOnlineUpdateWithTag:tag forceReinstall:NO];
 }
 
 #pragma mark - CaihongUpdateWindowDelegate
 
 - (void)updateWindowRequestCheck {
     [self actionCheckUpdates:nil];
+}
+
+- (void)updateWindowRequestReinstall {
+    [self actionReinstallLatestNow:nil];
 }
 
 - (void)updateWindowRequestCancel {
@@ -4115,6 +4174,18 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         ? self.lastCheckedTag
         : nil;
     [self runOnlineUpdateWithTag:targetTag];
+}
+
+- (void)actionReinstallLatestNow:(id)sender {
+    (void)sender;
+    NSString *targetTag = nil;
+    if (self.lastCheckedTag.length > 0 &&
+        (self.allowPrereleaseUpdates || !self.lastCheckedPrerelease) &&
+        (self.lastUpdateState == PAD_UPDATE_STATE_UP_TO_DATE ||
+         self.lastUpdateState == PAD_UPDATE_STATE_AVAILABLE)) {
+        targetTag = self.lastCheckedTag;
+    }
+    [self runOnlineUpdateWithTag:targetTag forceReinstall:YES];
 }
 
 - (void)actionShowMaintenanceGuide:(id)sender {
@@ -4289,13 +4360,25 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
             }
         }
     } else if (cmp == 0 || cmp == 1) {
+        BOOL canOnlineUpdate = (access(PAD_UPDATE_BIN_PATH, X_OK) == 0 && tag.length > 0);
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = PadL(@"当前已是最新版本", @"Up to Date");
         alert.informativeText = [NSString stringWithFormat:
             PadL(@"当前版本 v%@（远端最新 %@）。", @"Current version v%@ (latest %@)."),
             currentVer, tagLabel];
         [alert addButtonWithTitle:PadL(@"好", @"OK")];
-        [alert runModal];
+        if (canOnlineUpdate) {
+            [alert addButtonWithTitle:PadL(@"重刷最新版", @"Reinstall Latest")];
+            [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+            NSModalResponse resp = [alert runModal];
+            if (resp == NSAlertSecondButtonReturn) {
+                [self runOnlineUpdateWithTag:tag forceReinstall:YES];
+            } else if (resp == NSAlertThirdButtonReturn) {
+                [self actionOpenReleasesPage:nil];
+            }
+        } else {
+            [alert runModal];
+        }
     } else {
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = PadL(@"未能解析远端版本号", @"Could Not Parse Remote Version");
@@ -4448,6 +4531,13 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
     [self checkUpdatesSilently:NO];
 }
 
+- (void)actionToggleAutoUpdateCheck:(id)sender {
+    (void)sender;
+    self.disableAutoUpdateCheck = !self.disableAutoUpdateCheck;
+    PadWriteDisableAutoUpdateCheckPref(self.disableAutoUpdateCheck);
+    [self refreshAfterControlChange];
+}
+
 - (void)actionToggleBetaChannel:(id)sender {
     (void)sender;
     self.allowPrereleaseUpdates = !self.allowPrereleaseUpdates;
@@ -4508,8 +4598,10 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 }
 - (void)popoverSetPanelAutoMinHz:(int)hz { [self actionSetPanelMinHz:hz]; }
 - (void)popoverToggleBetaChannel { [self actionToggleBetaChannel:nil]; }
+- (void)popoverToggleAutoUpdateCheck { [self actionToggleAutoUpdateCheck:nil]; }
 - (void)popoverCheckUpdatesNow { [self actionCheckUpdates:nil]; }
 - (void)popoverOnlineUpgradeNow { [self actionOnlineUpgradeNow:nil]; }
+- (void)popoverReinstallLatestNow { [self actionReinstallLatestNow:nil]; }
 - (void)popoverShowUpdateWindow { [self actionShowUpdateWindow:nil]; }
 - (void)popoverClearOtaState { [self updateWindowRequestClear]; }
 - (void)popoverRetryRollback { [self updateWindowRequestRetryRollback]; }

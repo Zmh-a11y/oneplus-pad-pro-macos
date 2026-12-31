@@ -700,6 +700,7 @@ typedef struct pad_bt_engine {
     uint8_t           host_cmd_inflight_cnt;
     uint32_t          host_cmd_inflight_ms;
     uint8_t           hw_rand_addr_valid;
+    uint8_t           hw_rand_addr_known; /* 1=hw_rand_addr[6] 精确已知；0=未知来源回包需 madv 重同步 */
     uint8_t           hw_rand_addr[6];
     uint8_t           madv_dirty;
     uint8_t           madv_active_idx;
@@ -800,6 +801,7 @@ static inline void pad_bt_engine_clear_links(PadBtEngine *e) {
     e->host_cmd_inflight_cnt = 0u;
     e->host_cmd_inflight_ms = 0u;
     e->hw_rand_addr_valid = 0u;
+    e->hw_rand_addr_known = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
     e->madv_dirty = 0u;
     e->intern_inflight_op = 0u;
@@ -1661,6 +1663,15 @@ static inline void pad_bt_expire_inflight(PadBtEngine *e, uint32_t now_ms,
     }
 }
 
+static inline bool pad_bt_chip_q_head_runnable(const PadBtEngine *e) {
+    if (!e || e->chip_q_count == 0u || e->host_cmd_inflight_cnt > 0u || e->intern_inflight_op != 0u)
+        return false;
+    const PadBtChipCmdSlot *s = &e->chip_q[e->chip_q_head];
+    const uint16_t op = (s->len >= 4u && s->pkt[0] == 0x01u) ? pad_bt_rd16(s->pkt + 1u) : 0u;
+    if (op == 0x2005u && e->host_rand_addr_timed_out_cc != 0u) return false;
+    return true;
+}
+
 static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t *out, uint32_t *out_len) {
     if (!e || !out || !out_len) return false;
     pad_bt_expire_inflight(e, now_ms, NULL, NULL);
@@ -1784,7 +1795,7 @@ static inline void pad_bt_madv_program_slot(PadBtEngine *e, int slot_idx) {
     const PadBtMultiAdvSlot *s = &e->madv[slot_idx];
     if (!s->used || !s->enabled) return;
 
-    if (s->has_addr && (!e->hw_rand_addr_valid || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
+    if (s->has_addr && (!e->hw_rand_addr_valid || !e->hw_rand_addr_known || memcmp(e->hw_rand_addr, s->addr, 6u) != 0)) {
         if (e->le_conn_creating) {
             e->madv_need_addr_sync = 1u;
         } else {
@@ -2178,7 +2189,7 @@ static inline void pad_bt_madv_tick(PadBtEngine *e, uint32_t now_ms) {
             const uint32_t idx = (start + k) % PAD_BT_MULTI_ADV_MAX;
             const PadBtMultiAdvSlot *s = &e->madv[idx];
             if (s->used && s->enabled &&
-                (!s->has_addr || (e->hw_rand_addr_valid && memcmp(e->hw_rand_addr, s->addr, 6u) == 0))) {
+                (!s->has_addr || (e->hw_rand_addr_valid && e->hw_rand_addr_known && memcmp(e->hw_rand_addr, s->addr, 6u) == 0))) {
                 pick = (int)idx;
                 break;
             }
@@ -2647,6 +2658,7 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                     if (st == 0x00u && e->intern_inflight_len >= 10u) {
                         memcpy(e->hw_rand_addr, e->intern_inflight_pkt + 4u, 6u);
                         e->hw_rand_addr_valid = 1u;
+                        e->hw_rand_addr_known = 1u;
                     }
                     if (e->host_rand_addr_inflight != 0u) {
                         e->host_rand_addr_inflight = 0u;
@@ -2793,10 +2805,6 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             }
             if (op == 0x0c03u && st == 0u) {
                 pad_bt_engine_clear_links(e);
-                e->hw_rand_addr_valid = 0u;
-                e->host_rand_addr_direct_inflight = 0u;
-                e->host_rand_addr_direct_late_valid = 0u;
-                e->host_rand_addr_timed_out_cc = 0u;
             }
             if (op == 0x2005u) {
                 if (e->host_rand_addr_direct_inflight || e->host_rand_addr_direct_late_valid) {
@@ -2805,9 +2813,13 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                     if (st == 0x00u) {
                         memcpy(e->hw_rand_addr, e->host_rand_addr_direct_buf, 6u);
                         e->hw_rand_addr_valid = 1u;
+                        e->hw_rand_addr_known = 1u;
                     }
                 } else if (st == 0x00u) {
+                    /* 未匹配来源的 0x2005 成功回包：控制器已有随机地址（允许随机扫描），但具体 6B 未知，置 known=0 使 madv 重同步。 */
+                    memset(e->hw_rand_addr, 0, 6u);
                     e->hw_rand_addr_valid = 1u;
+                    e->hw_rand_addr_known = 0u;
                 }
             }
             if (op == 0x200eu) {

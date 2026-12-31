@@ -920,7 +920,7 @@ void phyWriteTbl(uintptr_t base, const RegPair *tbl, size_t n) {
 }
 
 void phyEnsureComDpMode(bool fourLane, bool reverse) {
-    gDp.phyComDpMode = true;
+    __atomic_store_n(&gDp.phyComDpMode, true, __ATOMIC_RELEASE);
     if (&qcom_qmp_set_dp_mode) {
         qcom_qmp_set_dp_mode(true, fourLane, reverse);
     } else {
@@ -959,7 +959,7 @@ bool phyAuxInit(bool fourLane, bool reverse) {
     // Program exact OPD2404 FDT aux-cfg0..9 settings
     phyWriteTbl(dpPhy, kFdtAuxCfg, sizeof(kFdtAuxCfg) / sizeof(kFdtAuxCfg[0]));
     wr32(dpPhy, kDpPhyAuxIntMask, 0x1fu);
-    gDp.phyAuxReady = true;
+    __atomic_store_n(&gDp.phyAuxReady, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1063,7 +1063,7 @@ bool phyPllEnable(uint32_t linkRateKhz, uint8_t lanes, bool reverse) {
     gDp.phyStat = rd32(dpPhy, kDpPhyStatus);
     if (!phy0 || !phy1) return false;
 
-    gDp.phyPowered = true;
+    __atomic_store_n(&gDp.phyPowered, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1122,8 +1122,8 @@ void phyPowerOff(bool keepAux) {
     IODelay(100);
     // keepAux=true keeps AUX + clamp alive (0x67) during link-rate retries!
     wr32(dpPhy, kDpPhyPdCtl, keepAux ? 0x67u : 0x02u);
-    if (!keepAux) gDp.phyAuxReady = false;
-    gDp.phyPowered = false;
+    if (!keepAux) __atomic_store_n(&gDp.phyAuxReady, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDp.phyPowered, false, __ATOMIC_RELEASE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,7 +1589,7 @@ void dpAdjustLevels(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p) 
 }
 
 bool dpTrainAt(uint32_t rateKhz, uint8_t lanes, bool reverse) {
-    gDp.trained = false;
+    __atomic_store_n(&gDp.trained, false, __ATOMIC_RELEASE);
     gDp.crOk = false;
     gDp.eqOk = false;
 
@@ -1723,9 +1723,9 @@ bool dpTrainAt(uint32_t rateKhz, uint8_t lanes, bool reverse) {
     gDp.trainV = v;
     gDp.trainP = p;
     if (eqOk) {
-        gDp.trained = true;
         gDp.linkRateKhz = rateKhz;
         gDp.linkLanes = lanes;
+        __atomic_store_n(&gDp.trained, true, __ATOMIC_RELEASE);
     }
     return eqOk;
 }
@@ -2492,13 +2492,13 @@ void dpTeardownLocked() {
     if (gDp.wcdLastOri != 0) {
         wcdSetDpAuxSwitch(0);
     }
-    gDp.trained = false;
+    __atomic_store_n(&gDp.trained, false, __ATOMIC_RELEASE);
     gDp.dpcdOk = false;
     gDp.mainlinkReady = false;
     gDp.tpgEnabled = false;
-    gDp.phyAuxReady = false;
-    if (gDp.phyComDpMode) {
-        gDp.phyComDpMode = false;
+    __atomic_store_n(&gDp.phyAuxReady, false, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gDp.phyComDpMode, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gDp.phyComDpMode, false, __ATOMIC_RELEASE);
         if (&qcom_qmp_set_dp_mode) {
             qcom_qmp_set_dp_mode(false, false, false);
         }
@@ -2946,7 +2946,7 @@ void dpWorker(void *, wait_result_t) {
         altCount = gDp.altCount;
         hpdHigh = (gDp.altSvid == 0xff01u && (gDp.altMux == 2u || gDp.altMux == 3u) && gDp.altHpd != 0);
         isTrained = gDp.trained;
-        isPowered = gDp.trained || gDp.phyAuxReady || gDp.wcdLastOri != 0;
+        isPowered = gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.wcdLastOri != 0;
         manualOff = gDp.manualDisabled;
         extAttached = gDp.extAttached;
         IOLockUnlock(gDp.lock);
@@ -2995,7 +2995,7 @@ void dpWorker(void *, wait_result_t) {
             if (cb) cb(false, cbCtx);
 
             IOLockLock(gDp.lock);
-            if (gDp.trained || gDp.phyAuxReady || gDp.wcdLastOri != 0) {
+            if (gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.wcdLastOri != 0) {
                 dpTeardownLocked();
             }
             IOLockUnlock(gDp.lock);
@@ -3275,7 +3275,10 @@ bool opd2404_dp_is_active(void) {
 }
 
 bool opd2404_dp_phy_active(void) {
-    return gDp.phyAuxReady || gDp.phyPowered || gDp.trained;
+    return __atomic_load_n(&gDp.phyComDpMode, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gDp.phyAuxReady, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gDp.phyPowered, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gDp.trained, __ATOMIC_ACQUIRE);
 }
 
 uint32_t opd2404_dp_dpu_frame_count(void) {

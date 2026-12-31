@@ -166,7 +166,8 @@ def _check_items(items, kind):
                 "/Contents/MacOS/" in name
                 or (name.startswith("addon/lib/") and name.endswith(".dylib"))
                 or (os.name == "nt" and name in {
-                    "addon/" + WIFI_SUPPLICANT[0], "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
+                    "addon/" + WIFI_SUPPLICANT[0], "addon/bin/pad-diag.sh",
+                    "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
                 })))
             info.mode = 0o755 if executable else 0o644
             info.size = path.stat().st_size

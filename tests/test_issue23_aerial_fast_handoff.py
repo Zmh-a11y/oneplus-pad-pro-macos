@@ -639,7 +639,7 @@ class Issue23WarmPoolStructure(unittest.TestCase):
         probe = (DEVICE / "package/PadIrisVideoProbe.cpp").read_text(encoding="utf-8")
         self.assertIn("kWarmPoolSlots = 24", probe)
         self.assertIn("kWarmPoolMaxBytes = 256ULL << 20", probe)
-        self.assertIn("kWarmZeroMaxBytes = 2ULL << 20", probe)
+        self.assertIn("kWarmZeroMaxBytes = 4ULL << 20", probe)
         self.assertIn("!b->cpu || !warmLock || v.core.state != QcomIrisCoreInit || v.core.suspended", probe)
         self.assertIn("qcom_iris_core_recover(&v.core);", probe)
         self.assertIn("qcom_iris_core_autosuspend(&v.core);", probe)

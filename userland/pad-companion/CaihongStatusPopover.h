@@ -33,6 +33,7 @@ typedef struct {
     BOOL reverseMouse;
     BOOL reverseTrackpad;
     BOOL allowPrerelease;
+    BOOL disableAutoUpdateCheck;
     BOOL checkingUpdate;
     BOOL updatingOnline;
     int otaPercent;
@@ -73,8 +74,10 @@ typedef struct {
 - (void)popoverSetPanelAutoMinHz:(int)hz;
 - (void)popoverSetPanelHz:(int)hz;
 - (void)popoverToggleBetaChannel;
+- (void)popoverToggleAutoUpdateCheck;
 - (void)popoverCheckUpdatesNow;
 - (void)popoverOnlineUpgradeNow;
+- (void)popoverReinstallLatestNow;
 - (void)popoverShowUpdateWindow;
 - (void)popoverClearOtaState;
 - (void)popoverRetryRollback;
@@ -897,7 +900,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 - (NSString *)currentLayoutKey {
     return [NSString stringWithFormat:
-        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d|s%d|m%d|t%d|g%d|w%d",
+        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d|s%d|m%d|t%d|g%d|w%d",
         _customizeMode ? 1 : 0,
         _ctrl.expandDetails ? 1 : 0,
         _ctrl.bootStatusKnown ? 1 : 0,
@@ -918,6 +921,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         _ctrl.reverseMouse ? 1 : 0,
         _ctrl.reverseTrackpad ? 1 : 0,
         _ctrl.allowPrerelease ? 1 : 0,
+        _ctrl.disableAutoUpdateCheck ? 1 : 0,
         _ctrl.rotateLocked ? 1 : 0,
         _ctrl.rotateDegrees,
         _ctrl.autoFitRotatedWindows ? 1 : 0,
@@ -2218,10 +2222,18 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
     NSTextField *hdr = CaihongMakeLabel(statusTitle, [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
                                         [NSColor labelColor], NSTextAlignmentLeft);
-    hdr.frame = NSMakeRect(10.0, cy, fullW - 140.0, 16.0);
+    hdr.frame = NSMakeRect(10.0, cy, fullW - 20.0, 16.0);
     [card addSubview:hdr];
+    cy += 20.0;
 
-    /* 接收预览版更新 (Beta) 开关 */
+    /* 启动静默检查与预览版渠道开关 */
+    NSButton *autoUpdChk = [NSButton checkboxWithTitle:[self L:@"启动检查更新" en:@"Check on Launch"]
+                                                target:self action:@selector(onToggleAutoUpdateCheck:)];
+    autoUpdChk.state = _ctrl.disableAutoUpdateCheck ? NSControlStateValueOff : NSControlStateValueOn;
+    autoUpdChk.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    autoUpdChk.frame = NSMakeRect(10.0, cy - 1.0, fullW - 140.0, 18.0);
+    [card addSubview:autoUpdChk];
+
     NSButton *betaChk = [NSButton checkboxWithTitle:[self L:@"预览版 (Beta)" en:@"Beta Channel"]
                                              target:self action:@selector(onToggleBetaChannel:)];
     betaChk.state = _ctrl.allowPrerelease ? NSControlStateValueOn : NSControlStateValueOff;
@@ -2317,13 +2329,6 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         updBtn.target = self;
         [card addSubview:updBtn];
 
-        CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
-        diagBtn.bordered = NO;
-        diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
-        diagBtn.target = self;
-        diagBtn.action = @selector(onExportDiagnostics:);
-        [card addSubview:diagBtn];
-        cy += 34.0;
         PadMaintenancePreflight maintPf = {
             .state = _ctrl.updateState,
             .has_remote_tag = (_checkedTag.length > 0),
@@ -2333,7 +2338,17 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         NSString *maintLabel = opd2404_maintenance_should_suggest_upgrade(&maintPf)
             ? [self L:@"重装 / 升级维护指引（有新版）" en:@"Upgrade Guide (New)"]
             : [self L:@"重装 / 升级维护指引" en:@"Upgrade & Maintenance Guide"];
+
         if (!hasBoardState) {
+            CaihongActionButton *reinstallBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+            reinstallBtn.bordered = NO;
+            reinstallBtn.enabled = !_ctrl.checkingUpdate;
+            reinstallBtn.buttonText = [self L:@"重刷最新版" en:@"Reinstall Latest"];
+            reinstallBtn.target = self;
+            reinstallBtn.action = @selector(onReinstallLatest:);
+            [card addSubview:reinstallBtn];
+            cy += 34.0;
+
             CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
             dashboard.bordered = NO;
             dashboard.buttonText = [self L:@"打开更新看板" en:@"Open Update Dashboard"];
@@ -2341,7 +2356,15 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
             dashboard.action = @selector(onShowUpdateWindow:);
             [card addSubview:dashboard];
 
-            CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+            CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+            diagBtn.bordered = NO;
+            diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
+            diagBtn.target = self;
+            diagBtn.action = @selector(onExportDiagnostics:);
+            [card addSubview:diagBtn];
+            cy += 34.0;
+
+            CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
             guideBtn.bordered = NO;
             guideBtn.buttonText = maintLabel;
             guideBtn.target = self;
@@ -2349,6 +2372,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
             [card addSubview:guideBtn];
             cy += 34.0;
         } else {
+            CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+            diagBtn.bordered = NO;
+            diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
+            diagBtn.target = self;
+            diagBtn.action = @selector(onExportDiagnostics:);
+            [card addSubview:diagBtn];
+            cy += 34.0;
+
             CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
             guideBtn.bordered = NO;
             guideBtn.buttonText = maintLabel;
@@ -2576,8 +2607,10 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 - (void)onToggleMacKeys:(id)sender { (void)sender; [self.delegate popoverToggleMacKeys]; }
 - (void)onToggleOskFocus:(id)sender { (void)sender; [self.delegate popoverToggleOskFocusMode]; }
 - (void)onToggleBetaChannel:(id)sender { (void)sender; [self.delegate popoverToggleBetaChannel]; }
+- (void)onToggleAutoUpdateCheck:(id)sender { (void)sender; [self.delegate popoverToggleAutoUpdateCheck]; }
 - (void)onCheckUpdates:(id)sender { (void)sender; [self.delegate popoverCheckUpdatesNow]; }
 - (void)onOnlineUpgrade:(id)sender { (void)sender; [self.delegate popoverOnlineUpgradeNow]; }
+- (void)onReinstallLatest:(id)sender { (void)sender; [self.delegate popoverReinstallLatestNow]; }
 - (void)onShowUpdateWindow:(id)sender { (void)sender; [self.delegate popoverShowUpdateWindow]; }
 - (void)onClearOtaState:(id)sender { (void)sender; [self.delegate popoverClearOtaState]; }
 - (void)onRetryRollback:(id)sender { (void)sender; [self.delegate popoverRetryRollback]; }

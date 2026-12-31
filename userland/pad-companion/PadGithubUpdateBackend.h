@@ -346,6 +346,7 @@ typedef struct {
     const char *watch_phase;
     const char *watch_label;
     long long timeout_ms; /* 基于 CLOCK_MONOTONIC 的子进程总超时保护（<=0 表示不限时） */
+    bool force_reinstall; /* 强制清理目标版本发布包缓存并重新下载重刷 */
 } PadGhRunOpts;
 
 static inline long long padGhNowMs(void)
@@ -1253,8 +1254,11 @@ static inline PadGithubStatus PadGithubRunUpdateForChannelEx(const char *version
         status = PadGithubEnsurePythonEx(NULL, &python, opts);
     }
     if (status != PadGhOK) return status;
-    const char *args[20] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
+    const char *args[24] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
     int i = 7;
+    if (opts && opts->force_reinstall) {
+        args[i++] = "--reinstall";
+    }
     if (version && *version) {
         args[i++] = "--version";
         args[i++] = version;

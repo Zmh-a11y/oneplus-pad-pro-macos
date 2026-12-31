@@ -646,6 +646,10 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             const uint8_t pktLevel = rx.frame[7];
                             lastBattRaw = rx.frame[8];
                             lastBattCharge = (lastBattRaw >> 4) & 0x03;
+                            if (lastBattCharge != 3u) {
+                                lastBattMa = 0;
+                                POGO_SET(battCurrentMa, 0u);
+                            }
                             POGO_SET(battCharge, lastBattCharge);
                             POGO_SET(battRawState, lastBattRaw);
                             POGO_SET(battLastSub, sub);

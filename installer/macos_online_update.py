@@ -1064,6 +1064,7 @@ def perform_online_update(
     release_dir: Path | None = None,
     version: str | None = None,
     allow_prerelease: bool = False,
+    force_reinstall: bool = False,
     release_base: str = prebuilt.DEFAULT_RELEASE_BASE,
     esp_dir: Path | None = None,
     kernelcache_path: Path | None = None,
@@ -1132,6 +1133,12 @@ def perform_online_update(
         rel_path = cache_root / f"release-v{target_version}"
         manifest = None
         if not dry_run:
+            if force_reinstall:
+                if rel_path.is_symlink() or os.path.isfile(rel_path):
+                    rel_path.unlink()
+                elif rel_path.exists():
+                    shutil.rmtree(rel_path)
+                _log(f"  -> 已清理本地 v{target_version} 发布包缓存，准备重新下载...")
             _log(f"[1/5] 正在下载并校验 v{target_version} 发布包...")
             progress(4, "download")
             _emit_detail(detail_cb, phase="download", version=target_version, exact=4, retry=0, max_retry=max_retries, msg="正在连接 GitHub 下载更新包")
@@ -1740,6 +1747,8 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
     ap.add_argument("--version", help="目标版本号（省略则自动查询最新 GitHub Release）")
     ap.add_argument("--prerelease", "--beta", dest="prerelease", action="store_true",
                     help="允许检测并升级至 GitHub Pre-release（-beta.x）预览版")
+    ap.add_argument("--reinstall", "--force-reinstall", dest="reinstall", action="store_true",
+                    help="清理目标版本本地发布包缓存并强制重新下载重刷")
     ap.add_argument("--release-dir", type=Path, help="使用已下载并校验的本地发布目录")
     ap.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE, help="自定义发布基址")
     ap.add_argument("--esp-dir", type=Path, help="显式指定已挂载的 unixnu-boot 目录（默认自动定位）")
@@ -1831,6 +1840,7 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
                 release_dir=args.release_dir,
                 version=args.version,
                 allow_prerelease=args.prerelease,
+                force_reinstall=args.reinstall,
                 release_base=args.release_base,
                 esp_dir=args.esp_dir,
                 kernelcache_path=args.kernelcache,

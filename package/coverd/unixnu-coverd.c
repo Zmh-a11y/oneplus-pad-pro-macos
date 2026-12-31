@@ -260,6 +260,9 @@ typedef struct {
     int battery_level;
     int charge_state;
     int charge_ma;
+    bool has_charging_flags;
+    bool is_charging;
+    bool fully_charged;
 } WiredCoverInfo;
 
 static bool cf_dict_get_int(CFDictionaryRef d, CFStringRef key, int *out) {
@@ -388,6 +391,15 @@ static void query_wired_cover(WiredCoverInfo *info) {
                 (void)cf_dict_get_int((CFDictionaryRef)bat, CFSTR("ChargeCurrentMa"), &ma);
                 info->charge_state = cs;
                 info->charge_ma = ma;
+                CFTypeRef ic = CFDictionaryGetValue((CFDictionaryRef)bat, CFSTR("IsCharging"));
+                if (ic && CFGetTypeID(ic) == CFBooleanGetTypeID()) {
+                    info->has_charging_flags = true;
+                    info->is_charging = CFBooleanGetValue((CFBooleanRef)ic);
+                }
+                CFTypeRef fc = CFDictionaryGetValue((CFDictionaryRef)bat, CFSTR("FullyCharged"));
+                if (fc && CFGetTypeID(fc) == CFBooleanGetTypeID()) {
+                    info->fully_charged = CFBooleanGetValue((CFBooleanRef)fc);
+                }
             }
         }
         if (bat) CFRelease(bat);
@@ -1800,7 +1812,9 @@ int main(int argc, char **argv) {
                 st.bonded = nst.paired;
                 next_wired_bt_check = now_mono() + 15.0;
             }
-            bool chg = (wi.charge_state == 1 || wi.charge_ma > 0);
+            bool chg = wi.has_charging_flags
+                ? (wi.is_charging && !wi.fully_charged)
+                : (wi.charge_state != 2 && (wi.charge_state == 3 || wi.charge_ma > 0));
             const char *ser = wi.serial[0] ? wi.serial : st.serial;
             battery_publisher_update(&nat, wi.has_battery, false, wi.battery_level, chg, ser);
 

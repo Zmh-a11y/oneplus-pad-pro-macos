@@ -529,8 +529,8 @@ void worker(void *,wait_result_t) {
             nowMs = uint32_t(now(nullptr) / 1000000ULL);
             if ((uint32_t)(nowMs - vscShim.lastRxNowMs) >= 0x80000000u) nowMs = vscShim.lastRxNowMs;
             vscShim.drainRx(deliverShimRx);
-            if (active && vscShim.rxFreeSpace() >= 256u) {
-                // 为同一拍的合成 CC、LE 连接事件、lerdy 和 ATT 错误预留空间（峰值 152 B）。
+            if (active && vscShim.rxFreeSpace() >= PadBtVscShim::kTickReserve) {
+                // 为同一拍的合成 CC、LE 连接事件、lerdy 和 ATT 错误预留空间（峰值 156 B，预留 256 B）。
                 // 串口硬件时钟门控由 qbt_core 单一持有（避免无信令关闭 GENI Master 时钟造成 TX 挂死）。
                 (void)vscShim.tick(nowMs);
             }

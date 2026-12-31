@@ -123,9 +123,9 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         if gpu_bundle and (name in (prebuilt.METAL_BUNDLE, prebuilt.METAL_MARKER)
                            or name.startswith(prebuilt.METAL_BUNDLE + "/")):
             continue
-        # 复用旧插件时，登录项、可执行文件与显式传入的媒体插件均以本次校验的组件为准。
+        # 复用旧插件时，登录项、可执行文件、诊断脚本与显式传入的媒体插件均以本次校验的组件为准。
         if (stage.is_legacy_companion_path(name)
-                or name in (build_pad_companion.PLIST, build_pad_companion.BINARY)
+                or name in (build_pad_companion.PLIST, build_pad_companion.BINARY, build_pad_companion.DIAG_BIN)
                 or name.startswith(replaced)):
             continue
         if source.is_file():
@@ -135,6 +135,20 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     coreos_marker_dest.parent.mkdir(parents=True, exist_ok=True)
     coreos_marker_dest.write_bytes(b"1\n")
     coreos_marker_dest.chmod(0o644)
+    # 将只读诊断脚本直接归入 addon/bin/，既保留 /private/var/ngpu/bin/pad-diag.sh（0o755），
+    # 又保持 pad-companion/report.json 清单与 v0.6.65-v0.6.70 旧版在线更新器 100% 兼容。
+    diag_source = None
+    if companion:
+        cand_diag = Path(companion) / build_pad_companion.DIAG_BIN
+        if cand_diag.is_file() and not cand_diag.is_symlink():
+            diag_source = cand_diag
+    if diag_source is None and build_pad_companion.DIAG_SRC.is_file():
+        diag_source = build_pad_companion.DIAG_SRC
+    if diag_source is not None:
+        diag_dest = dest / "addon" / build_pad_companion.DIAG_BIN
+        diag_dest.parent.mkdir(parents=True, exist_ok=True)
+        diag_dest.write_bytes(diag_source.read_bytes().replace(b"\r\n", b"\n"))
+        diag_dest.chmod(0o755)
     # Account setup is scoped to the new Data volume's seeded user.
     # Do not carry forward the legacy all-users launch daemon from an old addon.
     (dest / "addon" / prebuilt.LEGACY_ACCOUNT_JOB).unlink(missing_ok=True)
@@ -300,6 +314,19 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
         comp_dir = dest / "pad-companion"
         comp_report = comp_dir / "report.json"
         upd_bin = comp_dir / "bin/pad-update"
+        if comp_report.is_file():
+            comp_meta = json.loads(comp_report.read_text(encoding="utf-8"))
+            if build_pad_companion.DIAG_BIN in (comp_meta.get("files") or {}):
+                raise ComplianceError(
+                    "发布 pad-companion/report.json 不得包含 bin/pad-diag.sh（破坏旧版在线升级兼容）"
+                )
+        diag_path = addon / build_pad_companion.DIAG_BIN
+        if require_all_packages or diag_path.exists() or diag_path.is_symlink():
+            if diag_path.is_symlink() or not diag_path.is_file():
+                raise ComplianceError("发布用户态归档缺少必需的 addon/bin/pad-diag.sh 普通文件")
+            diag_bytes = diag_path.read_bytes()
+            if not diag_bytes or b"\r\n" in diag_bytes or not diag_bytes.startswith(b"#!/bin/sh\n"):
+                raise ComplianceError("发布用户态归档 addon/bin/pad-diag.sh 格式无效（须为非空纯 LF #!/bin/sh 脚本）")
         if require_all_packages:
             if upd_bin.is_symlink() or not upd_bin.is_file() or not upd_bin.stat().st_size:
                 raise ComplianceError("正式发布用户态归档缺少必需的 pad-companion/bin/pad-update")

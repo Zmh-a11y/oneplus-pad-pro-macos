@@ -621,6 +621,11 @@ def main() -> None:
             companion = stage_companion_into_addon(files, extra_cdhashes, args.companion, args.require_companion)
             if companion:
                 payload.update(companion_sha256=companion["sha256"], companion_cdhash=companion["cdhash"])
+                diag_src = (Path(args.companion) / "bin/pad-diag.sh") if args.companion else None
+                if not diag_src or not diag_src.is_file() or diag_src.is_symlink():
+                    diag_src = ROOT / "userland/pad-companion/pad-diag.sh"
+                if diag_src.is_file() and not diag_src.is_symlink():
+                    files["bin/pad-diag.sh"] = (0o755, diag_src.read_bytes().replace(b"\r\n", b"\n"))
             osk = stage_osk_into_addon(files, extra_cdhashes, args.osk, args.require_osk)
             if osk:
                 payload.update(osk_sha256=osk["sha256"], osk_cdhash=osk["cdhash"])

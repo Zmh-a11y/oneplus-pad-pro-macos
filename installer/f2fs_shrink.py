@@ -219,13 +219,19 @@ def digest_raw_super_head(raw: bytes, *, mask_volatile: bool = True) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def read_raw_super_head_sha256(device_path, *, mask_volatile: bool = True) -> str:
+def _read_raw_super_head(device_path) -> bytes:
     try:
         with Path(device_path).open("rb") as stream:
             raw = stream.read(RAW_SUPER_HEAD_BYTES)
     except OSError as exc:
         raise F2fsShrinkError("无法读取加密数据分区的超级块") from exc
-    return digest_raw_super_head(raw, mask_volatile=mask_volatile)
+    if len(raw) != RAW_SUPER_HEAD_BYTES:
+        raise F2fsShrinkError("加密数据分区的超级块读取不完整")
+    return raw
+
+
+def read_raw_super_head_sha256(device_path, *, mask_volatile: bool = True) -> str:
+    return digest_raw_super_head(_read_raw_super_head(device_path), mask_volatile=mask_volatile)
 
 
 def verify_pre_shrunk_volume(device_path, token, *, partition_bytes: int | None = None) -> F2fsVolumeInfo:
@@ -237,10 +243,10 @@ def verify_pre_shrunk_volume(device_path, token, *, partition_bytes: int | None 
     if not isinstance(token, tuple) or len(token) != 3:
         raise F2fsShrinkError("预缩容凭证格式无效")
     size, used, expected = token
-    # 兼容新屏蔽摘要（抗 ColorOS 17 重启 32 字节漂移）与旧版未屏蔽摘要。
-    masked_digest = read_raw_super_head_sha256(device_path, mask_volatile=True)
-    legacy_digest = read_raw_super_head_sha256(device_path, mask_volatile=False)
-    if expected not in (masked_digest, legacy_digest):
+    # 单次读取快照，兼顾新屏蔽摘要（抗 ColorOS 17 重启 32 字节漂移）与旧版未屏蔽摘要，消除双读 TOCTOU。
+    raw = _read_raw_super_head(device_path)
+    masked_digest = digest_raw_super_head(raw, mask_volatile=True)
+    if expected != masked_digest and expected != digest_raw_super_head(raw, mask_volatile=False):
         raise F2fsShrinkError("加密数据分区的预缩容校验指纹不匹配或已失效，请重新运行预缩容引导")
     actual_size = partition_bytes
     if actual_size is None:

@@ -4,6 +4,7 @@
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #include <cmath>
 
@@ -135,7 +136,12 @@ static InputContextKind classifyContext(NSString *role,
 static BOOL isInNativeLockScreen(void) {
     NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
     if (![session isKindOfClass:[NSDictionary class]]) return NO;
-    return [session[@"CGSSessionScreenIsLocked"] boolValue] ? YES : NO;
+    if ([session[@"CGSSessionScreenIsLocked"] boolValue]) return YES;
+    NSNumber *onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+    if (onConsole != nil && !onConsole.boolValue) return YES;
+    NSNumber *loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+    if (loginDone != nil && !loginDone.boolValue) return YES;
+    return NO;
 }
 
 static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
@@ -527,6 +533,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
                    dispatch_get_main_queue(), ^{
         __strong __typeof__(weakSelf) strong = weakSelf;
         if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
+        if (isInNativeLockScreen()) return;
         [strong syncSecureEventInputForceReopen:NO];
         [strong probeFocusedElementAsyncForceReopen:NO];
     });
@@ -536,6 +543,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
                        dispatch_get_main_queue(), ^{
             __strong __typeof__(weakSelf) strong = weakSelf;
             if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
+            if (isInNativeLockScreen()) return;
             NSRunningApplication *frontApp = NSWorkspace.sharedWorkspace.frontmostApplication;
             if (!frontApp) return;
             const pid_t front = frontApp.processIdentifier;
@@ -678,6 +686,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 #pragma mark - 后台串行 axQueue 焦点与 6 上下文分类（0.04s 超时，零主线程阻塞）
 
 - (void)probeFocusedElementAsyncForceReopen:(BOOL)forceReopen {
+    if (isInNativeLockScreen()) return;
     NSString *frontBundleID = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier ?: @"";
     const BOOL zhActive = [self.delegate focusMonitorIsChineseInputActive:self];
     // 统一密码态入口（P2-04）：无论是否拥有 AX 权限，首次检测到 SecureEventInput 均立即同步通知键盘
@@ -745,6 +754,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 }
 
 - (void)applyAxSnapshot:(const AxSnapshot &)snap forceReopen:(BOOL)forceReopen {
+    if (isInNativeLockScreen()) return;
     if (!snap.ok) {
         // AX 查询临时超时保持现状，不误判为失焦
         return;

@@ -27,7 +27,7 @@ BINARY = "bin/pad-companion"
 PLIST = "Library/LaunchAgents/org.opd2404.companion.plist"
 UPDATE_BIN = "bin/pad-update"
 DIAG_BIN = "bin/pad-diag.sh"
-OPTIONAL_RESOURCES = (UPDATE_BIN, DIAG_BIN)
+OPTIONAL_RESOURCES = (UPDATE_BIN,)
 
 # 构建单文件自包含 bin/pad-update 所需的纯标准库源码文件清单
 _UPDATE_BUNDLE_FILES = (
@@ -162,7 +162,6 @@ def main():
         diag_bytes = DIAG_SRC.read_bytes().replace(b"\r\n", b"\n")
         diag_dest.write_bytes(diag_bytes)
         os.chmod(diag_dest, 0o755)
-        files[DIAG_BIN] = hashlib.sha256(diag_bytes).hexdigest()
 
     report = dict(built=True, target="macos27", binary=BINARY, source=SRC.relative_to(build.ROOT).as_posix(),
                   project_version=project_ver, **info, files=files)

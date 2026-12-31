@@ -131,6 +131,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
     // 144 Hz 弹簧形变动画状态（0.0 = Floating, 1.0 = Docked）
     BOOL _animatingMorph;
+    BOOL _pinchingMorph;
     double _morphProgress;
     double _morphVelocity;
     double _morphTarget;
@@ -425,7 +426,20 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     }
 }
 
+- (BOOL)needsGeometrySelfHeal {
+    if (_animatingMorph || _pinchingMorph) return YES;
+    if (!_panel) return NO;
+    NSScreen *scr = resolveBuiltinScreen();
+    if (!scr) return NO;
+    const pad::osk::Rect scrRect = rectFromNSRect(scr.frame);
+    const pad::osk::Rect curRect = rectFromNSRect(_panel.frame);
+    return (_effectiveMode == PresentationMode::Floating)
+        ? !Geometry::isValidFloatingFrame(curRect, scrRect)
+        : !Geometry::isValidDockedFrame(curRect, scrRect);
+}
+
 - (void)resetKeyboardGeometry {
+    _pinchingMorph = NO;
     [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
@@ -436,6 +450,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)handleScreenChanged {
+    _pinchingMorph = NO;
     [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
@@ -451,14 +466,15 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)handleSleepOrResign {
-    const BOOL wasMorphing = _animatingMorph;
+    const BOOL needHeal = [self needsGeometrySelfHeal];
+    _pinchingMorph = NO;
     [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
     [_callout hide];
     [_variantsPanel hide];
     [_modeMenu hide];
-    if (wasMorphing) {
+    if (needHeal) {
         [self layoutForCurrentModeAnimated:NO];
     }
 }
@@ -533,7 +549,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     const pad::osk::Rect dockedR = Geometry::dockedRect(scrRect);
     const pad::osk::Size flSz = Geometry::floatingSize(scrRect);
     pad::osk::Rect flR = rectFromNSRect(_floatingFrame);
-    if (flR.isEmpty() || !_hasUserFloatingOrigin) {
+    if (!_hasUserFloatingOrigin || !Geometry::isValidFloatingFrame(flR, scrRect)) {
         const pad::osk::Rect vis = scr ? rectFromNSRect(scr.visibleFrame) : scrRect;
         const pad::osk::Point orig = Geometry::planFloatingOriginAvoidFocus(
             rectFromNSRect(_focusedFrameInScreen), flSz, vis);
@@ -559,6 +575,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)layoutForCurrentModeAnimated:(BOOL)animated {
     (void)animated;
+    _pinchingMorph = NO;
     [self stopMorphAnimator];
     NSScreen *scr = resolveBuiltinScreen();
     if (!scr) return;
@@ -717,7 +734,8 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)hidePanelAnimated:(BOOL)animated {
-    const BOOL wasMorphing = _animatingMorph;
+    const BOOL needHeal = [self needsGeometrySelfHeal];
+    _pinchingMorph = NO;
     [self stopMorphAnimator];
     [_callout hide];
     [_variantsPanel hide];
@@ -725,7 +743,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [_keyView resetAllTouches];
     [self clearQuickTypeContext];
     [_hid releaseAllKeys];
-    if (wasMorphing) {
+    if (needHeal) {
         [self layoutForCurrentModeAnimated:NO];
     }
     if (!_shown) return;
@@ -1079,6 +1097,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     const double prog = Geometry::pinchProgress(scale, fromFloating, dockedR.width);
 
     if (!ended) {
+        _pinchingMorph = YES;
         [self stopMorphAnimator];
         _morphFloatingStart = flR;
         _morphDockedEnd = dockedR;
@@ -1088,6 +1107,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         return;
     }
 
+    _pinchingMorph = NO;
     if (cancelled) {
         [self layoutForCurrentModeAnimated:NO];
         return;

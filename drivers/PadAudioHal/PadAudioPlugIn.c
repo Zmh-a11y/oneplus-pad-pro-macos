@@ -81,6 +81,8 @@ static atomic_bool gInputStarted;
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gPersistLock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint gPersistGen = 0;
 static atomic_uint gRefs = 1;
 static io_connect_t gConnect;
 static _Atomic(ShengAudioControl *) gControl;
@@ -125,7 +127,7 @@ static int mapType(uint32_t type, void **out) {
 }
 
 static void syncSpeakerDspControls(void);
-static void loadPersistedSpeakerState(void);
+static bool loadPersistedSpeakerState(PadAudioPersistedState *out);
 
 static int connectService(void) {
     if (gControl) return 0;
@@ -324,8 +326,15 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     keepImageResident();
     (void)d;
     gHost = host;
+    PadAudioPersistedState saved = { 1.0f, 1.0f, 1.0f, 0u };
+    const bool hasSaved = loadPersistedSpeakerState(&saved);
     pthread_mutex_lock(&gLock);
-    loadPersistedSpeakerState();
+    if (hasSaved) {
+        gVolume = saved.volume;
+        gVolumeL = saved.volume_l;
+        gVolumeR = saved.volume_r;
+        gMute = saved.mute;
+    }
     const int connected = connectService();
     if (!connected) {
         gDpAdvertised = gDpOut && (gControl->state & PadAudioDpAvailable);
@@ -434,47 +443,53 @@ static void syncSpeakerDspControls(void) {
 
 #define kPadSpeakerStateKey CFSTR("OPD2404SpeakerStateV1")
 
-static void loadPersistedSpeakerState(void) {
-    if (!gHost || !gHost->CopyFromStorage) return;
+static bool loadPersistedSpeakerState(PadAudioPersistedState *out) {
+    if (!out || !gHost || !gHost->CopyFromStorage) return false;
     CFPropertyListRef raw = NULL;
-    if (gHost->CopyFromStorage(gHost, kPadSpeakerStateKey, &raw) != 0 || !raw) return;
+    if (gHost->CopyFromStorage(gHost, kPadSpeakerStateKey, &raw) != 0 || !raw) return false;
+    bool ok = false;
     if (CFGetTypeID(raw) == CFDataGetTypeID()) {
         CFDataRef data = (CFDataRef)raw;
         const CFIndex len = CFDataGetLength(data);
         if (len == (CFIndex)PAD_AUDIO_STATE_BYTES) {
-            PadAudioPersistedState st;
-            if (pad_audio_state_decode(CFDataGetBytePtr(data), (uint32_t)len, &st)) {
-                gVolume = st.volume;
-                gVolumeL = st.volume_l;
-                gVolumeR = st.volume_r;
-                gMute = st.mute;
-            }
+            ok = pad_audio_state_decode(CFDataGetBytePtr(data), (uint32_t)len, out);
         }
     }
     CFRelease(raw);
+    return ok;
 }
 
-static void persistSpeakerState(void) {
-    if (!gHost || !gHost->WriteToStorage) return;
-    const PadAudioPersistedState st = { gVolume, gVolumeL, gVolumeR, gMute };
-    uint8_t buf[PAD_AUDIO_STATE_BYTES];
-    pad_audio_state_encode(&st, buf);
-    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)sizeof(buf));
-    if (!data) return;
-    (void)gHost->WriteToStorage(gHost, kPadSpeakerStateKey, data);
-    CFRelease(data);
+static void persistSpeakerState(const PadAudioPersistedState *st, uint32_t gen) {
+    if (!st || !gHost || !gHost->WriteToStorage) return;
+    pthread_mutex_lock(&gPersistLock);
+    if (atomic_load(&gPersistGen) == gen) {
+        uint8_t buf[PAD_AUDIO_STATE_BYTES];
+        pad_audio_state_encode(st, buf);
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)sizeof(buf));
+        if (data) {
+            (void)gHost->WriteToStorage(gHost, kPadSpeakerStateKey, data);
+            CFRelease(data);
+        }
+    }
+    pthread_mutex_unlock(&gPersistLock);
 }
 
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
     if (!a || (size > 0 && !data)) return kAudioHardwareBadPropertySizeError;
     if (isVolObj(o) && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
+        if (isnan(v)) return kAudioHardwareIllegalOperationError;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) {
             v = (o == kInVolume) ? inToScalar(v) : toScalar(v);
         } else if (a->mSelector != kAudioLevelControlPropertyScalarValue) {
             return kAudioHardwareUnknownPropertyError;
         }
+        if (isnan(v)) return kAudioHardwareIllegalOperationError;
         v = v < 0 ? 0 : v > 1 ? 1 : v;
+        bool needPersist = false;
+        PadAudioPersistedState snap = { 1.0f, 1.0f, 1.0f, 0u };
+        uint32_t gen = 0u;
+        pthread_mutex_lock(&gLock);
         if (o == kVolume) {
             gVolume = v;
             if (gControl) {
@@ -483,15 +498,15 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
                 diag->volume_sets += 1;
             }
             syncSpeakerDspControls();
-            persistSpeakerState();
+            needPersist = true;
         } else if (o == kVolumeL) {
             gVolumeL = v;
             syncSpeakerDspControls();
-            persistSpeakerState();
+            needPersist = true;
         } else if (o == kVolumeR) {
             gVolumeR = v;
             syncSpeakerDspControls();
-            persistSpeakerState();
+            needPersist = true;
         } else if (o == kInVolume) {
             gInVolume = v;
             syncSpeakerDspControls();
@@ -502,6 +517,12 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
             gHphVolume = v;
             if (gHphCtl) gHphCtl->hph_volume_milli = (UInt32)(gHphVolume * 1000.0f);
         }
+        if (needPersist) {
+            snap = (PadAudioPersistedState){ gVolume, gVolumeL, gVolumeR, gMute };
+            gen = atomic_fetch_add(&gPersistGen, 1u) + 1u;
+        }
+        pthread_mutex_unlock(&gLock);
+        if (needPersist) persistSpeakerState(&snap, gen);
         AudioObjectPropertyAddress changed[2] = {
             {kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
             {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
@@ -511,10 +532,26 @@ static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a
     }
     if (isMuteObj(o) && a->mSelector == kAudioBooleanControlPropertyValue && size >= sizeof(UInt32)) {
         const UInt32 m = (*(const UInt32 *)data) ? 1u : 0u;
-        if (o == kMute) { gMute = m; syncSpeakerDspControls(); persistSpeakerState(); }
-        else if (o == kInMute) { gInMute = m; syncSpeakerDspControls(); }
-        else if (o == kDpMute) gDpMute = m;
-        else gHphMute = m;
+        bool needPersist = false;
+        PadAudioPersistedState snap = { 1.0f, 1.0f, 1.0f, 0u };
+        uint32_t gen = 0u;
+        pthread_mutex_lock(&gLock);
+        if (o == kMute) {
+            gMute = m;
+            syncSpeakerDspControls();
+            needPersist = true;
+            snap = (PadAudioPersistedState){ gVolume, gVolumeL, gVolumeR, gMute };
+            gen = atomic_fetch_add(&gPersistGen, 1u) + 1u;
+        } else if (o == kInMute) {
+            gInMute = m;
+            syncSpeakerDspControls();
+        } else if (o == kDpMute) {
+            gDpMute = m;
+        } else {
+            gHphMute = m;
+        }
+        pthread_mutex_unlock(&gLock);
+        if (needPersist) persistSpeakerState(&snap, gen);
         AudioObjectPropertyAddress changed[1] = {
             {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}
         };

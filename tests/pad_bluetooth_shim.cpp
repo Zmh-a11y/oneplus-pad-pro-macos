@@ -143,11 +143,13 @@ static void testRxBackpressure() {
     s.drainRx(deliver);
     assert(out == full);
     s.tick(1801);
-    assert(s.rxAvailable() == s.kTickReserve && !s.engine.host_rand_addr_pend);
+    const size_t expectedBatch = 14u + 14u * PAD_BT_LESEC_LINKS_MAX + 7u;
+    static_assert(PadBtVscShim::kTickReserve >= 156u);
+    assert(s.rxAvailable() == expectedBatch && !s.engine.host_rand_addr_pend);
     assert(s.engine.lerdy_inj_len == 1 && s.engine.lesec_injected == PAD_BT_LESEC_LINKS_MAX);
     assert(s.txRunnable(true, 4400) && s.pullFrame(take) == 2 && in.empty());
     s.drainRx(deliver);
-    assert(out.size() == full.size() + s.kTickReserve + 8);
+    assert(out.size() == full.size() + expectedBatch + 8);
 }
 
 static void testDeferredAddress() {
@@ -263,7 +265,16 @@ int main() {
     const uint8_t event[] = {0x04, 0x0e, 4, 1, 0x05, 0x20, 0};
     accept = 6;
     assert(s.forwardRealRx(event, 6, deliver) == 6 && !s.engine.hw_rand_addr_valid);
-    assert(s.forwardRealRx(event + 6, 1, deliver) == 1 && s.engine.hw_rand_addr_valid);
+    assert(s.forwardRealRx(event + 6, 1, deliver) == 1 &&
+           s.engine.hw_rand_addr_valid == 1u && s.engine.hw_rand_addr_known == 0u);
+    // 0x2005 超时宽限期中队头为 0x2005 时 txRunnable 必须返回 false，防止 worker 忙等自旋。
+    s.reset();
+    const uint8_t randCmd[10] = {0x01, 0x05, 0x20, 6, 1, 2, 3, 4, 5, 0x46};
+    assert(pad_bt_push_chip_cmd(&s.engine, randCmd, sizeof(randCmd)));
+    s.engine.host_rand_addr_timed_out_cc = 1u;
+    assert(!s.txRunnable(false, 4400));
+    s.engine.host_rand_addr_timed_out_cc = 0u;
+    assert(s.txRunnable(false, 4400));
     s.reset();
     receive(s, {0x02, 1, 0, 7, 0, 0x04, 0x0e, 4, 1, 0x05, 0x20, 0}, 3);
     assert(!s.engine.hw_rand_addr_valid); // ACL data, not a command completion

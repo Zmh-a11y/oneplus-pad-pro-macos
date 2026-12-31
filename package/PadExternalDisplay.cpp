@@ -875,6 +875,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             for (const auto &slot : directSlots) {
                 if (!surface || slot.surface != surface || !slot.memory ||
                     slot.memory != native_legacy_surface_descriptor(surface)) continue;
+                if (&opd2404_ubwc_companion_matches &&
+                    !opd2404_ubwc_companion_matches(slot.iosPa0, slot.compMem, slot.ubwcActive)) continue;
                 uint32_t status = 0;
                 known = opd2404_surface_fences(&slot.target, 1, &submitted, &retired, &status);
                 break;
@@ -1026,10 +1028,17 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                 latchRequest = request;
                 latchStart = mach_absolute_time();
                 latchFrameCount = opd2404_dp_dpu_frame_count();
-                opd2404_dp_dpu_flip_ex(s.iova, scanStride, activeWidth, activeHeight,
-                                       false, fmt, srcTr, useUbwc,
-                                       useUbwc ? s.ubwcOffset : 0u, useUbwc ? s.ubwcFlagPitch : 0u,
-                                       dstTr, flip);
+                const bool flipped = opd2404_dp_dpu_flip_ex(s.iova, scanStride, activeWidth, activeHeight,
+                                                            false, fmt, srcTr, useUbwc,
+                                                            useUbwc ? s.ubwcOffset : 0u,
+                                                            useUbwc ? s.ubwcFlagPitch : 0u,
+                                                            dstTr, flip);
+                if (!flipped) {
+                    pendingSlot = -1;
+                    latchRequest = nullptr;
+                    finishTransfer(request);
+                    return;
+                }
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                 if (latchTimer) latchTimer->setTimeoutUS(2000);
                 return;
@@ -1068,11 +1077,16 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                     latchRequest = request;
                     latchStart = mach_absolute_time();
                     latchFrameCount = opd2404_dp_dpu_frame_count();
-                    opd2404_dp_dpu_flip_ex(scratchIova, scratchStride, activeWidth, activeHeight,
-                                           false, isTen ? fmt : 0u, isTen ? srcTr : 0u,
-                                           false, 0u, 0u, dstTr, flip);
-                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+                    const bool flipped = opd2404_dp_dpu_flip_ex(scratchIova, scratchStride, activeWidth, activeHeight,
+                                                                false, isTen ? fmt : 0u, isTen ? srcTr : 0u,
+                                                                false, 0u, 0u, dstTr, flip);
                     OSSafeReleaseNULL(view);
+                    if (!flipped) {
+                        latchRequest = nullptr;
+                        finishTransfer(request);
+                        return;
+                    }
+                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                     if (latchTimer) latchTimer->setTimeoutUS(2000);
                     return;
                 }
@@ -1403,30 +1417,48 @@ public:
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
         const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
         const PadDpTiming &m = modes[idx];
+        const unsigned prevModeIdx = activeModeIdx;
+        const PadDpTiming prevMode = activeMode;
+        const uint32_t prevTimingID = activeTimingID;
+        const uint32_t prevColorID = activeColorID;
+        const uint32_t prevWidth = activeWidth;
+        const uint32_t prevHeight = activeHeight;
+        const uint32_t prevVsyncHz = vsyncHz;
+        const uint64_t prevVsyncInterval = vsyncInterval;
+
         const bool timingChanged = (idx != activeModeIdx) || (m.hActive != activeWidth) ||
                                    (m.vActive != activeHeight) || (m.refreshHz != vsyncHz) ||
-                                   (m.pixelClockKhz != activeMode.pixelClockKhz);
+                                   (m.pixelClockKhz != activeMode.pixelClockKhz) ||
+                                   (connected && !opd2404_dp_is_active());
 
-        activeModeIdx  = idx;
-        activeMode     = m;
-        activeTimingID = timingID;
-        activeColorID  = colorID;
-        activeWidth    = m.hActive;
-        activeHeight   = m.vActive;
-        vsyncHz        = m.refreshHz ? m.refreshHz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+        auto publishModeState = [&](unsigned modeIdx, const PadDpTiming &tm, uint32_t tid, uint32_t cid,
+                                    uint32_t w, uint32_t h, uint32_t hz, uint64_t interval) {
+            activeModeIdx  = modeIdx;
+            activeMode     = tm;
+            activeTimingID = tid;
+            activeColorID  = cid;
+            activeWidth    = w;
+            activeHeight   = h;
+            vsyncHz        = hz;
+            vsyncInterval  = interval;
 
-        installBootDimensions(activeWidth, activeHeight);
-        setProperty("DisplayWidth", activeWidth, 32);
-        setProperty("DisplayHeight", activeHeight, 32);
-        setProperty("DPTimingModeId", activeTimingID, 32);
-        setProperty("DPColorModeId", activeColorID, 32);
-        native_legacy_set_refresh_properties(this);
+            installBootDimensions(activeWidth, activeHeight);
+            setProperty("DisplayWidth", activeWidth, 32);
+            setProperty("DisplayHeight", activeHeight, 32);
+            setProperty("DPTimingModeId", activeTimingID, 32);
+            setProperty("DPColorModeId", activeColorID, 32);
+            native_legacy_set_refresh_properties(this);
 
-        gExtStats[1] = activeWidth;
-        gExtStats[2] = activeHeight;
-        gExtStats[3] = vsyncHz;
-        gExtStats[4] = activeTimingID;
+            gExtStats[1] = activeWidth;
+            gExtStats[2] = activeHeight;
+            gExtStats[3] = vsyncHz;
+            gExtStats[4] = activeTimingID;
+        };
+
+        const uint32_t nextHz = m.refreshHz ? m.refreshHz : 60u;
+        uint64_t nextInterval = 0;
+        nanoseconds_to_absolutetime(1000000000ull / nextHz, &nextInterval);
+        publishModeState(idx, m, timingID, colorID, m.hActive, m.vActive, nextHz, nextInterval);
 
         if (connected && timingChanged) {
             if (fenceTimer) fenceTimer->cancelTimeout();
@@ -1448,8 +1480,19 @@ public:
                 ? opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride)
                 : opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
             if (!started) {
-                IOLog("PadExternalDisplay: mode switch FAILED -> %ux%u@%uHz (timingID=%u)\n",
+                IOLog("PadExternalDisplay: mode switch FAILED -> %ux%u@%uHz (timingID=%u), rolling back\n",
                       activeWidth, activeHeight, vsyncHz, activeTimingID);
+                publishModeState(prevModeIdx, prevMode, prevTimingID, prevColorID,
+                                 prevWidth, prevHeight, prevVsyncHz, prevVsyncInterval);
+                if (prevWidth && prevHeight) {
+                    const bool restored = ensureScratch(activeWidth, activeHeight)
+                        ? opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride)
+                        : opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
+                    if (restored) {
+                        announcePowered(true);
+                        armFallbackVsync();
+                    }
+                }
                 return kIOReturnNotReady;
             }
             announcePowered(true);

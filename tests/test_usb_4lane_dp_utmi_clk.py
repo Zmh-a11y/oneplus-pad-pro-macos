@@ -81,7 +81,13 @@ static bool mapRegion(Region &r, uint64_t pa, uint64_t) {
     r.va = gQmpMem;
     return true;
 }
-static bool qmpInit(bool, bool) {
+struct IOLock { int held = 0; };
+static IOLock gFakeQmpLock;
+static IOLock *IOLockAlloc() { return &gFakeQmpLock; }
+static void IOLockFree(IOLock *) {}
+static void IOLockLock(IOLock *l) { assert(l->held == 0); l->held = 1; }
+static void IOLockUnlock(IOLock *l) { assert(l->held == 1); l->held = 0; }
+static bool qmpInitLocked(bool, bool) {
     ++gQmpInitCalls;
     return gQmpInitShouldSucceed;
 }
@@ -94,19 +100,41 @@ int main() {
     assert((gScratchMem[2] & 0x109u) == 0u);
     assert(gQmpMem[kPadQmpComMode / 4] == 3u);
 
-    // 2. 4-lane DP (Pin C/E, fourLane=true): MUST switch QSCRATCH to UTMI BEFORE setting COM_MODE=2!
+    // 2. 4-lane DP (Pin C/E, fourLane=true): MUST switch QSCRATCH to UTMI BEFORE setting COM_MODE=2 and clear gSuperSpeed!
     gOrderLog.clear();
     qcom_qmp_set_dp_mode(true, true, false);
     assert(gUtmiPipeSelected);
+    assert(!gSuperSpeed);
     assert((gScratchMem[2] & 0x109u) == 0x9u);
     assert(gQmpMem[kPadQmpComMode / 4] == 2u);
     assert(gOrderLog.size() >= 2 && gOrderLog[0] == 1u && gOrderLog[1] == (0x100u | 2u));
+
+    // 2b. Switch 4-lane DP -> 2-lane DP+USB3 when USB3 PCS reinit fails: MUST stay on UTMI clock!
+    gQmpInitShouldSucceed = false;
+    qcom_qmp_set_dp_mode(true, false, false);
+    assert(gQmpInitCalls == 1);
+    assert(!gSuperSpeed);
+    assert(gUtmiPipeSelected);
+    assert((gScratchMem[2] & 0x109u) == 0x9u);
+
+    // 2c. Switch back to 4-lane DP then 2-lane DP+USB3 when USB3 PCS reinit succeeds: restores PIPE!
+    qcom_qmp_set_dp_mode(true, true, false);
+    gQmpInitShouldSucceed = true;
+    qcom_qmp_set_dp_mode(true, false, false);
+    assert(gQmpInitCalls == 2);
+    assert(gSuperSpeed);
+    assert(!gUtmiPipeSelected);
+    assert((gScratchMem[2] & 0x109u) == 0u);
+
+    // Enter 4-lane DP again to verify unplug restore paths.
+    qcom_qmp_set_dp_mode(true, true, false);
+    assert(gUtmiPipeSelected && !gSuperSpeed);
 
     // 3. Unplug 4-lane DP when qmpInit fails: must stay safely on UTMI clock (never switch to dead PIPE).
     gDpPhyActive = false;
     gQmpInitShouldSucceed = false;
     qcom_qmp_set_dp_mode(false, false, false);
-    assert(gQmpInitCalls == 1);
+    assert(gQmpInitCalls == 3);
     assert(!gSuperSpeed);
     assert(gUtmiPipeSelected);
     assert((gScratchMem[2] & 0x109u) == 0x9u);
@@ -114,10 +142,11 @@ int main() {
     // 4. Unplug 4-lane DP when qmpInit succeeds: restores COM_MODE=1 and switches QSCRATCH back to PIPE!
     gQmpInitShouldSucceed = true;
     qcom_qmp_set_dp_mode(false, false, false);
-    assert(gQmpInitCalls == 2);
+    assert(gQmpInitCalls == 4);
     assert(gSuperSpeed);
     assert(!gUtmiPipeSelected);
     assert((gScratchMem[2] & 0x109u) == 0u);
+    assert(gFakeQmpLock.held == 0);
     return 0;
 }
 """
@@ -133,9 +162,11 @@ int main() {
     def test_dp_teardown_restores_qmp_usb_mode(self):
         ensure_fn = extract_section(DP_SRC, "void phyEnsureComDpMode(", "bool phyAuxInit(")
         teardown_fn = extract_section(DP_SRC, "void dpTeardownLocked()", "void dpBringUpLocked(")
-        self.assertIn("gDp.phyComDpMode = true;", ensure_fn)
-        self.assertIn("gDp.phyAuxReady = false;", teardown_fn)
+        active_fn = extract_section(DP_SRC, "bool opd2404_dp_phy_active(", "uint32_t opd2404_dp_dpu_frame_count(")
+        self.assertIn("__atomic_store_n(&gDp.phyComDpMode, true, __ATOMIC_RELEASE);", ensure_fn)
+        self.assertIn("__atomic_store_n(&gDp.phyAuxReady, false, __ATOMIC_RELEASE);", teardown_fn)
         self.assertIn("qcom_qmp_set_dp_mode(false, false, false);", teardown_fn)
+        self.assertIn("__atomic_load_n(&gDp.phyComDpMode, __ATOMIC_ACQUIRE)", active_fn)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ typedef NS_ENUM(NSInteger, CaihongOtaRunState) {
 
 @protocol CaihongUpdateWindowDelegate <NSObject>
 - (void)updateWindowRequestCheck;
+- (void)updateWindowRequestReinstall;
 - (void)updateWindowRequestCancel;
 - (void)updateWindowRequestRetry;
 - (void)updateWindowRequestRetryRollback;
@@ -665,18 +666,42 @@ static const CGFloat kUpdateWinH = 500.0;
             retryBtn.target = self;
             retryBtn.action = @selector(onRetry:);
             [_body addSubview:retryBtn];
+
+            btnY += 40.0;
+            CaihongActionButton *clearBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad, btnY, btnW, 32.0)];
+            clearBtn.bordered = NO;
+            clearBtn.buttonText = [self L:@"放弃并重置" en:@"Reset"];
+            clearBtn.target = self;
+            clearBtn.action = @selector(onClear:);
+            [_body addSubview:clearBtn];
+
+            CaihongActionButton *reinstallBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + btnW + 10.0, btnY, btnW, 32.0)];
+            reinstallBtn.bordered = NO;
+            reinstallBtn.buttonText = [self L:@"重刷最新版" en:@"Reinstall Latest"];
+            reinstallBtn.target = self;
+            reinstallBtn.action = @selector(onReinstall:);
+            [_body addSubview:reinstallBtn];
         }
     } else if (_snap.state == CaihongOtaIdle) {
-        CaihongActionButton *closeBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad, btnY, btnW, 32.0)];
+        CGFloat triW = (fullW - 16.0) / 3.0;
+        CaihongActionButton *closeBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad, btnY, triW, 32.0)];
         closeBtn.bordered = NO;
         closeBtn.buttonText = [self L:@"关闭" en:@"Close"];
         closeBtn.target = self;
         closeBtn.action = @selector(onHide:);
         [_body addSubview:closeBtn];
-        CaihongActionButton *check = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + btnW + 10.0, btnY, btnW, 32.0)];
+
+        CaihongActionButton *reinstallBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + triW + 8.0, btnY, triW, 32.0)];
+        reinstallBtn.bordered = NO;
+        reinstallBtn.buttonText = [self L:@"重刷最新版" en:@"Reinstall Latest"];
+        reinstallBtn.target = self;
+        reinstallBtn.action = @selector(onReinstall:);
+        [_body addSubview:reinstallBtn];
+
+        CaihongActionButton *check = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(pad + (triW + 8.0) * 2.0, btnY, triW, 32.0)];
         check.bordered = NO;
         check.emphasizedStyle = YES;
-        check.buttonText = [self L:@"检查更新" en:@"Check for Updates"];
+        check.buttonText = [self L:@"检查更新" en:@"Check Updates"];
         check.target = self;
         check.action = @selector(onCheck:);
         [_body addSubview:check];
@@ -730,6 +755,11 @@ static const CGFloat kUpdateWinH = 500.0;
 - (void)onCheck:(id)sender {
     (void)sender;
     [self.delegate updateWindowRequestCheck];
+}
+
+- (void)onReinstall:(id)sender {
+    (void)sender;
+    [self.delegate updateWindowRequestReinstall];
 }
 
 - (void)onCancel:(id)sender {

@@ -44,22 +44,32 @@ int main(void) {
     assert(fabsf(out.volume_r - 1.0f) < 0.0001f);
     assert(out.mute == 1u);
 
-    /* 3. 长度错误、魔数篡改、校验和损坏均严格拒绝 */
+    /* 3. 长度错误、魔数篡改、高位字段（mute/volume_l）篡改、校验和损坏均严格拒绝 */
     assert(!pad_audio_state_decode(buf, PAD_AUDIO_STATE_BYTES - 1u, &out));
     uint8_t bad[PAD_AUDIO_STATE_BYTES];
     memcpy(bad, buf, sizeof(bad));
     bad[0] ^= 0x01u;
     assert(!pad_audio_state_decode(bad, sizeof(bad), &out));
+    /* 翻转 mute 位（w1 高 16 位 byte 6）必须被折叠校验和拦截 */
+    memcpy(bad, buf, sizeof(bad));
+    bad[6] ^= 0x01u;
+    assert(!pad_audio_state_decode(bad, sizeof(bad), &out));
+    /* 翻转 volume_l 位（w2 高 16 位 byte 10）必须被折叠校验和拦截 */
+    memcpy(bad, buf, sizeof(bad));
+    bad[10] ^= 0x01u;
+    assert(!pad_audio_state_decode(bad, sizeof(bad), &out));
     memcpy(bad, buf, sizeof(bad));
     bad[15] ^= 0x80u;
     assert(!pad_audio_state_decode(bad, sizeof(bad), &out));
-    /* 伪造越界音量千分比 1001（并同步改校验和）仍应拒绝 */
+    /* 伪造越界音量千分比 1001（并同步改折叠校验和）仍应拒绝 */
     memcpy(bad, buf, sizeof(bad));
     uint32_t w0 = PAD_AUDIO_STATE_MAGIC;
     uint32_t w1 = PAD_AUDIO_STATE_VERSION;
     uint32_t w2 = 1001u | (1000u << 16);
     uint32_t vr = 1000u;
-    uint32_t w3 = vr | (((w0 ^ w1 ^ w2 ^ vr) & 0xffffu) << 16);
+    uint32_t acc = w0 ^ w1 ^ w2 ^ vr;
+    uint32_t chk = (acc ^ (acc >> 16)) & 0xffffu;
+    uint32_t w3 = vr | (chk << 16);
     uint32_t words[4] = { w0, w1, w2, w3 };
     for (unsigned i = 0; i < 4u; ++i) {
         bad[i * 4u + 0u] = (uint8_t)(words[i] & 0xffu);
@@ -133,8 +143,13 @@ class V0682SiblingGapsTests(unittest.TestCase):
         hid = (ROOT / "package/PadPogoHid.inc").read_text(encoding="utf-8")
         self.assertIn("case 0x35: return 0x29;", hid)
         self.assertIn("if (!service || level == 0 || level > 100) return;", hid)
-        self.assertIn("const bool isCharging = (chargeState == 3u) || (chargeCurrentMa > 0);", hid)
         self.assertIn("const bool isFull = (chargeState == 2u);", hid)
+        self.assertIn("const bool isCharging = !isFull && ((chargeState == 3u) || (chargeCurrentMa > 0));", hid)
+
+        coverd = (ROOT / "package/coverd/unixnu-coverd.c").read_text(encoding="utf-8")
+        self.assertIn('CFSTR("IsCharging")', coverd)
+        self.assertIn('CFSTR("FullyCharged")', coverd)
+        self.assertIn("wi.charge_state == 3", coverd)
 
         scanout = (ROOT / "package/PadDpuScanout.inc").read_text(encoding="utf-8")
         self.assertIn("__atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) >= 35u", scanout)
@@ -142,12 +157,14 @@ class V0682SiblingGapsTests(unittest.TestCase):
         self.assertIn("padUpdateRefresh(mode->hz, rateFallback120);", scanout)
 
         hal = (ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c").read_text(encoding="utf-8")
-        self.assertIn("loadPersistedSpeakerState();", hal)
-        self.assertIn("persistSpeakerState();", hal)
+        self.assertIn("loadPersistedSpeakerState(&saved)", hal)
+        self.assertIn("persistSpeakerState(&snap, gen)", hal)
+        self.assertIn("if (isnan(v)) return kAudioHardwareIllegalOperationError;", hal)
         self.assertIn("CopyFromStorage", hal)
         self.assertIn("WriteToStorage", hal)
 
-        self.assertEqual((ROOT / "VERSION").read_text(encoding="utf-8").strip(), "0.6.82")
+        ver_parts = tuple(int(p) for p in (ROOT / "VERSION").read_text(encoding="utf-8").strip().split("-")[0].split("."))
+        self.assertGreaterEqual(ver_parts, (0, 6, 82))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## v0.6.82", changelog)
 
