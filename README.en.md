@@ -42,9 +42,9 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | :---: | --- | --- |
 | ✅ | Operating System | macOS 27.3 (`26C62`), native 16 KiB pages, boots straight to desktop; runs arm64 and ad-hoc signed apps, supports local password changes and SMB file sharing |
 | ✅ | CPU & Memory | All 8 cores online with 4-domain CPU / L3 / DDR / LLCC dynamic frequency scaling and bandwidth voting; ~14.33 GiB usable RAM on 16 GB models |
-| ✅ | Storage | Direct UFS 4.0 (MCQ multi-queue + ICE inline crypto); APFS data persists across reboots |
-| ✅ | Apple Account & Services | Full software keybag support: Apple Account login, App Store, basic iCloud sync, push notifications, and Apple Music (including DRM streaming); Advanced Data Protection (requires Apple Secure Enclave) is not supported |
-| ✅ | Dual-Boot & Brick Protection | Coexists with stock Android; includes `Stage 0` Volume-Down passthrough to Android, 3K bilingual UEFI boot menu (Volume/Power/external keyboard navigation), `EFI/PREV/` automatic rollback guard, active-slot boot-success persistence, and one-click switching from the macOS menu bar (`PadCompanion`) |
+| ✅ | Storage | Direct UFS 4.0 (MCQ multi-queue + ICE inline crypto), advertised as an internal fixed disk; APFS data persists across reboots |
+| ✅ | Apple Account & Services | Full software keybag support: Apple Account sign-in (via password + trusted-device or SMS verification code), App Store (native `arm64` and Universal Mac apps), basic iCloud sync, push notifications, and Apple Music (including DRM streaming); Passkey prompts, iPhone/iPad-only apps, and Advanced Data Protection (requires Apple Secure Enclave) are not supported |
+| ✅ | Dual-Boot & Brick Protection | Coexists with stock Android; includes `Stage 0` Volume-Down passthrough to Android, 3K bilingual UEFI boot menu (Volume/Power/external keyboard navigation), `EFI/PREV/` automatic rollback guard, one-command bidirectional updater rollback (`--rollback`), active-slot boot-success persistence, and one-click switching from the macOS menu bar (`PadCompanion`) |
 | ✅ | Install, Upgrade & Restore | Host-assisted USB bootstrap (Windows/macOS/Linux without requiring a Linux host) supporting dual-boot and pure-macOS single-OS maximized layouts, lossless online F2FS shrinking to preserve stock Android data, USB cache push, and clean macOS reinstall while preserving Android data; after installation, supports direct in-macOS live lossless updates (no reboot to Android required, automatic backup to `EFI/PREV/`), automatic A/B slot tracking, unmerged OTA snapshot safety blocking, and one-click stock Android restore |
 | ❌ | macOS OTA, FileVault, x86 Apps | Apple online system updates (invalid update badge suppressed by default), FileVault full-disk encryption, and Rosetta x86 translation are not supported |
 
@@ -55,20 +55,20 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | ✅ | Internal Display & GPU | Adreno 750 zero-Vulkan `NativeMetal` (`Metal 3`), `3000×2120` with 30–144 Hz (7 refresh steps), 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop & 120 Hz stylus anti-drop mode, hardware Night Shift warm color temperature (2700–6500K via menu bar presets), 8-bit SDR output, unscaled hardware layer flips, and `UBWC 4.0` compressed scanout |
 | ✅ | External Display | USB-C DisplayPort AltMode dual-screen output, 8-bit SDR, link-loss retraining, resolution switching, and DP audio output |
 | ✅ | Backlight & Hall Cover | Native Control Center & shortcut 11-bit backlight control; debounced Hall magnetic cover sleep and wake |
-| ✅ | Touch & Active Stylus | Multitouch and active stylus (pressure, tilt, side button) with magnetic wireless charging |
-| ✅ | Official Keyboard & Trackpad | Automatic ~1 s switching between wired Pogo pins and Bluetooth, wake re-handshake, native 5-finger trackpad gestures, and accessory battery reporting |
-| ✅ | On-Screen Keyboard & Menu Bar | Event-driven on-screen keyboard (`pad-osk`) covering LoginWindow, Lock Screen, and Aqua desktop (auto-shows without a physical keyboard, hides when a keyboard connects, filters stylus HID interfaces, and supports focus-driven on-demand show/hide); `PadCompanion` menu bar app provides battery/power/charging-protocol/CPU frequency/SoC & GPU temperature/stylus battery/RAM/refresh-rate telemetry, Keep Awake, auto-rotate lock, rear torch brightness control, independent mouse/trackpad scroll reversal, OSK toggles, one-click read-only diagnostics export, update check, and dual-boot switching |
-| 🟡 | Auto-Brightness & Auto-Rotate | Ambient light sensor wired as standard HID for system auto-brightness; 4-way auto-rotation daemon (`pad-rotated`) synchronizes touch/stylus coordinates, forces landscape when the wired magnetic keyboard attaches with detach debounce, and falls back to read-only observation on older kernels lacking touch-rotation sync. Continuous calibration across lighting/device scenarios is ongoing |
+| ✅ | Touch & Active Stylus | Multitouch and active stylus (pressure, tilt, side button) with magnetic wireless charging, lid-closed touch wake blocking, tap-to-wake toggle, and Virtual Trackpad mode (native multitouch gestures with automatic tap-to-click setup, toggled from the menu bar) |
+| ✅ | Official Keyboard & Trackpad | Automatic ~1 s switching between wired Pogo pins and Bluetooth, wake re-handshake, native 5-finger trackpad gestures, dual-mode typing palm rejection (3 menu bar presets), and accessory battery reporting |
+| ✅ | On-Screen Keyboard & Menu Bar | Event-driven on-screen keyboard (`pad-osk`) covering LoginWindow, Lock Screen, and Aqua desktop (auto-shows without a physical keyboard, hides when a keyboard connects, filters stylus HID interfaces, and supports focus-driven on-demand show/hide); `PadCompanion` menu bar app provides battery/power/charging-protocol/CPU frequency/SoC & GPU temperature/stylus battery/RAM/refresh-rate telemetry, Power Mode (Eco/Balanced/Boost), Auto Sleep (Off by default; 10s/30s/60s), Touch Mode (Direct/Trackpad), Palm Reject (Off/Standard/Strong), Tap screen to wake, Keep Awake, auto-rotate lock, rear torch brightness control, independent mouse/trackpad scroll reversal, OSK toggles, one-click read-only diagnostics export, update check (with optional Ed25519 manifest signature verification), and dual-boot switching |
+| 🟡 | Auto-Brightness & Auto-Rotate | Ambient light sensor wired as standard HID with 3-point median and hysteresis smoothing for indoor stability; 4-way auto-rotation daemon (`pad-rotated`) synchronizes touch/stylus coordinates, forces landscape when the wired magnetic keyboard attaches with detach debounce, and falls back to read-only observation on older kernels lacking touch-rotation sync. Continuous calibration across lighting/device scenarios is ongoing |
 
 ### Networking & Peripherals
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
 | ✅ | Wi-Fi | WCN7850 native `en0` supporting 2.4 GHz / 5 GHz (Open / WPA2 / WPA3-SAE), native macOS menu bar & Control Center switching, installer Wi-Fi keychain handoff, clean deep-sleep power-down, and wake reconnect |
-| 🟡 | Bluetooth | Native Bluetooth stack supports Classic/BLE pairing and dual-mode keyboard; Bluetooth audio profiles (A2DP / HFP) are still being finalized on hardware |
+| ✅ | Bluetooth | Native Bluetooth stack supports Classic/BLE pairing, dual-mode magnetic keyboard switching, and native Bluetooth headset audio (A2DP / HFP) |
 | ✅ | USB-C Peripherals | USB-C host power tree, OTG / DRP host mode, 5 V VBUS sourcing, and standard USB keyboards, mice, audio interfaces, storage, and docks |
 | ✅ | Haptics | Onboard linear resonant actuator (haptics) driver integrated |
-| ❌ | AirDrop | Not yet supported |
+| 🟡 | AirDrop | Initial native AWDL AirDrop adaptation staged, pending full real-device verification |
 
 ### Power
 
@@ -76,13 +76,13 @@ The hardware variant fully verified end-to-end on real silicon is the **OnePlus 
 | :---: | --- | --- |
 | ✅ | Thermals & Sleep | 44 on-chip thermal sensors exposed to macOS; CPU PSCI C4 deep idle and platform deep sleep (`s2idle`) with reliable wake |
 | 🟡 | Battery & Charging | Battery reporting, standard 9 V PD / QC charging, full-battery / high-load thermal bypass power, and 60%–100% battery charge-limit protection (with 80% / 90% / 100% quick presets in `PadCompanion` and 3% hysteresis); 67 W SUPERVOOC / PPS proprietary fast charging is not yet supported |
-| ✅ | Low Power & Critical Shutdown Guard | `pad-powerd` monitors macOS Low Power Mode to cap Adreno 750 GPU performance tier cleanly (preserving dynamic refresh rate) and restores on exit; at critical battery (`<= 3%`) under sustained discharge, it flushes filesystem caches and triggers protective sleep to prevent APFS corruption |
+| ✅ | Low Power & Critical Shutdown Guard | `pad-powerd` supports Eco/Balanced/Boost power and thermal profiles with automatic fallback under heavy heat, monitors macOS Low Power Mode to cap Adreno 750 GPU performance cleanly (preserving dynamic refresh rate) and restores on exit, and runs a screen-off auto deep-sleep guard (yielding to sleep assertions, external displays, active USB devices, and running OTA updates); at critical battery (`<= 3%`) under sustained discharge, it flushes filesystem caches and triggers protective sleep to prevent APFS corruption |
 
 ### Audio & Camera
 
 | Status | Feature | Notes |
 | :---: | --- | --- |
-| 🟡 | Speakers & Audio Input | 6-speaker 48 kHz native output (with 4-way 0°/90°/180°/270° rotation-aware stereo channel remapping and low/mid-volume loudness compensation) + DisplayPort audio + USB audio interfaces work; onboard microphone capture and analog USB-C headsets still need bring-up/verification |
+| 🟡 | Speakers & Audio Input | 6-speaker 48 kHz native output (with 4-way 0°/90°/180°/270° rotation-aware stereo channel remapping and low/mid-volume loudness compensation), onboard dual-mic capture, DisplayPort external audio, and USB audio interfaces work; physical USB-C analog headset listening remains pending verification |
 | ✅ | Hardware Video Decode & Encode | Hardware decode for H.264 and HEVC (including 4K 10-bit) and hardware encode for H.264 / HEVC via VideoToolbox |
 | 🟡 | Cameras & Rear Torch | Front and rear cameras exposed via UVC with rear autofocus; 4-channel rear flash supported via `pad-torch` CLI and `PadCompanion` menu bar controls with automatic sleep shutoff; stock Photo Booth still crashes due to filter plugin differences |
 
@@ -110,7 +110,7 @@ Please read https://raw.githubusercontent.com/xin1104/oneplus-pad-pro-macos/main
 
 - **OnePlus Pad Pro (`OPD2404`)** 128 GB / 256 GB / 512 GB (or third-party 1 TB upgraded, minimum 100 GiB usable storage; **8 GB / 12 GB / 16 GB** or **24 GB** upgraded RAM) with an unlocked bootloader; global **OnePlus Pad 2 (`OPD2403`)** has experimental recognition with automatic model and project-ID verification in the installer
 - A host computer (Windows, macOS, or Linux — no Linux host required) with Google Platform-Tools (`fastboot` / `adb`), **Python 3.11+**, and a reliable USB-C cable
-- Internet access: the bootstrap script downloads ~13 GiB of official macOS system files on demand from Apple's servers plus ~140 MiB of board drivers from this repository's latest GitHub Release, and installed macOS systems support direct in-place online updates
+- Internet access: the bootstrap script downloads ~13 GiB of official macOS system files on demand from Apple's servers plus ~140 MiB of board drivers from the GitHub Release matching this repository's `VERSION` file (pass `--version` to select a different release), and installed macOS systems support direct in-place online updates
 - Charger: flashing is blocked below **30%** battery when unplugged (or below **15%** when plugged in); see [docs/INSTALL.en.md](docs/INSTALL.en.md) for full details
 
 ### Installation Steps: Host-Assisted USB Bootstrap (Lossless Android F2FS Shrink / USB Push)

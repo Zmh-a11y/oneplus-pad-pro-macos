@@ -35,7 +35,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  	return *iterator ? kIOReturnSuccess : kIOReturnBadArgument;
  }
-@@ -3651,6 +3661,505 @@ is_io_registry_entry_get_registry_entry_id(
+@@ -3651,6 +3661,509 @@ is_io_registry_entry_get_registry_entry_id(
  }
  
  
@@ -120,6 +120,10 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 +		"fsck_apfs",
 +		"mount_apfs",
 +		"newfs_apfs",
++		"opendirectoryd",
++		"sysadminctl",
++		"fdesetup",
++		"odutil",
 +	};
 +	return opd2404_caller_name_in(kExcluded, sizeof(kExcluded) / sizeof(kExcluded[0]));
 +}
@@ -541,7 +545,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  static OSObject *
  IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  {
-@@ -3659,25 +4168,33 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+@@ -3659,25 +4172,33 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  	OSDictionary * props;
  
  	obj = regEntry->copyProperty(name);
@@ -590,7 +594,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  
  	return obj;
  }
-@@ -3823,8 +4340,34 @@ is_io_registry_entry_get_property_recursively(
+@@ -3823,8 +4344,34 @@ is_io_registry_entry_get_property_recursively(
  	}
  #endif
  
@@ -627,7 +631,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	if (!obj) {
  		return kIOReturnNotFound;
  	}
-@@ -3933,22 +4476,41 @@ is_io_registry_entry_get_properties_bin_buf(
+@@ -3933,22 +4480,41 @@ is_io_registry_entry_get_properties_bin_buf(
  		compatProperties = entry->copyProperty(gIOCompatibilityPropertiesKey);
  	}
  
@@ -674,7 +678,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	} else if (!entry->serializeProperties(s)) {
  		err = kIOReturnUnsupported;
  	}
-@@ -4231,8 +4793,12 @@ is_io_registry_entry_get_child_iterator(
+@@ -4231,8 +4797,12 @@ is_io_registry_entry_get_child_iterator(
  {
  	CHECK( IORegistryEntry, registry_entry, entry );
  

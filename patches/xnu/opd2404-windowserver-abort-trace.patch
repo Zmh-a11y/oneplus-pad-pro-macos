@@ -50,12 +50,14 @@ retain the bounded CoreAnimation library error that accompanies its abort.
  #if DEVELOPMENT || DEBUG
  	/*
  	 * Debug boot-arg: panic here if matching process is exiting with non-zero code.
-@@ -2068,6 +2082,17 @@
+@@ -2068,6 +2082,19 @@
  	boot_progress_exit(proc_getpid(p),p->p_name,rv,
  	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
 +#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 +	if (!strcmp(p->p_comm, "WindowServer") || !strcmp(p->p_comm, "loginwindow") ||
++	    !strcmp(p->p_comm, "Finder") || !strcmp(p->p_comm, "Dock") ||
++	    !strcmp(p->p_comm, "Setup Assistant") ||
 +	    !strcmp(p->p_comm, "authd") || !strcmp(p->p_comm, "SecurityAgent") ||
 +	    !strcmp(p->p_comm, "UserAccountUpdat")) {
 +		extern void opd2404_note_desktop_exit(const char *, int, int, unsigned, uint64_t);

@@ -130,7 +130,6 @@ static void padTouchHalfPeriod(bool bulk)
     } while (now - begin < 4);
 }
 
-extern "C" bool opd2404_gop_asleep();
 extern "C" volatile uint32_t opd2404_panel_reset_gen __attribute__((weak_import));
 
 // 仅大块 SRAM 写省略逐位屏障，片选、读包和普通命令仍由原接口同步。
@@ -144,7 +143,7 @@ static int padTouchXfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t byt
 {
     if (!tx || !bytes || bytes > NVT_TRANSFER_LEN + 1) return NVT_ERR_PARAM;
     auto &wire = *static_cast<PadTouchWire *>(cookie);
-    if (padTouchResumeLoading && opd2404_gop_asleep()) return NVT_ERR_FW;
+    if (padTouchResumeLoading && padDisplayAsleep()) return NVT_ERR_FW;
     if (wire.loading) {
         __atomic_store_n(&padTouchDownloadStage, wire.loading->dl_stage, __ATOMIC_RELAXED);
         __atomic_store_n(&padTouchAttempt, wire.loading->dl_attempt, __ATOMIC_RELAXED);
@@ -153,7 +152,7 @@ static int padTouchXfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t byt
     }
     if (wire.gpi) {
         if (padGpiTransfer(wire, tx, rx, bytes)) return 0;
-        if (padTouchResumeLoading && opd2404_gop_asleep()) return NVT_ERR_FW;
+        if (padTouchResumeLoading && padDisplayAsleep()) return NVT_ERR_FW;
     }
     uint64_t timerHz;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timerHz));
@@ -162,7 +161,7 @@ static int padTouchXfer(void *cookie, const uint8_t *tx, uint8_t *rx, size_t byt
     padTouchPin(wire, 3, false);
     IODelay(1);
     for (size_t n = 0; n < bytes; ++n) {
-        if (bulkWrite && padTouchResumeLoading && !(n & 255u) && opd2404_gop_asleep()) {
+        if (bulkWrite && padTouchResumeLoading && !(n & 255u) && padDisplayAsleep()) {
             padTouchPin(wire, 3, true);
             IODelay(1);
             return NVT_ERR_FW;
@@ -434,7 +433,7 @@ static void padRunTouchWire(const TouchTransport &s)
     bool forceFullReload = false;
     bool wasHigh = (readRegister(wire.panel, 4096 + 4) & 1) != 0;
     for (;;) {
-        const bool asleep = opd2404_gop_asleep();
+        const bool asleep = padDisplayAsleep();
         if (displayAsleep != asleep) {
             displayAsleep = asleep;
             failedReloads = 0;
@@ -491,7 +490,7 @@ static void padRunTouchWire(const TouchTransport &s)
                 // 发生过共享复位/深睡、处于手势模式或此前轻量恢复失败时，禁止跳过固件下载
                 light = running && !gestureMode && !forceFullReload;
                 ready = light;
-                if (!light && !opd2404_gop_asleep()) {
+                if (!light && !padDisplayAsleep()) {
                     if (forwarding) { padTouchForward(wire, false); forwarding = false; }
                     wire.fastEvents = false;
                     ready = padTouchLoadFirmware(chip, info);
@@ -506,11 +505,11 @@ static void padRunTouchWire(const TouchTransport &s)
                 ready = false;
                 forceFullReload = true;
             }
-            eventPage = !opd2404_gop_asleep() && !nvt_set_page(&chip, 0x125800);
+            eventPage = !padDisplayAsleep() && !nvt_set_page(&chip, 0x125800);
             memset(scratch, 0, sizeof(scratch));
             padTouchResumeLoading = false;
             if (routed && !forwarding) { padTouchForward(wire, true); forwarding = true; }
-            if (opd2404_gop_asleep()) continue;
+            if (padDisplayAsleep()) continue;
             if (resumePending && ready && eventPage && pendingModes == 0u) {
                 if (light) __atomic_add_fetch(&padTouchLightResumes, 1u, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&padTouchResumes, 1u, __ATOMIC_RELAXED);
@@ -574,8 +573,8 @@ static void padRunTouchWire(const TouchTransport &s)
             consecutiveWdt = wdt ? consecutiveWdt + (consecutiveWdt < 4) : 0;
             // 熄屏时触控芯片先于显示睡眠标志约 180 ms 停机，先短时等待确认避免冗余重载。
             if (consecutiveWdt == 4 && !asleep && !resumePending) {
-                for (unsigned i = 0; i < 15 && !opd2404_gop_asleep(); ++i) IOSleep(20);
-                if (opd2404_gop_asleep()) { __atomic_add_fetch(&padTouchReloadsSpared, 1u, __ATOMIC_RELAXED); continue; }
+                for (unsigned i = 0; i < 15 && !padDisplayAsleep(); ++i) IOSleep(20);
+                if (padDisplayAsleep()) { __atomic_add_fetch(&padTouchReloadsSpared, 1u, __ATOMIC_RELAXED); continue; }
             }
             // A stuck device must not keep downloading firmware to SRAM for
             // the life of a boot. Still accept valid packets (including wake).

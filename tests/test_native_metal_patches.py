@@ -20,6 +20,7 @@ PATCHES = (
     "03-shared-8bpp-linear-and-view-swizzle.patch",
     "04-hdr-opengl-iosurface-sync.patch",
     "05-xpc-compiler-for-external-llvm.patch",
+    "06-a750-vsc-stencil-load-guard.patch",
 )
 
 

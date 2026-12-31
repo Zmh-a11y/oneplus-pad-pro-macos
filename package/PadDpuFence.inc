@@ -49,7 +49,12 @@ extern "C" bool opd2404_surface_fences(const PadDpuSurface *keys, unsigned count
     if (!keys || !count || count > 4 || !issued || !retired || !status) return false;
     *status = 5;
     if (!g.published || !g.submit) return false;
-    if (!IOLockTryLock(g.lock)) { *status=3; return false; }
+    if (!pad_dpu::tryAcquireBounded(
+            [&]() { return IOLockTryLock(g.lock); },
+            [](unsigned us) { IODelay(us); })) {
+        *status = 3;
+        return false;
+    }
     bool ok = false;
     if (!g.submit->preemptDead() && !g.submit->poisoned()) {
         const bool mixed=g.submit->hasPartialImportedAlias();

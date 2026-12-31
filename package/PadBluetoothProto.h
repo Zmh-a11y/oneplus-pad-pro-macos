@@ -47,6 +47,7 @@ extern "C" {
 #define PAD_BT_CHIP_Q_MAX        32u
 #define PAD_BT_CHIP_Q_PKT_MAX    64u
 #define PAD_BT_ADV_ROTATE_MS     400u
+#define PAD_BT_RAND_CC_GRACE_MS  50u
 #define PAD_BT_FAL_MAX           16u
 #define PAD_BT_RLIST_MAX         32u
 
@@ -62,6 +63,11 @@ extern "C" {
 
 static inline uint16_t pad_bt_rd16(const uint8_t *p) {
     return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+
+static inline bool pad_bt_elapsed_ge(uint32_t now_ms, uint32_t since_ms, uint32_t thresh_ms) {
+    const uint32_t delta = (uint32_t)(now_ms - since_ms);
+    return delta < 0x80000000u && delta >= thresh_ms;
 }
 
 /* ---- 1. HFP 16kHz mSBC / 8kHz CVSD：0x0428 -> 0x043D 翻译与 SCO 切片 ---- */
@@ -272,14 +278,14 @@ static inline bool pad_bt_ibs_wake(PadBtIbs *s, const PadBtIbsOps *ops, void *ct
                 continue;
             }
             const uint32_t now = (ops && ops->now_ms) ? ops->now_ms(ctx) : (tk + PAD_BT_IBS_RETRY_MS);
-            if ((uint32_t)(now - tk) >= PAD_BT_IBS_RETRY_MS) break;
+            if (pad_bt_elapsed_ge(now, tk, PAD_BT_IBS_RETRY_MS)) break;
             if (ops && ops->pause_us) ops->pause_us(ctx, 20u);
         }
     }
     if (s->tx == 2u) {
         const uint32_t now = (ops && ops->now_ms) ? ops->now_ms(ctx) : t0;
         const uint32_t dt = (uint32_t)(now - t0);
-        if (dt > s->max_wake_ms) s->max_wake_ms = dt;
+        if (dt < 0x80000000u && dt > s->max_wake_ms) s->max_wake_ms = dt;
         s->last_tx_ms = now;
         return true;
     }
@@ -293,7 +299,7 @@ static inline bool pad_bt_ibs_tick(PadBtIbs *s, const PadBtIbsOps *ops, void *ct
     if (!s || !s->on || s->tx != 2u) return false;
     const uint32_t now = (ops && ops->now_ms) ? ops->now_ms(ctx) : now_ms;
     const uint32_t thr = s->idle_ms ? s->idle_ms : PAD_BT_IBS_IDLE_MS;
-    if ((uint32_t)(now - s->last_tx_ms) >= thr) {
+    if (pad_bt_elapsed_ge(now, s->last_tx_ms, thr)) {
         if (ops && ops->tx1) ops->tx1(ctx, PAD_BT_IBS_SLEEP_IND);
         s->tx = 0u;
         s->slp_out++;
@@ -591,10 +597,11 @@ typedef struct {
 
 typedef struct {
     uint8_t len;
+    uint8_t rlist_owned;
     uint8_t pkt[PAD_BT_CHIP_Q_PKT_MAX];
 } PadBtChipCmdSlot;
 
-typedef struct {
+typedef struct pad_bt_engine {
     /* 运行配置 */
     uint8_t  bcm_chipid;       /* 默认 0x85（OPD2404 原装 BlueTool 跳过固件刷新） */
     bool     lerdy_enabled;    /* BLE 5.0+ DLC/2M 链路就绪辅助 */
@@ -671,13 +678,24 @@ typedef struct {
     uint8_t           chip_q_tail;
     uint8_t           chip_q_count;
     uint8_t           hw_adv_on;
+    uint8_t           host_std_adv_on;
     uint8_t           hw_le_scan_on;
     uint8_t           host_le_scan_on;
     uint8_t           host_le_scan_dup;
+    uint8_t           hw_le_ext_scan_on;
+    uint8_t           host_le_ext_scan_on;
+    uint8_t           host_le_ext_scan_dup;
+    uint16_t          host_le_ext_scan_dur;
+    uint16_t          host_le_ext_scan_per;
     uint8_t           intern_pending_scan_en;
     uint8_t           host_scan_q_bits;
     uint8_t           host_scan_q_cnt;
+    uint8_t           host_ext_scan_q_bits;
+    uint8_t           host_ext_scan_q_cnt;
     uint8_t           madv_scan_paused;
+    uint8_t           madv_ext_scan_paused;
+    uint8_t           ext_scan_resume_retries;
+    uint8_t           ext_scan_timeout_evt_pend;
     uint8_t           host_cmd_inflight_cnt;
     uint32_t          host_cmd_inflight_ms;
     uint8_t           hw_rand_addr_valid;
@@ -685,6 +703,7 @@ typedef struct {
     uint8_t           madv_dirty;
     uint8_t           madv_active_idx;
     uint16_t          intern_inflight_op;
+    uint8_t           intern_inflight_rlist;
     uint32_t          intern_inflight_ms;
     uint32_t          madv_last_rot_ms;
     uint32_t          madv_tx_cmds;
@@ -696,9 +715,15 @@ typedef struct {
     uint8_t           host_rand_addr_pend;
     uint8_t           host_rand_addr_queued;
     uint8_t           host_rand_addr_inflight;
+    uint8_t           host_rand_addr_direct_inflight;
+    uint8_t           host_rand_addr_direct_late_valid; /* 直通超时后仅用于匹配迟到回执 */
+    uint8_t           host_rand_addr_timed_out_cc;
+    uint8_t           host_rand_addr_fail_cc_pend;
     uint8_t           host_rand_addr_retries;
     uint8_t           madv_need_addr_sync;
-    uint8_t           host_rand_addr_buf[6];
+    uint8_t           host_rand_addr_direct_buf[6];
+    uint8_t           host_rand_addr_buf[6];  /* 挂起待串行化的地址 */
+    uint32_t          host_rand_addr_timeout_ms;
     uint32_t          host_rand_addr_ms;
 
     /* Broadcom 0xFCE9 IRK -> 标准 LE Resolving List (0x2027..0x202D, 0x204E) */
@@ -714,9 +739,11 @@ typedef struct {
     uint8_t           hw_res_en;
     uint8_t           rlist_dirty;
     uint8_t           rlist_scan_paused;
+    uint8_t           rlist_ext_scan_paused;
     uint8_t           rlist_consec_err;
     uint8_t           intern_conn_cancelling;
     uint8_t           intern_rearm_conn;
+    uint8_t           le_conn_fail_evt_pend;
     uint32_t          intern_conn_cancel_ms;
     uint8_t           last_le_conn_cmd[PAD_BT_CHIP_Q_PKT_MAX];
     uint8_t           last_le_conn_len;
@@ -751,26 +778,44 @@ static inline void pad_bt_engine_clear_links(PadBtEngine *e) {
     e->chip_q_tail = 0u;
     e->chip_q_count = 0u;
     e->hw_adv_on = 0u;
+    e->host_std_adv_on = 0u;
     e->hw_le_scan_on = 0u;
     e->host_le_scan_on = 0u;
     e->host_le_scan_dup = 0u;
+    e->hw_le_ext_scan_on = 0u;
+    e->host_le_ext_scan_on = 0u;
+    e->host_le_ext_scan_dup = 0u;
+    e->host_le_ext_scan_dur = 0u;
+    e->host_le_ext_scan_per = 0u;
     e->intern_pending_scan_en = 0u;
     e->host_scan_q_bits = 0u;
     e->host_scan_q_cnt = 0u;
+    e->host_ext_scan_q_bits = 0u;
+    e->host_ext_scan_q_cnt = 0u;
     e->madv_scan_paused = 0u;
+    e->madv_ext_scan_paused = 0u;
+    e->ext_scan_resume_retries = 0u;
+    e->ext_scan_timeout_evt_pend = 0u;
     e->host_cmd_inflight_cnt = 0u;
     e->host_cmd_inflight_ms = 0u;
     e->hw_rand_addr_valid = 0u;
     memset(e->hw_rand_addr, 0, sizeof(e->hw_rand_addr));
     e->madv_dirty = 0u;
     e->intern_inflight_op = 0u;
+    e->intern_inflight_rlist = 0u;
     e->intern_inflight_ms = 0u;
     e->le_conn_cancelling = 0u;
     e->host_rand_addr_pend = 0u;
     e->host_rand_addr_queued = 0u;
     e->host_rand_addr_inflight = 0u;
+    e->host_rand_addr_direct_inflight = 0u;
+    e->host_rand_addr_direct_late_valid = 0u;
+    e->host_rand_addr_timed_out_cc = 0u;
+    e->host_rand_addr_timeout_ms = 0u;
+    e->host_rand_addr_fail_cc_pend = 0u;
     e->host_rand_addr_retries = 0u;
     e->madv_need_addr_sync = 0u;
+    memset(e->host_rand_addr_direct_buf, 0, sizeof(e->host_rand_addr_direct_buf));
     memset(e->host_rand_addr_buf, 0, sizeof(e->host_rand_addr_buf));
     e->host_rand_addr_ms = 0u;
     e->intern_inflight_len = 0u;
@@ -782,9 +827,11 @@ static inline void pad_bt_engine_clear_links(PadBtEngine *e) {
     e->hw_res_en = 0u;
     e->rlist_dirty = 0u;
     e->rlist_scan_paused = 0u;
+    e->rlist_ext_scan_paused = 0u;
     e->rlist_consec_err = 0u;
     e->intern_conn_cancelling = 0u;
     e->intern_rearm_conn = 0u;
+    e->le_conn_fail_evt_pend = 0u;
     e->intern_conn_cancel_ms = 0u;
     e->last_le_conn_len = 0u;
     memset(e->last_le_conn_cmd, 0, sizeof(e->last_le_conn_cmd));
@@ -794,14 +841,43 @@ static inline void pad_bt_engine_clear_links(PadBtEngine *e) {
     e->sco_fc_pending = false;
 }
 
+static inline bool pad_bt_has_rand_addr(const PadBtEngine *e) {
+    return e && (e->hw_rand_addr_valid != 0u ||
+                 e->host_rand_addr_direct_inflight != 0u ||
+                 e->host_rand_addr_pend != 0u);
+}
+
+static inline bool pad_bt_hw_any_scan_on(const PadBtEngine *e) {
+    return e->hw_le_scan_on != 0u || e->hw_le_ext_scan_on != 0u;
+}
+
+static inline bool pad_bt_host_any_scan_q(const PadBtEngine *e) {
+    return e->host_scan_q_cnt != 0u || e->host_ext_scan_q_cnt != 0u;
+}
+
 static inline bool pad_bt_host_cmd_deferred(const PadBtEngine *e) {
     return e->intern_inflight_op != 0u ||
            e->madv_scan_paused != 0u ||
+           e->madv_ext_scan_paused != 0u ||
            e->host_rand_addr_pend != 0u ||
            e->intern_conn_cancelling != 0u ||
            e->intern_rearm_conn != 0u ||
            e->rlist_scan_paused != 0u ||
+           e->rlist_ext_scan_paused != 0u ||
            e->chip_q_count > 0u;
+}
+
+/* 排空只等本次写入留下的工作。周期性广告轮转和超时后的回执匹配不阻塞关闭。 */
+static inline bool pad_bt_has_pending_work(const struct pad_bt_engine *e) {
+    if (!e) return false;
+    const bool madv_pending = e->madv_disabled
+        ? (e->hw_adv_on && !e->host_std_adv_on) : e->madv_dirty != 0u;
+    return pad_bt_host_cmd_deferred(e) || pad_bt_host_any_scan_q(e) ||
+           e->host_cmd_inflight_cnt != 0u ||
+           e->host_rand_addr_queued != 0u || e->host_rand_addr_inflight != 0u ||
+           e->host_rand_addr_direct_inflight != 0u || e->host_rand_addr_fail_cc_pend != 0u ||
+           e->rlist_dirty != 0u || e->le_conn_fail_evt_pend != 0u ||
+           e->ext_scan_timeout_evt_pend != 0u || madv_pending;
 }
 
 static inline bool pad_bt_is_le_handle(const PadBtEngine *e, uint16_t h) {
@@ -909,7 +985,7 @@ static inline void pad_bt_lerdy_tick(PadBtEngine *e, uint32_t now_ms, PadBtEmitF
         PadBtLeRdySlot *s = &e->lerdy[i];
         if (s->h1 == 0u || s->feat_ms == 0u || (s->flags & 16u)) continue;
         const uint32_t h = s->h1 - 1u;
-        while (s->step < 3u && (uint32_t)(now_ms - s->feat_ms) >= 750u * (s->step + 1u)) {
+        while (s->step < 3u && pad_bt_elapsed_ge(now_ms, s->feat_ms, 750u * (s->step + 1u))) {
             const uint32_t step = ++s->step;
             if ((step == 1u || step == 3u) && (s->flags & 1u) && !(s->flags & 4u)) {
                 const uint8_t ev[14] = {
@@ -1023,7 +1099,7 @@ static inline void pad_bt_lesec_tick(PadBtEngine *e, uint32_t now_ms, PadBtEmitF
     for (uint32_t i = 0u; i < PAD_BT_LESEC_LINKS_MAX; ++i) {
         PadBtLeSecSlot *k = &e->lesec[i];
         if (k->h1 == 0u || k->req == 0u || k->enc || k->in_acl != 0u || k->done) continue;
-        if ((uint32_t)(now_ms - k->req_ms) < e->lesec_wait_ms) continue;
+        if (!pad_bt_elapsed_ge(now_ms, k->req_ms, e->lesec_wait_ms)) continue;
         const uint32_t h = k->h1 - 1u;
         uint8_t pkt[14];
         pkt[0]  = 0x02u;
@@ -1239,13 +1315,51 @@ static inline void pad_bt_handle_rlist_vsc(PadBtEngine *e, uint16_t op, const ui
 
 /* ---- 内部命令队列与 Multi-Adv / IRK 串行化调度 ---- */
 
+static inline bool pad_bt_is_rlist_cmd(uint16_t op) {
+    return op == 0x2027u || op == 0x2028u || op == 0x2029u || op == 0x202du || op == 0x204eu;
+}
+
 static inline bool pad_bt_push_chip_cmd(PadBtEngine *e, const uint8_t *pkt, uint32_t len) {
     if (!e || !pkt || len < 4u || len > PAD_BT_CHIP_Q_PKT_MAX || e->chip_q_count >= PAD_BT_CHIP_Q_MAX) return false;
     PadBtChipCmdSlot *s = &e->chip_q[e->chip_q_tail];
     s->len = (uint8_t)len;
+    s->rlist_owned = pad_bt_is_rlist_cmd(pad_bt_rd16(pkt + 1u));
     memcpy(s->pkt, pkt, len);
     e->chip_q_tail = (uint8_t)((e->chip_q_tail + 1u) % PAD_BT_CHIP_Q_MAX);
     e->chip_q_count++;
+    return true;
+}
+
+static inline bool pad_bt_push_legacy_scan_cmd(PadBtEngine *e, bool enable) {
+    const uint8_t cmd[6] = {
+        0x01u, 0x0cu, 0x20u, 0x02u,
+        (uint8_t)(enable ? 0x01u : 0x00u),
+        (uint8_t)(enable ? e->host_le_scan_dup : 0x00u)
+    };
+    return pad_bt_push_chip_cmd(e, cmd, (uint32_t)sizeof(cmd));
+}
+
+static inline bool pad_bt_push_ext_scan_cmd(PadBtEngine *e, bool enable) {
+    const uint8_t dup = (e->host_le_ext_scan_dup <= 2u) ? e->host_le_ext_scan_dup : 2u;
+    const uint16_t dur = enable ? e->host_le_ext_scan_dur : 0u;
+    const uint16_t per = enable ? e->host_le_ext_scan_per : 0u;
+    const uint8_t cmd[10] = {
+        0x01u, 0x42u, 0x20u, 0x06u,
+        (uint8_t)(enable ? 0x01u : 0x00u),
+        (uint8_t)(enable ? dup : 0x00u),
+        (uint8_t)(dur & 0xffu), (uint8_t)(dur >> 8),
+        (uint8_t)(per & 0xffu), (uint8_t)(per >> 8)
+    };
+    return pad_bt_push_chip_cmd(e, cmd, (uint32_t)sizeof(cmd));
+}
+
+/* 扫描命令与 Multi-Adv、主机随机地址共用 opcode，归属随队列条目一起移动。 */
+static inline bool pad_bt_push_rlist_scan_cmd(PadBtEngine *e, bool extended, bool enable) {
+    const uint8_t slot = e->chip_q_tail;
+    if (!(extended ? pad_bt_push_ext_scan_cmd(e, enable) : pad_bt_push_legacy_scan_cmd(e, enable))) {
+        return false;
+    }
+    e->chip_q[slot].rlist_owned = 1u;
     return true;
 }
 
@@ -1272,6 +1386,29 @@ static inline void pad_bt_chip_q_purge_scan_on(PadBtEngine *e) {
     }
 }
 
+static inline void pad_bt_chip_q_purge_ext_scan_on(PadBtEngine *e) {
+    if (!e) return;
+    uint8_t kept = 0u;
+    uint8_t write_idx = e->chip_q_head;
+    for (uint8_t i = 0u; i < e->chip_q_count; ++i) {
+        const uint8_t read_idx = (uint8_t)((e->chip_q_head + i) % PAD_BT_CHIP_Q_MAX);
+        PadBtChipCmdSlot *s = &e->chip_q[read_idx];
+        const bool is_ext_scan_on = (s->len >= 10u && s->pkt[0] == 0x01u &&
+                                     pad_bt_rd16(s->pkt + 1u) == 0x2042u && s->pkt[3] == 6u && s->pkt[4] != 0u);
+        if (!is_ext_scan_on) {
+            if (write_idx != read_idx) e->chip_q[write_idx] = *s;
+            write_idx = (uint8_t)((write_idx + 1u) % PAD_BT_CHIP_Q_MAX);
+            kept++;
+        }
+    }
+    e->chip_q_count = kept;
+    e->chip_q_tail = write_idx;
+    if (!(e->intern_inflight_op == 0x2042u && e->intern_pending_scan_en != 0u)) {
+        e->madv_ext_scan_paused = 0u;
+        e->rlist_ext_scan_paused = 0u;
+    }
+}
+
 static inline void pad_bt_chip_q_purge_rlist_ops(PadBtEngine *e) {
     if (!e) return;
     uint8_t kept = 0u;
@@ -1279,10 +1416,7 @@ static inline void pad_bt_chip_q_purge_rlist_ops(PadBtEngine *e) {
     for (uint8_t i = 0u; i < e->chip_q_count; ++i) {
         const uint8_t read_idx = (uint8_t)((e->chip_q_head + i) % PAD_BT_CHIP_Q_MAX);
         PadBtChipCmdSlot *s = &e->chip_q[read_idx];
-        const uint16_t op = (s->len >= 4u && s->pkt[0] == 0x01u) ? pad_bt_rd16(s->pkt + 1u) : 0u;
-        const bool is_rlist = (op == 0x2027u || op == 0x2028u || op == 0x2029u ||
-                               op == 0x202du || op == 0x204eu);
-        if (!is_rlist) {
+        if (!s->rlist_owned) {
             if (write_idx != read_idx) e->chip_q[write_idx] = *s;
             write_idx = (uint8_t)((write_idx + 1u) % PAD_BT_CHIP_Q_MAX);
             kept++;
@@ -1292,53 +1426,248 @@ static inline void pad_bt_chip_q_purge_rlist_ops(PadBtEngine *e) {
     e->chip_q_tail = write_idx;
 }
 
-static inline void pad_bt_rlist_abort_cleanup(PadBtEngine *e) {
+static inline void pad_bt_emit_le_conn_fail(PadBtEngine *e, uint8_t status,
+                                            PadBtEmitFn emit_to_host, void *ctx) {
+    if (!e) return;
+    const uint8_t st = status ? status : 0x3eu;
+    if (!emit_to_host) {
+        e->le_conn_fail_evt_pend = st;
+        return;
+    }
+    e->le_conn_fail_evt_pend = 0u;
+    const uint16_t op = (e->last_le_conn_len >= 4u && e->last_le_conn_cmd[0] == 0x01u)
+        ? pad_bt_rd16(e->last_le_conn_cmd + 1u)
+        : 0x200du;
+    if (op == 0x2043u) {
+        uint8_t ev[34];
+        memset(ev, 0, sizeof(ev));
+        ev[0] = 0x04u;
+        ev[1] = 0x3eu;
+        ev[2] = 31u;
+        ev[3] = 0x0au; /* LE Enhanced Connection Complete */
+        ev[4] = st;
+        if (e->last_le_conn_len >= 13u) {
+            ev[8] = e->last_le_conn_cmd[6];
+            memcpy(ev + 9u, e->last_le_conn_cmd + 7u, 6u);
+        }
+        emit_to_host(ctx, ev, (uint32_t)sizeof(ev));
+    } else {
+        uint8_t ev[22];
+        memset(ev, 0, sizeof(ev));
+        ev[0] = 0x04u;
+        ev[1] = 0x3eu;
+        ev[2] = 19u;
+        ev[3] = 0x01u; /* LE Connection Complete */
+        ev[4] = st;
+        if (e->last_le_conn_len >= 16u) {
+            ev[8] = e->last_le_conn_cmd[9];
+            memcpy(ev + 9u, e->last_le_conn_cmd + 10u, 6u);
+        }
+        emit_to_host(ctx, ev, (uint32_t)sizeof(ev));
+    }
+    e->last_le_conn_len = 0u;
+    memset(e->last_le_conn_cmd, 0, sizeof(e->last_le_conn_cmd));
+}
+
+static inline void pad_bt_rlist_resume_scans(PadBtEngine *e, bool batch_queued) {
+    /* 同一批的 scan_off 可能尚未发出，恢复标记保留到 scan_on 完成或超时。 */
+    if (!e->host_le_scan_on || (!batch_queued && e->hw_le_scan_on)) {
+        e->rlist_scan_paused = 0u;
+    } else if (e->rlist_scan_paused) {
+        (void)pad_bt_push_rlist_scan_cmd(e, false, true);
+    }
+    if (!e->host_le_ext_scan_on || (!batch_queued && e->hw_le_ext_scan_on)) {
+        e->rlist_ext_scan_paused = 0u;
+    } else if (e->rlist_ext_scan_paused) {
+        (void)pad_bt_push_rlist_scan_cmd(e, true, true);
+    }
+}
+
+static inline void pad_bt_rlist_abort_cleanup_ex(PadBtEngine *e, PadBtEmitFn emit_to_host, void *ctx) {
     if (!e) return;
     e->rlist_dirty = 0u;
     pad_bt_chip_q_purge_rlist_ops(e);
-    if (e->rlist_scan_paused) {
-        if (e->host_le_scan_on && !e->hw_le_scan_on) {
-            const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
-            (void)pad_bt_push_chip_cmd(e, scan_on, (uint32_t)sizeof(scan_on));
-        }
-        e->rlist_scan_paused = 0u;
-    }
+    pad_bt_rlist_resume_scans(e, false);
     if (e->intern_rearm_conn) {
-        if (e->last_le_conn_len >= 4u && !e->le_conn_creating) {
-            (void)pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len);
-        }
         e->intern_rearm_conn = 0u;
+        if (e->last_le_conn_len >= 4u && !e->le_conn_creating) {
+            if (!pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len)) {
+                pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+            }
+        } else if (!e->le_conn_creating) {
+            pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+        }
+    }
+}
+
+static inline void pad_bt_rlist_abort_cleanup(PadBtEngine *e) {
+    pad_bt_rlist_abort_cleanup_ex(e, NULL, NULL);
+}
+
+static inline void pad_bt_rlist_retry_or_abort(PadBtEngine *e, PadBtEmitFn emit_to_host, void *ctx) {
+    if (++e->rlist_consec_err >= 4u) {
+        pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
+    } else {
+        e->rlist_dirty = 1u;
+    }
+}
+
+static inline bool pad_bt_madv_has_enabled(const PadBtEngine *e) {
+    if (!e || e->madv_disabled) return false;
+    for (uint32_t i = 0u; i < PAD_BT_MULTI_ADV_MAX; ++i) {
+        if (e->madv[i].used && e->madv[i].enabled) return true;
+    }
+    return false;
+}
+
+static inline void pad_bt_emit_ext_scan_timeout(PadBtEngine *e, PadBtEmitFn emit_to_host, void *ctx) {
+    if (!e) return;
+    if (!emit_to_host) {
+        e->ext_scan_timeout_evt_pend = 1u;
+        return;
+    }
+    e->ext_scan_timeout_evt_pend = 0u;
+    const uint8_t ev[4] = { 0x04u, 0x3eu, 0x01u, 0x11u };
+    emit_to_host(ctx, ev, (uint32_t)sizeof(ev));
+}
+
+static inline void pad_bt_finish_internal_scan(PadBtEngine *e, uint16_t op, bool ok,
+                                              PadBtEmitFn emit_to_host, void *ctx) {
+    const bool ext = (op == 0x2042u);
+    const uint8_t enable = e->intern_pending_scan_en;
+    if (ok) {
+        if (ext) e->hw_le_ext_scan_on = enable;
+        else e->hw_le_scan_on = enable;
+    }
+    if (ok && !enable) return;
+    /* 有在途包时以出队归属为准。仅有 opcode 的旧状态由对应的暂停标记辨认。 */
+    const bool rlist = e->intern_inflight_rlist ||
+        (!e->intern_inflight_len && (ext ? e->rlist_ext_scan_paused : e->rlist_scan_paused));
+    if (ext && enable) {
+        if (ok) {
+            e->ext_scan_resume_retries = 0u;
+        } else if (e->host_le_ext_scan_on && !e->hw_le_ext_scan_on) {
+            if (e->ext_scan_resume_retries < 2u) {
+                const bool queued = rlist
+                    ? pad_bt_push_rlist_scan_cmd(e, true, true)
+                    : pad_bt_push_ext_scan_cmd(e, true);
+                if (queued) {
+                    e->ext_scan_resume_retries++;
+                    if (rlist) e->rlist_ext_scan_paused = 1u;
+                    else e->madv_ext_scan_paused = 1u;
+                    return;
+                }
+            }
+            e->ext_scan_resume_retries = 0u;
+            e->hw_le_ext_scan_on = 0u;
+            if (e->host_ext_scan_q_cnt == 0u) e->host_le_ext_scan_on = 0u;
+            e->madv_ext_scan_paused = 0u;
+            e->rlist_ext_scan_paused = 0u;
+            pad_bt_emit_ext_scan_timeout(e, emit_to_host, ctx);
+            return;
+        } else {
+            e->ext_scan_resume_retries = 0u;
+        }
+    }
+    if (!rlist) {
+        if (ext) e->madv_ext_scan_paused = 0u;
+        else e->madv_scan_paused = 0u;
+        return;
+    }
+    if (ext) e->rlist_ext_scan_paused = 0u;
+    else e->rlist_scan_paused = 0u;
+    if (!ok && !enable) {
+        /* 暂停失败后本批无法执行，丢弃其余列表操作及配对的恢复命令。 */
+        e->rlist_hw_err++;
+        pad_bt_chip_q_purge_rlist_ops(e);
+        pad_bt_rlist_retry_or_abort(e, emit_to_host, ctx);
+    }
+}
+
+static inline void pad_bt_expire_inflight(PadBtEngine *e, uint32_t now_ms,
+                                          PadBtEmitFn emit_to_host, void *ctx) {
+    if (!e) return;
+    if (e->host_rand_addr_timed_out_cc &&
+        pad_bt_elapsed_ge(now_ms, e->host_rand_addr_timeout_ms, PAD_BT_RAND_CC_GRACE_MS)) {
+        e->host_rand_addr_timed_out_cc = 0u;
+    }
+    if (e->host_rand_addr_fail_cc_pend != 0u && emit_to_host) {
+        const uint8_t st = e->host_rand_addr_fail_cc_pend;
+        e->host_rand_addr_fail_cc_pend = 0u;
+        const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x05u, 0x20u, st };
+        emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+    }
+    if (e->ext_scan_timeout_evt_pend != 0u && emit_to_host) {
+        pad_bt_emit_ext_scan_timeout(e, emit_to_host, ctx);
+    }
+    if (e->le_conn_fail_evt_pend != 0u && emit_to_host) {
+        pad_bt_emit_le_conn_fail(e, e->le_conn_fail_evt_pend, emit_to_host, ctx);
+    }
+    if (e->host_cmd_inflight_cnt > 0u && pad_bt_elapsed_ge(now_ms, e->host_cmd_inflight_ms, 500u)) {
+        /* 队尾的开启命令可能已生效但丢了 CC。下次关闭必须交给控制器确认。 */
+        if (e->host_scan_q_cnt && (e->host_scan_q_bits & (1u << (e->host_scan_q_cnt - 1u)))) {
+            e->hw_le_scan_on = 1u;
+        }
+        if (e->host_ext_scan_q_cnt && (e->host_ext_scan_q_bits & (1u << (e->host_ext_scan_q_cnt - 1u)))) {
+            e->hw_le_ext_scan_on = 1u;
+        }
+        e->host_cmd_inflight_cnt = 0u;
+        e->host_scan_q_cnt = 0u;
+        e->host_scan_q_bits = 0u;
+        e->host_ext_scan_q_cnt = 0u;
+        e->host_ext_scan_q_bits = 0u;
+        if (e->host_rand_addr_direct_inflight) {
+            /* 直通命令未向主机合成失败，迟到 CC 仍可确认地址，但不再占用命令计数。 */
+            e->host_rand_addr_direct_inflight = 0u;
+            e->host_rand_addr_direct_late_valid = 1u;
+        }
+    }
+    if (e->intern_inflight_op != 0u && pad_bt_elapsed_ge(now_ms, e->intern_inflight_ms, 500u)) {
+        const uint16_t expired_op = e->intern_inflight_op;
+        e->intern_inflight_op = 0u;
+        if (expired_op == 0x200cu || expired_op == 0x2042u) {
+            pad_bt_finish_internal_scan(e, expired_op, false, emit_to_host, ctx);
+        } else {
+            e->madv_scan_paused = 0u;
+            e->madv_ext_scan_paused = 0u;
+        }
+        e->intern_inflight_len = 0u;
+        e->intern_inflight_rlist = 0u;
+        if (expired_op == 0x2005u) {
+            e->host_rand_addr_timed_out_cc = 1u;
+            e->host_rand_addr_timeout_ms = now_ms;
+            if (e->host_rand_addr_inflight) {
+                e->host_rand_addr_inflight = 0u;
+                e->host_rand_addr_pend = 0u;
+                e->host_rand_addr_queued = 0u;
+                e->host_rand_addr_retries = 0u;
+                pad_bt_record_chip_err(e, 0x2005u, 0x0cu, false);
+                if (emit_to_host) {
+                    const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x05u, 0x20u, 0x0cu };
+                    emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+                } else {
+                    e->host_rand_addr_fail_cc_pend = 0x0cu;
+                }
+            }
+        }
+        if (expired_op == 0x200du || expired_op == 0x2043u) {
+            e->le_conn_creating = false;
+            pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+        }
+        if (pad_bt_is_rlist_cmd(expired_op)) {
+            pad_bt_rlist_retry_or_abort(e, emit_to_host, ctx);
+        }
     }
 }
 
 static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t *out, uint32_t *out_len) {
     if (!e || !out || !out_len) return false;
-    if (e->host_cmd_inflight_cnt > 0u && (uint32_t)(now_ms - e->host_cmd_inflight_ms) >= 500u) {
-        e->host_cmd_inflight_cnt = 0u;
-    }
-    if (e->intern_inflight_op != 0u && (uint32_t)(now_ms - e->intern_inflight_ms) >= 500u) {
-        const uint16_t expired_op = e->intern_inflight_op;
-        e->intern_inflight_op = 0u;
-        e->intern_inflight_len = 0u;
-        e->madv_scan_paused = 0u;
-        if (expired_op == 0x2005u || e->host_rand_addr_inflight != 0u) {
-            e->host_rand_addr_inflight = 0u;
-            e->host_rand_addr_pend = 0u;
-            e->host_rand_addr_queued = 0u;
-            e->host_rand_addr_retries = 0u;
-            e->hw_rand_addr_valid = 0u;
-        }
-        if (expired_op == 0x2027u || expired_op == 0x2028u || expired_op == 0x2029u ||
-            expired_op == 0x202du || expired_op == 0x204eu) {
-            if (++e->rlist_consec_err >= 4u) {
-                pad_bt_rlist_abort_cleanup(e);
-            } else {
-                e->rlist_dirty = 1u;
-            }
-        }
-    }
+    pad_bt_expire_inflight(e, now_ms, NULL, NULL);
     if (e->chip_q_count == 0u) {
-        if (e->intern_inflight_op == 0u) e->madv_scan_paused = 0u;
+        if (e->intern_inflight_op == 0u) {
+            e->madv_scan_paused = 0u;
+            e->madv_ext_scan_paused = 0u;
+        }
         return false;
     }
     if (e->host_cmd_inflight_cnt > 0u || e->intern_inflight_op != 0u) return false;
@@ -1349,13 +1678,29 @@ static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t 
         bool drop = false;
         if (op == 0x200cu && s->len >= 5u) {
             if (s->pkt[4] != 0u && e->host_le_scan_on == 0u) {
-                e->madv_scan_paused = 0u;
+                if (s->rlist_owned) e->rlist_scan_paused = 0u;
+                else e->madv_scan_paused = 0u;
                 drop = true;
             } else if (s->pkt[4] == 0u && e->hw_le_scan_on == 0u) {
                 drop = true;
             }
-        } else if (op == 0x2005u && e->hw_le_scan_on != 0u) {
-            e->hw_rand_addr_valid = 0u;
+        } else if (op == 0x2042u && s->len >= 10u && s->pkt[3] == 6u) {
+            if (s->pkt[4] != 0u && e->host_le_ext_scan_on == 0u) {
+                if (s->rlist_owned) e->rlist_ext_scan_paused = 0u;
+                else e->madv_ext_scan_paused = 0u;
+                drop = true;
+            } else if (s->pkt[4] == 0u && e->hw_le_ext_scan_on == 0u) {
+                drop = true;
+            }
+        } else if (op == 0x200au && s->len >= 5u) {
+            if (s->pkt[4] != 0u && !e->host_std_adv_on && !pad_bt_madv_has_enabled(e)) {
+                drop = true;
+            }
+        } else if (op == 0x2006u && s->len >= 10u && s->pkt[9] == 0x01u && !e->hw_rand_addr_valid) {
+            s->pkt[9] = 0x00u;
+        } else if (op == 0x2005u && e->host_rand_addr_timed_out_cc != 0u) {
+            return false;
+        } else if (op == 0x2005u && pad_bt_hw_any_scan_on(e)) {
             e->madv_dirty = 1u;
             if (e->host_rand_addr_pend && e->host_rand_addr_queued && !e->host_rand_addr_inflight &&
                 s->len >= 10u && memcmp(s->pkt + 4u, e->host_rand_addr_buf, 6u) == 0) {
@@ -1365,19 +1710,28 @@ static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t 
             drop = true;
         } else if (op == 0x2027u) {
             if (!e->rlist_supported || e->rlist_consec_err >= 4u ||
-                pad_bt_hw_rlist_count(e) >= e->hw_rlist_cap) {
+                pad_bt_hw_rlist_count(e) >= e->hw_rlist_cap ||
+                pad_bt_hw_any_scan_on(e)) {
+                if (pad_bt_hw_any_scan_on(e)) e->rlist_dirty = 1u;
                 drop = true;
             }
         } else if (op == 0x2028u || op == 0x2029u) {
-            if (!e->rlist_supported || e->rlist_consec_err >= 4u) drop = true;
+            if (!e->rlist_supported || e->rlist_consec_err >= 4u || pad_bt_hw_any_scan_on(e)) {
+                if (pad_bt_hw_any_scan_on(e)) e->rlist_dirty = 1u;
+                drop = true;
+            }
         } else if (op == 0x204eu && s->len >= 11u) {
             if (!e->privacy_mode_supported || !e->rlist_supported || e->rlist_consec_err >= 4u ||
+                pad_bt_hw_any_scan_on(e) ||
                 pad_bt_hw_rlist_find(e, s->pkt[4], s->pkt + 5u) < 0) {
+                if (pad_bt_hw_any_scan_on(e)) e->rlist_dirty = 1u;
                 drop = true;
             }
         } else if (op == 0x202du && s->len >= 5u) {
             if (!e->rlist_supported || e->rlist_consec_err >= 4u ||
+                pad_bt_hw_any_scan_on(e) ||
                 (s->pkt[4] != 0u && pad_bt_hw_rlist_count(e) == 0u)) {
+                if (pad_bt_hw_any_scan_on(e)) e->rlist_dirty = 1u;
                 drop = true;
             }
         }
@@ -1389,24 +1743,33 @@ static inline bool pad_bt_pop_chip_cmd(PadBtEngine *e, uint32_t now_ms, uint8_t 
         memcpy(out, s->pkt, s->len);
         *out_len = s->len;
         e->intern_inflight_op = op;
+        e->intern_inflight_rlist = s->rlist_owned;
         e->intern_inflight_ms = now_ms;
         e->intern_inflight_len = s->len;
         memcpy(e->intern_inflight_pkt, s->pkt, s->len);
         if (op == 0x200du || op == 0x2043u) e->le_conn_creating = true;
         if (op == 0x200cu && s->len >= 5u) {
             e->intern_pending_scan_en = (s->pkt[4] != 0u) ? 1u : 0u;
-            if (s->pkt[4] == 0u) e->madv_scan_paused = 1u;
-        } else if (op == 0x2005u && e->host_rand_addr_pend && e->host_rand_addr_queued &&
-                   !e->host_rand_addr_inflight && s->len >= 10u &&
-                   memcmp(s->pkt + 4u, e->host_rand_addr_buf, 6u) == 0) {
-            e->host_rand_addr_inflight = 1u;
+            if (!s->rlist_owned && s->pkt[4] == 0u) e->madv_scan_paused = 1u;
+        } else if (op == 0x2042u && s->len >= 10u && s->pkt[3] == 6u) {
+            e->intern_pending_scan_en = (s->pkt[4] != 0u) ? 1u : 0u;
+            if (!s->rlist_owned && s->pkt[4] == 0u) e->madv_ext_scan_paused = 1u;
+        } else if (op == 0x2005u) {
+            e->host_rand_addr_direct_late_valid = 0u;
+            if (e->host_rand_addr_pend && e->host_rand_addr_queued && s->len >= 10u &&
+                memcmp(s->pkt + 4u, e->host_rand_addr_buf, 6u) == 0) {
+                e->host_rand_addr_inflight = 1u;
+            }
         }
         e->chip_q_head = (uint8_t)((e->chip_q_head + 1u) % PAD_BT_CHIP_Q_MAX);
         e->chip_q_count--;
         e->madv_tx_cmds++;
         return true;
     }
-    if (e->intern_inflight_op == 0u) e->madv_scan_paused = 0u;
+    if (e->intern_inflight_op == 0u) {
+        e->madv_scan_paused = 0u;
+        e->madv_ext_scan_paused = 0u;
+    }
     return false;
 }
 
@@ -1425,17 +1788,19 @@ static inline void pad_bt_madv_program_slot(PadBtEngine *e, int slot_idx) {
             e->madv_need_addr_sync = 1u;
         } else {
             if (e->hw_le_scan_on) {
-                const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
-                (void)pad_bt_push_chip_cmd(e, scan_off, (uint32_t)sizeof(scan_off));
+                (void)pad_bt_push_legacy_scan_cmd(e, false);
+            }
+            if (e->hw_le_ext_scan_on) {
+                (void)pad_bt_push_ext_scan_cmd(e, false);
             }
             uint8_t cmd[10] = { 0x01u, 0x05u, 0x20u, 0x06u };
             memcpy(cmd + 4u, s->addr, 6u);
             (void)pad_bt_push_chip_cmd(e, cmd, (uint32_t)sizeof(cmd));
-            memcpy(e->hw_rand_addr, s->addr, 6u);
-            e->hw_rand_addr_valid = 1u;
             if (e->hw_le_scan_on) {
-                const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
-                (void)pad_bt_push_chip_cmd(e, scan_on, (uint32_t)sizeof(scan_on));
+                (void)pad_bt_push_legacy_scan_cmd(e, true);
+            }
+            if (e->hw_le_ext_scan_on) {
+                (void)pad_bt_push_ext_scan_cmd(e, true);
             }
         }
     }
@@ -1448,7 +1813,7 @@ static inline void pad_bt_madv_program_slot(PadBtEngine *e, int slot_idx) {
     prm[4] = (uint8_t)min_int;       prm[5] = (uint8_t)(min_int >> 8);
     prm[6] = (uint8_t)max_int;       prm[7] = (uint8_t)(max_int >> 8);
     prm[8] = (s->adv_type <= 3u) ? s->adv_type : 0x03u;
-    prm[9] = (s->has_addr && e->hw_rand_addr_valid) ? 0x01u : 0x00u;
+    prm[9] = s->has_addr ? 0x01u : 0x00u; /* 出队时按前序 0x2005 的实际结果校正 */
     prm[17] = (s->chan_map & 0x07u) ? (uint8_t)(s->chan_map & 0x07u) : 0x07u;
     prm[18] = 0x00u;
     (void)pad_bt_push_chip_cmd(e, prm, (uint32_t)sizeof(prm));
@@ -1479,42 +1844,52 @@ static inline void pad_bt_host_rand_addr_tick(PadBtEngine *e, uint32_t now_ms,
                                               PadBtEmitFn emit_to_host, void *ctx) {
     if (!e || !e->host_rand_addr_pend || e->host_rand_addr_queued || e->host_rand_addr_inflight) return;
     if (e->chip_q_count > 0u || e->intern_inflight_op != 0u ||
-        e->host_cmd_inflight_cnt > 0u || e->host_scan_q_cnt > 0u) {
+        e->host_cmd_inflight_cnt > 0u || pad_bt_host_any_scan_q(e) ||
+        e->host_rand_addr_timed_out_cc != 0u) {
         return;
     }
-    if (e->host_rand_addr_retries >= 3u || (uint32_t)(now_ms - e->host_rand_addr_ms) >= 1500u) {
+    if (e->host_rand_addr_retries >= 3u || pad_bt_elapsed_ge(now_ms, e->host_rand_addr_ms, 1500u)) {
         e->host_rand_addr_pend = 0u;
         e->host_rand_addr_queued = 0u;
         e->host_rand_addr_inflight = 0u;
         e->host_rand_addr_retries = 0u;
-        e->hw_rand_addr_valid = 0u;
         pad_bt_record_chip_err(e, 0x2005u, 0x0cu, false);
         const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x05u, 0x20u, 0x0cu };
         if (emit_to_host) emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
         return;
     }
     if ((e->le_conn_creating || e->le_conn_cancelling) &&
-        (uint32_t)(now_ms - e->host_rand_addr_ms) < 500u) {
+        !pad_bt_elapsed_ge(now_ms, e->host_rand_addr_ms, 500u)) {
         return;
     }
+    const bool madv_active = pad_bt_madv_has_enabled(e);
+    const bool restore_std_adv = (e->host_std_adv_on != 0u && !madv_active);
     if (e->hw_adv_on) {
         const uint8_t adv_off[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x00u };
         (void)pad_bt_push_chip_cmd(e, adv_off, (uint32_t)sizeof(adv_off));
         e->hw_adv_on = 0u;
     }
     if (e->hw_le_scan_on) {
-        const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
-        (void)pad_bt_push_chip_cmd(e, scan_off, (uint32_t)sizeof(scan_off));
+        (void)pad_bt_push_legacy_scan_cmd(e, false);
+    }
+    if (e->hw_le_ext_scan_on) {
+        (void)pad_bt_push_ext_scan_cmd(e, false);
     }
     uint8_t cmd[10] = { 0x01u, 0x05u, 0x20u, 0x06u };
     memcpy(cmd + 4u, e->host_rand_addr_buf, 6u);
     (void)pad_bt_push_chip_cmd(e, cmd, (uint32_t)sizeof(cmd));
     if (e->host_le_scan_on) {
-        const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
-        (void)pad_bt_push_chip_cmd(e, scan_on, (uint32_t)sizeof(scan_on));
+        (void)pad_bt_push_legacy_scan_cmd(e, true);
+    }
+    if (e->host_le_ext_scan_on) {
+        (void)pad_bt_push_ext_scan_cmd(e, true);
+    }
+    if (restore_std_adv) {
+        const uint8_t adv_on[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x01u };
+        (void)pad_bt_push_chip_cmd(e, adv_on, (uint32_t)sizeof(adv_on));
     }
     e->host_rand_addr_queued = 1u;
-    e->madv_dirty = 1u;
+    if (madv_active) e->madv_dirty = 1u;
 }
 
 static inline uint8_t pad_bt_rlist_select_targets(const PadBtEngine *e, uint8_t want[PAD_BT_RLIST_MAX]) {
@@ -1574,29 +1949,36 @@ static inline uint8_t pad_bt_rlist_select_targets(const PadBtEngine *e, uint8_t 
     return cnt;
 }
 
-static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
+static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms,
+                                     PadBtEmitFn emit_to_host, void *ctx) {
     if (!e) return;
     if (e->intern_conn_cancelling != 0u) {
-        if ((uint32_t)(now_ms - e->intern_conn_cancel_ms) >= 1000u) {
+        if (pad_bt_elapsed_ge(now_ms, e->intern_conn_cancel_ms, 1000u)) {
+            const bool need_fail = (e->intern_rearm_conn != 0u);
             e->intern_conn_cancelling = 0u;
             e->le_conn_creating = false;
             e->intern_rearm_conn = 0u;
+            if (need_fail) {
+                pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+            } else {
+                e->last_le_conn_len = 0u;
+            }
         } else {
             return;
         }
     }
     if (!e->rlist_supported || e->rlist_consec_err >= 4u) {
-        if ((e->rlist_dirty || e->intern_rearm_conn || e->rlist_scan_paused) &&
+        if ((e->rlist_dirty || e->intern_rearm_conn || e->rlist_scan_paused || e->rlist_ext_scan_paused) &&
             e->chip_q_count == 0u && e->intern_inflight_op == 0u &&
-            e->host_cmd_inflight_cnt == 0u && e->host_scan_q_cnt == 0u &&
+            e->host_cmd_inflight_cnt == 0u && !pad_bt_host_any_scan_q(e) &&
             e->host_rand_addr_pend == 0u && e->le_conn_cancelling == 0u) {
-            pad_bt_rlist_abort_cleanup(e);
+            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
         }
         return;
     }
-    if (!e->rlist_dirty && !e->intern_rearm_conn && !e->rlist_scan_paused) return;
+    if (!e->rlist_dirty && !e->intern_rearm_conn && !e->rlist_scan_paused && !e->rlist_ext_scan_paused) return;
     if (e->chip_q_count > 0u || e->intern_inflight_op != 0u ||
-        e->host_cmd_inflight_cnt > 0u || e->host_scan_q_cnt > 0u ||
+        e->host_cmd_inflight_cnt > 0u || pad_bt_host_any_scan_q(e) ||
         e->host_rand_addr_pend != 0u || e->le_conn_cancelling != 0u) {
         return;
     }
@@ -1637,18 +2019,16 @@ static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
 
     if (!has_work) {
         e->rlist_dirty = 0u;
-        if (e->rlist_scan_paused) {
-            if (e->host_le_scan_on && !e->hw_le_scan_on) {
-                const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
-                (void)pad_bt_push_chip_cmd(e, scan_on, (uint32_t)sizeof(scan_on));
-            }
-            e->rlist_scan_paused = 0u;
-        }
+        pad_bt_rlist_resume_scans(e, false);
         if (e->intern_rearm_conn) {
-            if (e->last_le_conn_len >= 4u && !e->le_conn_creating) {
-                (void)pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len);
-            }
             e->intern_rearm_conn = 0u;
+            if (e->last_le_conn_len >= 4u && !e->le_conn_creating) {
+                if (!pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len)) {
+                    pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+                }
+            } else if (!e->le_conn_creating) {
+                pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+            }
         }
         return;
     }
@@ -1669,11 +2049,11 @@ static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
         e->hw_adv_on = 0u;
         e->madv_dirty = 1u;
     }
-    if (e->hw_le_scan_on) {
-        const uint8_t scan_off[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x00u, 0x00u };
-        if (pad_bt_push_chip_cmd(e, scan_off, (uint32_t)sizeof(scan_off))) {
-            e->rlist_scan_paused = 1u;
-        }
+    if (e->hw_le_scan_on && pad_bt_push_rlist_scan_cmd(e, false, false)) {
+        e->rlist_scan_paused = 1u;
+    }
+    if (e->hw_le_ext_scan_on && pad_bt_push_rlist_scan_cmd(e, true, false)) {
+        e->rlist_ext_scan_paused = 1u;
     }
     if (e->hw_res_en != 0u) {
         const uint8_t res_off[5] = { 0x01u, 0x2du, 0x20u, 0x01u, 0x00u };
@@ -1681,7 +2061,7 @@ static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
     }
 
     bool batch_complete = true;
-    const uint8_t tail_reserve = 3u;
+    const uint8_t tail_reserve = 4u;
 
     if (need_clear) {
         const uint8_t clr[4] = { 0x01u, 0x29u, 0x20u, 0x00u };
@@ -1745,18 +2125,16 @@ static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
             const uint8_t res_on[5] = { 0x01u, 0x2du, 0x20u, 0x01u, 0x01u };
             (void)pad_bt_push_chip_cmd(e, res_on, (uint32_t)sizeof(res_on));
         }
-        if (e->rlist_scan_paused) {
-            if (e->host_le_scan_on) {
-                const uint8_t scan_on[6] = { 0x01u, 0x0cu, 0x20u, 0x02u, 0x01u, e->host_le_scan_dup };
-                (void)pad_bt_push_chip_cmd(e, scan_on, (uint32_t)sizeof(scan_on));
-            }
-            e->rlist_scan_paused = 0u;
-        }
+        pad_bt_rlist_resume_scans(e, true);
         if (e->intern_rearm_conn) {
-            if (e->last_le_conn_len >= 4u) {
-                (void)pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len);
-            }
             e->intern_rearm_conn = 0u;
+            if (e->last_le_conn_len >= 4u) {
+                if (!pad_bt_push_chip_cmd(e, e->last_le_conn_cmd, e->last_le_conn_len)) {
+                    pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+                }
+            } else {
+                pad_bt_emit_le_conn_fail(e, 0x3eu, emit_to_host, ctx);
+            }
         }
     }
 }
@@ -1764,22 +2142,30 @@ static inline void pad_bt_rlist_tick(PadBtEngine *e, uint32_t now_ms) {
 static inline void pad_bt_madv_tick(PadBtEngine *e, uint32_t now_ms) {
     if (!e || e->chip_q_count > 0u || e->host_cmd_inflight_cnt > 0u ||
         e->intern_inflight_op != 0u || e->host_rand_addr_pend != 0u ||
+        e->host_rand_addr_timed_out_cc != 0u ||
         e->intern_conn_cancelling != 0u || e->intern_rearm_conn != 0u ||
-        e->rlist_scan_paused != 0u) return;
+        e->rlist_scan_paused != 0u || e->rlist_ext_scan_paused != 0u) return;
     if (e->madv_disabled) {
-        if (e->hw_adv_on) pad_bt_madv_program_slot(e, -1);
+        if (e->hw_adv_on && !e->host_std_adv_on) pad_bt_madv_program_slot(e, -1);
         return;
     }
     uint32_t en_cnt = 0u;
     for (uint32_t i = 0u; i < PAD_BT_MULTI_ADV_MAX; ++i) {
         if (e->madv[i].used && e->madv[i].enabled) en_cnt++;
     }
-    const bool rotate = (en_cnt > 1u && (uint32_t)(now_ms - e->madv_last_rot_ms) >= PAD_BT_ADV_ROTATE_MS);
+    const bool rotate = (en_cnt > 1u && pad_bt_elapsed_ge(now_ms, e->madv_last_rot_ms, PAD_BT_ADV_ROTATE_MS));
     if (!e->madv_dirty && !rotate) return;
     e->madv_dirty = 0u;
     e->madv_last_rot_ms = now_ms;
     if (en_cnt == 0u) {
-        pad_bt_madv_program_slot(e, -1);
+        if (e->host_std_adv_on) {
+            if (!e->hw_adv_on) {
+                const uint8_t adv_on[5] = { 0x01u, 0x0au, 0x20u, 0x01u, 0x01u };
+                (void)pad_bt_push_chip_cmd(e, adv_on, (uint32_t)sizeof(adv_on));
+            }
+        } else {
+            pad_bt_madv_program_slot(e, -1);
+        }
         return;
     }
     int pick = -1;
@@ -1983,15 +2369,15 @@ static inline bool pad_bt_process_host_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             p[5] = 0x00u;
         }
 
-        /* 4. LE_Set_Event_Mask (0x2001)：清零高 5 字节避免高通固件静默丢弃入站 LE ACL */
+        /* 4. LE_Set_Event_Mask (0x2001)：清零高 5 字节避免高通固件静默丢弃入站 LE ACL，保留 bit 16 (LE Scan Timeout) */
         if (op == 0x2001u && n >= 12u && (p[4] & 0x01u)) {
             if (e->lefix_mask & 32u) {
-                p[4] = 0x7fu; p[5] = 0xfeu; p[6] = 0x86u;
+                p[4] = 0x7fu; p[5] = 0xfeu; p[6] = 0x87u;
                 p[7] = 0x00u; p[8] = 0x00u; p[9] = 0x00u; p[10] = 0x00u; p[11] = 0x00u;
             } else {
                 p[4] |= 0x7fu;
                 p[5] |= 0xfeu;
-                p[6] |= 0x86u;
+                p[6] |= 0x87u;
             }
         }
 
@@ -2037,18 +2423,51 @@ static inline bool pad_bt_process_host_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 else         e->host_scan_q_bits &= (uint8_t)~(1u << e->host_scan_q_cnt);
                 e->host_scan_q_cnt++;
             }
+        } else if (op == 0x2042u && n >= 10u && p[3] == 6u) {
+            const uint8_t want_on = (p[4] != 0u) ? 1u : 0u;
+            e->host_le_ext_scan_on = want_on;
+            e->host_le_ext_scan_dup = (p[5] <= 2u) ? p[5] : 2u;
+            e->host_le_ext_scan_dur = pad_bt_rd16(p + 6u);
+            e->host_le_ext_scan_per = pad_bt_rd16(p + 8u);
+            e->ext_scan_resume_retries = 0u;
+            e->ext_scan_timeout_evt_pend = 0u;
+            if (want_on == 0u) {
+                pad_bt_chip_q_purge_ext_scan_on(e);
+                if (e->hw_le_ext_scan_on == 0u && e->host_ext_scan_q_cnt == 0u &&
+                    !(e->intern_inflight_op == 0x2042u && e->intern_pending_scan_en != 0u)) {
+                    e->madv_ext_scan_paused = 0u;
+                    const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x42u, 0x20u, 0x00u };
+                    e->vsc_local++;
+                    if (emit_to_host) emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+                    return false;
+                }
+            }
+            if (e->host_ext_scan_q_cnt < 8u) {
+                if (want_on) e->host_ext_scan_q_bits |= (uint8_t)(1u << e->host_ext_scan_q_cnt);
+                else         e->host_ext_scan_q_bits &= (uint8_t)~(1u << e->host_ext_scan_q_cnt);
+                e->host_ext_scan_q_cnt++;
+            }
         } else if (op == 0x200bu) {
             pad_bt_chip_q_purge_scan_on(e);
+        } else if (op == 0x2041u && n >= 7u && p[3] >= 3u) {
+            pad_bt_chip_q_purge_ext_scan_on(e);
         } else if (op == 0x200au && n >= 5u) {
-            e->hw_adv_on = (p[4] != 0u) ? 1u : 0u;
+            const uint8_t en = (p[4] != 0u) ? 1u : 0u;
+            e->hw_adv_on = en;
+            e->host_std_adv_on = en;
         } else if (op == 0x2005u && n >= 10u) {
-            memcpy(e->host_rand_addr_buf, p + 4u, 6u);
-            const bool clean = (e->hw_adv_on == 0u && e->hw_le_scan_on == 0u && !e->le_conn_creating &&
-                                e->host_scan_q_cnt == 0u && e->intern_inflight_op == 0u &&
+            if (e->host_rand_addr_timed_out_cc != 0u &&
+                pad_bt_elapsed_ge(now_ms, e->host_rand_addr_timeout_ms, PAD_BT_RAND_CC_GRACE_MS)) {
+                e->host_rand_addr_timed_out_cc = 0u;
+            }
+            const bool clean = (e->hw_adv_on == 0u && !pad_bt_hw_any_scan_on(e) && !e->le_conn_creating &&
+                                !pad_bt_host_any_scan_q(e) && e->intern_inflight_op == 0u &&
                                 e->chip_q_count == 0u && e->host_cmd_inflight_cnt == 0u &&
-                                e->host_rand_addr_pend == 0u);
+                                !e->host_rand_addr_direct_inflight && !e->host_rand_addr_pend &&
+                                e->host_rand_addr_timed_out_cc == 0u);
             if (!clean) {
-                /* 扫描/广告/连接期挂起 0x2005，由 tick 串行化暂停后下发，防止控制器返回 0x0C */
+                /* 扫描/广告/连接期或超时宽限期内挂起 0x2005，由 tick 串行化后下发，防止 0x0C 或旧迟到 CC 串扰 */
+                memcpy(e->host_rand_addr_buf, p + 4u, 6u);
                 e->host_rand_addr_pend = 1u;
                 e->host_rand_addr_queued = 0u;
                 e->host_rand_addr_inflight = 0u;
@@ -2056,6 +2475,8 @@ static inline bool pad_bt_process_host_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 e->host_rand_addr_ms = now_ms;
                 return false;
             }
+            memcpy(e->host_rand_addr_direct_buf, p + 4u, 6u);
+            e->host_rand_addr_direct_inflight = 1u;
         } else if (op == 0x0c26u && n >= 6u) {
             e->sco_last_voice_setting = pad_bt_rd16(p + 4u);
         } else if (op == 0x0c2fu && n >= 5u) {
@@ -2079,6 +2500,8 @@ static inline bool pad_bt_process_host_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             e->sco_last_op = op;
         }
 
+        /* 仅在新命令实际交给控制器时失效，挂起的 0x2005 尚未覆盖旧地址。 */
+        if (op == 0x2005u || op == 0x0c03u) e->host_rand_addr_direct_late_valid = 0u;
         if (e->host_cmd_inflight_cnt < 255u) e->host_cmd_inflight_cnt++;
         e->host_cmd_inflight_ms = now_ms;
         return true;
@@ -2153,6 +2576,14 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             const uint16_t hdl = pad_bt_rd16(p + 5u) & 0x0fffu;
             if (p[4] == 0u) pad_bt_track_le_handle(e, hdl, true);
             e->conn_evts++;
+        } else if (p[1] == 0x3eu && n >= 4u && p[3] == 0x11u) {
+            /* LE Scan Timeout：仅收敛扩展扫描镜像，避免跨类型误清传统扫描 (0x200c) 状态 */
+            e->hw_le_ext_scan_on = 0u;
+            if (e->host_ext_scan_q_cnt == 0u) e->host_le_ext_scan_on = 0u;
+            e->madv_ext_scan_paused = 0u;
+            e->rlist_ext_scan_paused = 0u;
+            e->ext_scan_resume_retries = 0u;
+            e->ext_scan_timeout_evt_pend = 0u;
         } else if (p[1] == 0x03u && n >= 6u) {
             if (p[3] == 0u) {
                 const uint16_t hdl = pad_bt_rd16(p + 4u) & 0x0fffu;
@@ -2192,31 +2623,40 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 if (st != 0x00u) pad_bt_record_chip_err(e, op, st, false);
                 return;
             }
+            if (op == 0x2005u && e->host_rand_addr_timed_out_cc > 0u) {
+                /* CC 没有事务号，只有在宽限期内且没有新事务时才吸收一次迟到响应。 */
+                e->host_rand_addr_timed_out_cc = 0u;
+                if (e->intern_inflight_op != op && !e->host_rand_addr_direct_inflight &&
+                    !pad_bt_elapsed_ge(now_ms, e->host_rand_addr_timeout_ms, PAD_BT_RAND_CC_GRACE_MS)) return;
+            }
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
                 e->intern_inflight_op = 0u;
-                const bool is_rlist_op = (op == 0x2027u || op == 0x2028u || op == 0x2029u ||
-                                          op == 0x202du || op == 0x204eu || op == 0x200eu);
-                if (op == 0x200cu) {
-                    if (st == 0x00u) e->hw_le_scan_on = e->intern_pending_scan_en;
-                    if (e->intern_pending_scan_en != 0u || st != 0x00u) e->madv_scan_paused = 0u;
+                const bool is_rlist_op = e->intern_inflight_rlist || op == 0x200eu;
+                if (op == 0x200cu || op == 0x2042u) {
+                    pad_bt_finish_internal_scan(e, op, st == 0x00u, emit_to_host, ctx);
+                }
+                e->intern_inflight_rlist = 0u;
+                if (op == 0x200au) {
+                    if (e->intern_inflight_len >= 5u) {
+                        if (st == 0x00u) e->hw_adv_on = (e->intern_inflight_pkt[4] != 0u) ? 1u : 0u;
+                        else if (e->intern_inflight_pkt[4] != 0u) e->hw_adv_on = 0u;
+                    }
                 } else if (op == 0x2005u) {
+                    /* Multi-Adv 和主机串行化路径都只在成功 CC 后提交芯片实际收到的地址。 */
+                    if (st == 0x00u && e->intern_inflight_len >= 10u) {
+                        memcpy(e->hw_rand_addr, e->intern_inflight_pkt + 4u, 6u);
+                        e->hw_rand_addr_valid = 1u;
+                    }
                     if (e->host_rand_addr_inflight != 0u) {
                         e->host_rand_addr_inflight = 0u;
                         e->host_rand_addr_queued = 0u;
                         e->host_rand_addr_pend = 0u;
                         e->host_rand_addr_retries = 0u;
-                        if (st == 0x00u) {
-                            memcpy(e->hw_rand_addr, e->host_rand_addr_buf, 6u);
-                            e->hw_rand_addr_valid = 1u;
-                        } else {
-                            e->hw_rand_addr_valid = 0u;
-                            pad_bt_record_chip_err(e, op, st, false);
-                        }
+                        if (st != 0x00u) pad_bt_record_chip_err(e, op, st, false);
                         e->intern_inflight_len = 0u;
                         if (emit_to_host) emit_to_host(ctx, p, n);
                         return;
                     }
-                    if (st != 0x00u) e->hw_rand_addr_valid = 0u;
                 } else if (op == 0x200eu) {
                     if (st != 0x00u) {
                         e->intern_conn_cancelling = 0u;
@@ -2236,11 +2676,11 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                         e->rlist_hw_err++;
                         if (st == 0x01u || st == 0x11u) {
                             e->rlist_supported = 0u;
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         } else if (++e->rlist_consec_err < 4u) {
                             e->rlist_dirty = 1u;
                         } else {
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         }
                     }
                 } else if (op == 0x2028u) {
@@ -2258,11 +2698,11 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                         e->rlist_hw_err++;
                         if (st == 0x01u || st == 0x11u) {
                             e->rlist_supported = 0u;
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         } else if (++e->rlist_consec_err < 4u) {
                             e->rlist_dirty = 1u;
                         } else {
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         }
                     }
                 } else if (op == 0x2027u) {
@@ -2281,17 +2721,17 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                             e->hw_rlist_cap = cur;
                             if (cur == 0u) {
                                 e->rlist_supported = 0u;
-                                pad_bt_rlist_abort_cleanup(e);
+                                pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                             } else {
                                 e->rlist_dirty = 1u;
                             }
                         } else if (st == 0x01u || st == 0x11u) {
                             e->rlist_supported = 0u;
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         } else if (++e->rlist_consec_err < 4u) {
                             e->rlist_dirty = 1u;
                         } else {
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         }
                     }
                 } else if (op == 0x204eu) {
@@ -2312,11 +2752,11 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                         e->rlist_hw_err++;
                         if (st == 0x01u || st == 0x11u) {
                             e->rlist_supported = 0u;
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         } else if (++e->rlist_consec_err < 4u) {
                             e->rlist_dirty = 1u;
                         } else {
-                            pad_bt_rlist_abort_cleanup(e);
+                            pad_bt_rlist_abort_cleanup_ex(e, emit_to_host, ctx);
                         }
                     }
                 }
@@ -2331,22 +2771,34 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 }
                 return;
             }
-            if (op != 0u && e->host_cmd_inflight_cnt > 0u) e->host_cmd_inflight_cnt--;
+            /* 宽限期之外的孤立 0x2005 CC 也不能抵扣其他主机命令。 */
+            if (op != 0u && e->host_cmd_inflight_cnt > 0u &&
+                (op != 0x2005u || e->host_rand_addr_direct_inflight)) {
+                e->host_cmd_inflight_cnt--;
+            }
             if (op == 0x200cu && e->host_scan_q_cnt > 0u) {
                 const uint8_t en = e->host_scan_q_bits & 1u;
                 e->host_scan_q_bits >>= 1u;
                 e->host_scan_q_cnt--;
                 if (st == 0x00u) e->hw_le_scan_on = en;
+                else if (e->host_scan_q_cnt == 0u) e->host_le_scan_on = e->hw_le_scan_on;
+            }
+            if (op == 0x2042u && e->host_ext_scan_q_cnt > 0u) {
+                const uint8_t en = e->host_ext_scan_q_bits & 1u;
+                e->host_ext_scan_q_bits >>= 1u;
+                e->host_ext_scan_q_cnt--;
+                if (st == 0x00u) e->hw_le_ext_scan_on = en;
+                else if (e->host_ext_scan_q_cnt == 0u) e->host_le_ext_scan_on = e->hw_le_ext_scan_on;
             }
             if (op == 0x0c03u && st == 0u) {
                 pad_bt_engine_clear_links(e);
             }
-            if (op == 0x2005u) {
+            if (op == 0x2005u && (e->host_rand_addr_direct_inflight || e->host_rand_addr_direct_late_valid)) {
+                e->host_rand_addr_direct_inflight = 0u;
+                e->host_rand_addr_direct_late_valid = 0u;
                 if (st == 0x00u) {
-                    memcpy(e->hw_rand_addr, e->host_rand_addr_buf, 6u);
+                    memcpy(e->hw_rand_addr, e->host_rand_addr_direct_buf, 6u);
                     e->hw_rand_addr_valid = 1u;
-                } else {
-                    e->hw_rand_addr_valid = 0u;
                 }
             }
             if (op == 0x200eu) {
@@ -2396,18 +2848,50 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             const uint8_t st = p[3];
             const uint16_t op = pad_bt_rd16(p + 5u);
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
+                const bool is_rlist_op = e->intern_inflight_rlist || op == 0x200eu;
                 e->intern_inflight_op = 0u;
+                if (st != 0x00u && (op == 0x200cu || op == 0x2042u)) {
+                    pad_bt_finish_internal_scan(e, op, false, emit_to_host, ctx);
+                }
+                e->intern_inflight_rlist = 0u;
                 e->intern_inflight_len = 0u;
                 if (st != 0x00u) {
-                    if (op == 0x200du || op == 0x2043u) e->le_conn_creating = false;
-                    e->rlist_hw_err++;
+                    if (op == 0x2005u && e->host_rand_addr_inflight != 0u) {
+                        e->host_rand_addr_inflight = 0u;
+                        e->host_rand_addr_queued = 0u;
+                        e->host_rand_addr_pend = 0u;
+                        e->host_rand_addr_retries = 0u;
+                        pad_bt_record_chip_err(e, op, st, false);
+                        if (emit_to_host) {
+                            const uint8_t cc[7] = { 0x04u, 0x0eu, 0x04u, 0x01u, 0x05u, 0x20u, st };
+                            emit_to_host(ctx, cc, (uint32_t)sizeof(cc));
+                        } else {
+                            e->host_rand_addr_fail_cc_pend = st;
+                        }
+                        return;
+                    }
+                    if (op == 0x200du || op == 0x2043u) {
+                        e->le_conn_creating = false;
+                        pad_bt_emit_le_conn_fail(e, st, emit_to_host, ctx);
+                    }
+                    if (is_rlist_op) e->rlist_hw_err++;
+                    else e->madv_cc_err++;
                     pad_bt_record_chip_err(e, op, st, false);
                 } else {
-                    e->rlist_hw_ok++;
+                    if (is_rlist_op) e->rlist_hw_ok++;
+                    else e->madv_cc_ok++;
                 }
                 return;
             }
-            if (op != 0u && e->host_cmd_inflight_cnt > 0u) e->host_cmd_inflight_cnt--;
+            /* 直通 0x2005 的成功 Status 仍需等待 CC，保留在途计数以便 500ms 超时。 */
+            if (op != 0u && e->host_cmd_inflight_cnt > 0u &&
+                (op != 0x2005u || (e->host_rand_addr_direct_inflight && st != 0x00u))) {
+                e->host_cmd_inflight_cnt--;
+            }
+            if (op == 0x2005u && st != 0x00u) {
+                e->host_rand_addr_direct_inflight = 0u;
+                e->host_rand_addr_direct_late_valid = 0u;
+            }
             if ((op == 0x200du || op == 0x2043u) && st != 0x00u) e->le_conn_creating = false;
             if (op == 0x043du && e->sco_enh_pending) {
                 /* 将控制器对 0x043D 的 Command Status 原地改写回 0x0428 上送 bluetoothd */
@@ -2439,21 +2923,18 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
 
 static inline void pad_bt_engine_tick(PadBtEngine *e, uint32_t now_ms,
                                       PadBtEmitFn emit_to_host, void *ctx) {
+    pad_bt_expire_inflight(e, now_ms, emit_to_host, ctx);
     pad_bt_lerdy_tick(e, now_ms, emit_to_host, ctx);
     pad_bt_lesec_tick(e, now_ms, emit_to_host, ctx);
     pad_bt_host_rand_addr_tick(e, now_ms, emit_to_host, ctx);
-    pad_bt_rlist_tick(e, now_ms);
+    pad_bt_rlist_tick(e, now_ms, emit_to_host, ctx);
     pad_bt_madv_tick(e, now_ms);
 }
 
 static inline bool pad_bt_engine_needs_tick(const PadBtEngine *e) {
     if (!e) return false;
     if (pad_bt_lerdy_waiting(e) || pad_bt_lesec_waiting(e)) return true;
-    if (e->chip_q_count > 0u || e->host_rand_addr_pend != 0u || e->rlist_dirty != 0u ||
-        e->madv_dirty != 0u || e->intern_inflight_op != 0u || e->intern_conn_cancelling != 0u ||
-        e->intern_rearm_conn != 0u || e->rlist_scan_paused != 0u) {
-        return true;
-    }
+    if (pad_bt_has_pending_work(e) || e->host_rand_addr_timed_out_cc) return true;
     if (!e->madv_disabled) {
         uint32_t en = 0u;
         for (uint32_t i = 0u; i < PAD_BT_MULTI_ADV_MAX; ++i) {

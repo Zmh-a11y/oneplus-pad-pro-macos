@@ -1,17 +1,27 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/nw_supplicant_frontend.c
 +++ b/nw_supplicant_frontend.c
-@@ -38,6 +38,9 @@
+@@ -38,6 +38,19 @@
    if (os_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer)) return -1;
    return command(supplicant, buffer, 0);
  }
 +/* Retained in the signed binary so a reused addon cannot silently ignore the
 + * board's explicit WPA2/SAE selector. */
 +static const char opd2404_join_abi[] __attribute__((used)) = "opd2404-join-akm-v1;opd2404-wifi-v3-supplicant";
++/* JOIN, DISCONNECT and POWER may advance the generation. An old SCAN_DONE
++ * can then be filtered out, so do not leave its radio work blocking the SME. */
++static void discard_scan_work(struct wpa_supplicant *supplicant)
++{
++  if (radio_work_pending(supplicant, "scan"))
++    radio_remove_works(supplicant, "scan", 0);
++  supplicant->own_scan_requested = 0;
++  supplicant->own_scan_running = 0;
++  supplicant->curr_scan_cookie = 0;
++}
  static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
  {
    size_t ssid_length, password_length;
-@@ -48,11 +51,21 @@
+@@ -48,12 +61,27 @@
    if (!ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
        (password_length && password_length < 8) ||
        (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
@@ -31,9 +41,15 @@
      forced_memzero(psk, sizeof(psk));
 +    if ((sae && hex_pmk) || (psk_only && !hex_pmk)) return -1;
    }
++  /* Preempt any stale scan or retry left by an involuntary link loss so the
++   * new single-slot join request starts cleanly without conflict. */
++  (void)fixed_command(supplicant, "ABORT_SCAN");
++  discard_scan_work(supplicant);
++  (void)fixed_command(supplicant, "DISCONNECT");
    /* wifid retains saved networks. The supplicant holds only its active profile
     * in RAM; REMOVE_NETWORK also clears old SME, PMK and handshake ownership. */
-@@ -71,19 +84,19 @@
+   if (fixed_command(supplicant, "REMOVE_NETWORK all")) return -1;
+@@ -71,19 +99,19 @@
      if (command(supplicant, text, 0)) goto fail;
    }
    const char *key_mgmt = "NONE";
@@ -56,7 +72,7 @@
  #else
      key_mgmt = "WPA-PSK WPA-PSK-SHA256";
  #endif
-@@ -97,7 +110,7 @@
+@@ -97,7 +125,7 @@
        os_memcpy(encoded, password, 64); encoded[64] = 0;
        os_snprintf(text, sizeof(text), "SET_NETWORK %d psk %s", id, encoded);
        result = command(supplicant, text, 0);
@@ -65,7 +81,7 @@
        /* P"..." is the form wpa_config_parse_string decodes; a plain quoted value is kept as written. */
        printf_encode(encoded, sizeof(encoded), password, password_length);
        os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_password P\"%s\"", id, encoded);
-@@ -112,13 +125,14 @@
+@@ -112,13 +140,14 @@
      }
      forced_memzero(encoded, sizeof(encoded)); forced_memzero(text, sizeof(text));
      if (result) goto fail;
@@ -82,3 +98,78 @@
      if (command(supplicant, text, 0)) goto fail;
    }
    os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
+@@ -131,16 +160,37 @@
+   command(supplicant, text, 0);
+   return -1;
+ }
++int nw_supplicant_is_manual_scan(void *context)
++{
++  /* scan.c moves scan_req to last_scan_req before dispatching scan2. */
++  struct wpa_supplicant *supplicant = context;
++  return supplicant->last_scan_req == MANUAL_SCAN_REQ;
++}
+ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+ {
+   struct wpa_supplicant *supplicant = context;
+   int result = -1;
+   switch (event->header.operation) {
+   case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;
+-  case NW_CONTROL_DISCONNECT_REQUEST: result = fixed_command(supplicant, "DISCONNECT"); break;
++  case NW_CONTROL_DISCONNECT_REQUEST:
++    (void)fixed_command(supplicant, "ABORT_SCAN");
++    discard_scan_work(supplicant);
++    result = fixed_command(supplicant, "DISCONNECT");
++    (void)fixed_command(supplicant, "REMOVE_NETWORK all");
++    break;
+   case NW_CONTROL_SCAN_REQUEST: {
++    /* ABORT_SCAN covers only started work. Retire a queued background scan
++     * here, before ctrl_iface can reject the foreground SCAN as FAIL-BUSY. */
++    struct wpa_radio_work *work = radio_work_pending(supplicant, "scan");
++    if (work && work->started) {
++      if (fixed_command(supplicant, "ABORT_SCAN")) break;
++      return -EINPROGRESS;
++    }
++    if (work) radio_remove_works(supplicant, "scan", 0);
++    size_t list_bytes = 0;
++    const u8 *ssid_list = nw_control_get(event, NW_CONTROL_ATTR_SCAN_SSIDS, &list_bytes);
+     size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+-    if (ssid && length && length <= 32) {
++    if (!ssid_list && ssid && length && length <= 32) {
+       char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
+       os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
+     } else result = fixed_command(supplicant, "SCAN");
+@@ -149,20 +199,28 @@
+      * report, so the list goes to the manual scan the command just queued (it starts from the event loop, after this returns).
+      * A malformed list scans every band. */
+     size_t bytes; const u8 *frequencies = nw_control_get(event, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &bytes);
+-    if (!result && frequencies && bytes && bytes % 4 == 0 && bytes / 4 <= 32 && supplicant->scan_req == MANUAL_SCAN_REQ) {
+-      int *list = os_calloc(bytes / 4 + 1, sizeof(int));
+-      if (list) {
+-        for (size_t i = 0; i < bytes / 4; i++) list[i] = (int)WPA_GET_LE32(frequencies + i * 4);
+-        os_free(supplicant->manual_scan_freqs); supplicant->manual_scan_freqs = list;
++    if (!result && supplicant->scan_req == MANUAL_SCAN_REQ) {
++      if (frequencies && bytes && bytes % 4 == 0 && bytes / 4 <= 32) {
++        int *list = os_calloc(bytes / 4 + 1, sizeof(int));
++        if (list) {
++          for (size_t i = 0; i < bytes / 4; i++) list[i] = (int)WPA_GET_LE32(frequencies + i * 4);
++          os_free(supplicant->manual_scan_freqs); supplicant->manual_scan_freqs = list;
++        }
++      } else {
++        os_free(supplicant->manual_scan_freqs); supplicant->manual_scan_freqs = NULL;
+       }
+     }
+     break;
+   }
+   case NW_CONTROL_POWER_REQUEST: {
+     uint32_t state;
+-    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state))
++    if (!nw_control_get_u32(event, NW_CONTROL_ATTR_OPERSTATE, &state)) {
+       // Radio power does not select a network. Settings/wifid owns selection.
++      (void)fixed_command(supplicant, "ABORT_SCAN");
++      discard_scan_work(supplicant);
+       result = fixed_command(supplicant, "DISCONNECT");
++      (void)fixed_command(supplicant, "REMOVE_NETWORK all");
++    }
+     break;
+   }
+   }

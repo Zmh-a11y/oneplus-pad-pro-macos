@@ -145,9 +145,7 @@ IOReturn padColorSubmitLutDma(uint32_t payloadBytes, uint32_t dsppFlushBit) {
     __asm__ volatile("dsb sy" ::: "memory");
     const uint32_t fBits = (1u << 31) | dsppFlushBit;
     for (unsigned i = 0; i < 4u; ++i) padWrite(0x1613c + i * 4, fBits);
-    __asm__ volatile("dsb sy" ::: "memory");
-    padWrite(0x16018, padColorFlush);
-    __asm__ volatile("dsb sy" ::: "memory");
+    padCommitCtlFlush(padColorFlush, true);
     bool done = false;
     uint32_t st = 0u;
     for (unsigned t = 0; t < 80u; ++t) {
@@ -215,9 +213,7 @@ IOReturn padColorApply(uint32_t changes, const pad_dpu::Gamma *gamma, const pad_
     }
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i=0; i<4; ++i) padWrite(0x1613c+i*4,changes);
-    __asm__ volatile("dsb sy" ::: "memory");
-    padWrite(0x16018,padColorFlush);
-    __asm__ volatile("dsb sy" ::: "memory");
+    padCommitCtlFlush(padColorFlush, true);
     if (!padColorIdle()) { s.dirty=true; return kIOReturnTimeout; }
     ++padColorDiag.flushed;
     for (unsigned i=0; i<4; ++i) {
@@ -254,9 +250,7 @@ IOReturn padSetHsic(uint32_t packed) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i = 0; i < 4u; ++i) padWrite(0x1613c + i * 4, 1u << 0);
-    __asm__ volatile("dsb sy" ::: "memory");
-    padWrite(0x16018, padColorFlush);
-    __asm__ volatile("dsb sy" ::: "memory");
+    padCommitCtlFlush(padColorFlush, true);
     if (!padColorIdle()) return kIOReturnTimeout;
     padColor->hsicPacked = packed;
     padColorDiag.hsic = packed;
@@ -294,9 +288,7 @@ IOReturn padApplyDitherHw(uint32_t hwMode) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     for (unsigned i = 0; i < 4u; ++i) padWrite(0x1613c + i * 4, 1u << 0);
-    __asm__ volatile("dsb sy" ::: "memory");
-    padWrite(0x16018, padColorFlush | 0x3c0u);
-    __asm__ volatile("dsb sy" ::: "memory");
+    padCommitCtlFlush(padColorFlush | 0x3c0u, true);
     if (!padColorIdle()) return kIOReturnTimeout;
     padColor->ditherHwMode = hwMode;
     padColorDiag.dither = hwMode;

@@ -146,7 +146,7 @@ class PadCompanionPanelTests(unittest.TestCase):
             "OPD2404_COMPANION_PREF_BETA_CHANNEL",
             "PadGithubCheckLatestForChannel",
             "ota-start --prerelease",
-            "opd2404_compare_semver",
+            "PadGithubCompareVersions",
         ):
             self.assertIn(token, src)
         # 禁止 Objective-C 结构体属性左值赋值编译错误

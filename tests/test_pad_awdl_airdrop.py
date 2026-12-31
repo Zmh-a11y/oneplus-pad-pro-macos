@@ -722,7 +722,7 @@ int main() {
         self.assertEqual(edge.count("opd2404-builtin-boot-args.patch"), 1)
         self.assertNotIn("opd2404-builtin-boot-args.patch", main)
         kernel = source("package/KernelSupport.c")
-        self.assertIn('" awdl=1"', kernel)
+        self.assertNotIn('" awdl=1"', kernel)
         self.assertIn("opd2404_wifi_ps", kernel)
 
     def test_ath12k_and_awdl_lifecycle(self):
@@ -731,10 +731,16 @@ int main() {
         ath = source("scripts/build_pad_ath12k.py")
         for marker in ("WMI_SET_CURRENT_COUNTRY_CMDID", "IEEE80211_CHAN_RADAR | IEEE80211_CHAN_NO_IR",
                        "WIPHY_FLAG_PS_ON_BY_DEFAULT", "dynamic_ps_timeout = 200",
-                       "set_power_mgmt(wdev->wiphy, primary, !awake, 200)", "RATE_INFO_FLAGS_HE_MCS",
+                       "opd2404_wifi_set_ps_policy(int awake)", "RATE_INFO_FLAGS_HE_MCS",
                        "WMI_VDEV_TSF_REPORT_EVENTID", "WMI_MGMT_RX_EVENTID", "WMI_OFFCHAN_DATA_TX_SEND_CMDID",
-                       "PAD_AWDL_VDEV 1u", '#include "ath12k_awdl.c"', "WMI_VDEV_TYPE_AP"):
+                       "PAD_AWDL_VDEV 1u", '#include "ath12k_awdl.c"', "WMI_VDEV_TYPE_AP",
+                       "ATH12K_FLAG_RAW_MODE"):
             self.assertIn(marker, ath)
+        ps_patch = source("patches/wifi/module/30-power-save.patch")
+        self.assertIn("saving.wanted && !saving.given_up && !READ_ONCE(opd2404_awdl_awake)", ps_patch)
+        self.assertIn("int opd2404_wifi_set_ps_policy(int awake)", ps_patch)
+        self.assertIn("int err = saving_apply();", ps_patch)
+        self.assertIn("if (awake && !err && READ_ONCE(opd2404_ps_programmed)) return -EAGAIN;", ps_patch)
         runtime = source("package/PadWifiRuntime.cpp")
         self.assertRegex(runtime, r"opd2404_wifi_awdl_sleep_quiesce\(true\);\s+msiSuspendAndMask\(\);\s+nw_wifi_stop\(\)")
         self.assertRegex(runtime, r"opd2404_wifi_awdl_sleep_quiesce\(false\);\s+msiSuspendAndMask\(\);\s+nw_wifi_stop\(\)")
@@ -767,7 +773,27 @@ int main() {
         for marker in ("kOpdWifiVirtualIfCreate", "kOpdWifiVirtualIfDelete", "kOpdWifiGatewayAddress",
                        "opd2404_wifi_find_rsn_ie", "opd2404_wifi_caps_fill_awdl", "opd2404_ethernet_publish_ready()"):
             self.assertIn(marker, wifi)
-        self.assertLess(wifi.index("opd2404_wifi_awdl_start(mac)"), wifi.index("opd2404_ethernet_publish_ready()"))
+        # en0 必须先发布并等待 ifnet 与 gWifiNetReady 就绪，释放 WifiOperation 锁后再启动并发布 awdl0
+        start_fn = wifi[wifi.index("void sheng_wifi_net_start("):wifi.index("extern \"C\" int opd2404_wifi_get_power_explicit")]
+        first_pub = start_fn.index("opd2404_ethernet_publish_ready()")
+        last_pub = start_fn.rindex("opd2404_ethernet_publish_ready()")
+        ifnet_pos = start_fn.index("gIf = sheng_ethernet_ifnet();")
+        ready_pos = start_fn.index("__atomic_store_n(&gWifiNetReady, 1, __ATOMIC_RELEASE);")
+        awdl_start_pos = start_fn.index("opd2404_wifi_awdl_start(mac);")
+        self.assertLess(first_pub, ifnet_pos)
+        self.assertLess(ifnet_pos, ready_pos)
+        self.assertLess(ready_pos, awdl_start_pos)
+        self.assertLess(awdl_start_pos, last_pub)
+        # awdl0 IOCTL 分发须校验 en0 主接口就绪状态，防止睡眠/启动竞态下误放行
+        awdl_driver = source("package/PadWifiAwdl.cpp")
+        self.assertIn("int  opd2404_wifi_get_ready(void) __attribute__((weak_import));", awdl_driver)
+        self.assertIn("if (opd2404_wifi_get_ready && !opd2404_wifi_get_ready()) return ENETDOWN;", awdl_driver)
+        # PadWifiRuntime 快速重试 en0 attach 且钳制 waitForRadio 等待上限
+        runtime = source("package/PadWifiRuntime.cpp")
+        self.assertIn("constexpr uint64_t kNetAttachFastMs = 25;", runtime)
+        self.assertIn("constexpr unsigned kNetAttachFastLimit = 40;", runtime)
+        self.assertIn("constexpr uint64_t kNetAttachSlowMs = 500;", runtime)
+        self.assertIn("published && controlSession && !netAttached && nextNetAttachAt && maxMs > kNetAttachFastMs", runtime)
         for selector in (0, 1, 2, 3, 4, 5, 7):
             self.assertIn(f"case {selector}:", sheng)
         self.assertIn("opd2404_wifi_assoc_info(st.bssid", wifi)

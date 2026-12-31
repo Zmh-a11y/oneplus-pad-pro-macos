@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -41,6 +43,17 @@ def _run(*args):
 def kernel_option(key, cmdline=None):
     text = Path("/proc/cmdline").read_text() if cmdline is None else cmdline
     return next((item.split("=", 1)[1] for item in text.split() if item.startswith(key + "=")), None)
+
+
+def _normalize_inline_public_keys(raw_keys, *, require_signature: bool = False):
+    if raw_keys is None:
+        if require_signature:
+            raise prebuilt.ComplianceError("启用强制验签时必须提供受信 Ed25519 公钥")
+        return None
+    if (not isinstance(raw_keys, list) or not raw_keys
+            or not all(isinstance(k, str) and prebuilt._is_inline_pem_text(k) for k in raw_keys)):
+        raise prebuilt.ComplianceError("平板端受信公钥必须为非空 PEM 文本列表")
+    return list(raw_keys)
 
 
 def wifi_config(ssid, psk=None, *, security=None):
@@ -1008,21 +1021,39 @@ def _seed(os_device, target, settings=None):
     macos_seed.format_and_seed_data(os_device, target, settings, runner=_run, run_dir=RUN)
 
 
-def _verify_archive_key(stream, *, key=None, proxy=None):
-    from tools import apple_aea
-    import urllib.request
+def _read_aea_header_bytes(stream) -> bytes:
+    """按 AEA1 头部定长字段读取 12 字节前缀与认证元数据区，不导入 GPL 工具模块。"""
+    prefix = stream.read(12)
+    if len(prefix) != 12:
+        raise ValueError("未找到 AEA1 文件头")
+    magic, _profile, auth_size = struct.unpack("<4sII", prefix)
+    if magic != b"AEA1":
+        raise ValueError("未找到 AEA1 文件头")
+    if auth_size > (1 << 20):
+        raise ValueError("AEA 元数据过大")
+    auth = stream.read(auth_size)
+    if len(auth) != auth_size:
+        raise ValueError("AEA 元数据不完整")
+    return prefix + auth
 
-    if apple_aea.serialization is None:
-        raise ValueError("安装器缺少 AEA 解密依赖 cryptography")
-    profile, _, values = apple_aea.metadata(stream)
-    if profile & 0xFFFFFF != apple_aea.PROFILE_SYMMETRIC:
-        raise ValueError("不支持该 AEA 配置")
-    if key is None:
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), apple_aea.AppleRedirect())
-        key = apple_aea.fcs_key_pem(values, opener.open)
-    apple_aea.archive_key(values, key)
-    return key
+
+def _verify_archive_key(stream, *, key=None, proxy=None):
+    header_bytes = _read_aea_header_bytes(stream)
+    cmd = [sys.executable, str(ROOT / "tools/apple_aea.py"), "verify-key", "-", "-o", "-"]
+    if proxy is not None:
+        cmd.extend(["--proxy", "direct" if proxy in ("direct", "") else proxy])
+    env = apple_inputs._proxy_env(proxy)
+    with ExitStack() as stack:
+        if key is not None:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            key_path = tmp_dir / "fcs.pem"
+            atomic_write(key_path, key)
+            cmd.extend(["--key-file", str(key_path)])
+        result = subprocess.run(cmd, input=header_bytes, capture_output=True, env=env, check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or b"").decode("utf-8", errors="replace").strip()
+        raise ValueError(detail or "AEA 归档密钥验证失败")
+    return result.stdout
 
 
 def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=None, before_roots=None, event_cb=None):
@@ -1136,12 +1167,9 @@ def fetch_apple(ipsw, directory, action, proxy=None, *, host=False, progress=Non
                         key = target_dir / (name + ".pem")
                         subprocess.run([sys.executable, ROOT / "tools/apple_aea.py", "fetch-key",
                                         source, "-o", key], env=apple_inputs._proxy_env(proxy), check=True)
-                        from tools import apple_aea
                         header = target_dir / (name + ".header")
                         with source.open("rb") as stream:
-                            _, auth, _ = apple_aea.metadata(stream)
-                            stream.seek(0)
-                            atomic_write(header, stream.read(12 + len(auth)))
+                            atomic_write(header, _read_aea_header_bytes(stream))
                         files[header.name] = header
                         files[name + ".aea"] = source
                         files[key.name] = key
@@ -1287,6 +1315,8 @@ class TabletRuntime:
         self.after = None
         self.work = None
         self.backup = None
+        self._use_online_release_cache = False
+        self._created_install_pending = False
 
     def _set_reference_utc(self, utc_value) -> None:
         self.reference_utc = utc_value
@@ -1432,6 +1462,17 @@ class TabletRuntime:
         # 未取得工作锁的并发竞争请求不得覆写正在运行事务的共享诊断日志。
         if self.session is None and not self.writable and not self.persistent_stages:
             return
+        # 恢复重试在尚未产生新写盘阶段前（含刚解锁尚未写入暂存区即异常中止时）提前失败，
+        # 不得用空 stages 覆写既有未完结事务的写盘日志，避免丢失暂存区安全恢复资格。
+        if not self.persistent_stages and boot_slot.has_install_pending(root=RUN):
+            existing_path = RUN / "last-transaction.json"
+            if existing_path.is_file():
+                try:
+                    existing = json.loads(existing_path.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = None
+                if isinstance(existing, dict) and existing.get("stages"):
+                    return
         payload = {
             "action": self.action,
             "serial": (self.device or {}).get("serial"),
@@ -1448,10 +1489,15 @@ class TabletRuntime:
         if self.lock_failure:
             payload["lock_error"] = self.lock_failure
         if hasattr(self.before, "primary") and hasattr(self.before, "backup"):
-            payload["original_gpt"] = executor._gpt_hash(self.before)
+            payload["original_gpt"] = [
+                hashlib.sha256(self.before.primary).hexdigest(),
+                hashlib.sha256(self.before.backup).hexdigest(),
+            ]
+        elif getattr(self, "initial_gpt", None):
+            payload["original_gpt"] = [hashlib.sha256(data).hexdigest() for data in self.initial_gpt]
         if hasattr(self.after, "primary") and hasattr(self.after, "backup"):
             payload["planned_gpt"] = executor._gpt_hash(self.after)
-        if any(s.startswith("gpt_") for s in self.persistent_stages):
+        if self.persistent_stages:
             payload["gpt_readback"] = "unavailable"
             with suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 payload["gpt_readback"] = [hashlib.sha256(data).hexdigest() for data in self.disk.read_gpt()]
@@ -1532,6 +1578,11 @@ class TabletRuntime:
             "rollback_pending": bool(undo is not None and not (undo / "exported").is_file()),
             "install_pending": boot_slot.has_install_pending(root=RUN),
             "reboot_blocked": blocked,
+            "fastboot_recovery_allowed": bool(
+                blocked
+                and disk_lock == "readonly"
+                and self._journal_allows_safe_recovery(reboot_mode="fastboot", probe_disk=probe_disk)
+            ),
         }
 
     def info(self, *, allow_erased_metadata: bool = False):
@@ -1545,6 +1596,7 @@ class TabletRuntime:
 
     def _lock_read_only(self):
         try:
+            self._sync_executor_stages()
             if self.writable:
                 _sync_fs()
                 _run("blockdev", "--setro", DISK)
@@ -1557,6 +1609,18 @@ class TabletRuntime:
                 undo = undo_directory()
                 if undo is None or (undo / "exported").is_file():
                     boot_slot.clear_reboot_block(root=RUN)
+                if (self._safe_scratch_only_abort()
+                        and (undo is None or (undo / "exported").is_file())
+                        and not (RUN / boot_slot.REBOOT_BLOCK).exists()):
+                    # reinstall 未触碰 Android userdata，仅复用已有 unixnu-data 作暂存；GPT 与只读锁确认后可安全解挂。
+                    if self.action == "reinstall":
+                        boot_slot.clear_install_pending(root=RUN)
+                if (getattr(self, "_created_install_pending", False)
+                        and self._zero_persistent_write_abort()
+                        and (undo is None or (undo / "exported").is_file())
+                        and not (RUN / boot_slot.REBOOT_BLOCK).exists()):
+                    boot_slot.clear_install_pending(root=RUN)
+                    self._created_install_pending = False
                 if (getattr(self, "_rollback_clean", False)
                         and (undo is None or (undo / "exported").is_file())
                         and not (RUN / boot_slot.REBOOT_BLOCK).exists()):
@@ -1601,8 +1665,99 @@ class TabletRuntime:
                 self.fw_blobs = None
                 self.assembled = False
                 self.metadata_erased = False
+                self._created_install_pending = False
+                self._use_online_release_cache = False
 
-    def check_reboot(self):
+    def _zero_persistent_write_abort(self) -> bool:
+        """核实本次事务建 install-pending 后尚未进入任何持久化写入阶段，且只读回锁与 GPT 逐字节一致。"""
+        if not self.read_only or self.persistent_stages or self.initial_gpt is None or self.metadata_erased:
+            return False
+        try:
+            return self.disk.read_gpt() == self.initial_gpt
+        except Exception:
+            return False
+
+    def _safe_scratch_only_abort(self) -> bool:
+        """核实中止仅发生在暂存区阶段（未缩容、未改 GPT、未写引导/根镜像），且只读回锁与 GPT 逐字节一致。"""
+        if not self.read_only or not self.persistent_stages or self.initial_gpt is None:
+            return False
+        allowed = {"backup_verified", "scratch_start", "scratch_staged"}
+        if not set(self.persistent_stages).issubset(allowed):
+            return False
+        try:
+            return self.disk.read_gpt() == self.initial_gpt
+        except Exception:
+            return False
+
+    def _journal_allows_safe_recovery(
+        self,
+        *,
+        target_action: str | None = None,
+        reboot_mode: str | None = None,
+        probe_disk: bool = True,
+    ) -> bool:
+        """允许在仅暂存区中止且盘已只读、无 undo、GPT 未变时安全切回 fastboot 或重新执行 install/restore。"""
+        if not boot_slot.has_install_pending(root=RUN) or (RUN / boot_slot.REBOOT_BLOCK).exists():
+            return False
+        undo = undo_directory()
+        if undo is not None and not (undo / "exported").is_file():
+            return False
+        journal_path = RUN / "last-transaction.json"
+        if not journal_path.is_file():
+            return False
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(journal, dict) or journal.get("read_only") is not True:
+            return False
+        stages = set(journal.get("stages") or ())
+        if not stages or not stages.issubset({"backup_verified", "scratch_start", "scratch_staged"}):
+            return False
+        if isinstance(self.disk, LocalDisk):
+            if probe_disk:
+                if disk_lock_status() != "readonly":
+                    return False
+            elif not self.read_only or self.writable:
+                return False
+        try:
+            raw_gpt = self.disk.read_gpt()
+            if not isinstance(raw_gpt, (list, tuple)) or len(raw_gpt) != 2:
+                return False
+            current_gpt = [hashlib.sha256(data).hexdigest() for data in raw_gpt]
+        except Exception:
+            return False
+        original_gpt = journal.get("original_gpt")
+        if isinstance(original_gpt, (list, tuple)):
+            if (len(original_gpt) != 2
+                    or not all(isinstance(item, str) and bool(item.strip()) for item in original_gpt)):
+                return False
+            if list(original_gpt) != current_gpt:
+                return False
+        elif isinstance(original_gpt, str):
+            live_obj = SimpleNamespace(primary=raw_gpt[0], backup=raw_gpt[1])
+            if not re.fullmatch(r"[0-9a-f]{64}", original_gpt) or original_gpt != executor._gpt_hash(live_obj):
+                return False
+        else:
+            return False
+        if journal.get("gpt_readback") != current_gpt:
+            return False
+        if getattr(self, "initial_gpt", None):
+            initial_hashes = [hashlib.sha256(data).hexdigest() for data in self.initial_gpt]
+            if initial_hashes != current_gpt:
+                return False
+        if reboot_mode is not None:
+            return reboot_mode == "fastboot"
+        if target_action in ("install", "restore"):
+            return True
+        if target_action == "reinstall":
+            return journal.get("action") == "reinstall"
+        return False
+
+    def check_reboot(self, *, mode: str | None = None):
+        if mode == "fastboot" and self._journal_allows_safe_recovery(reboot_mode="fastboot"):
+            boot_slot.check_restart(RUN, allow_install_pending=True)
+            return
         boot_slot.check_restart(RUN)
         undo = undo_directory()
         if undo and not (undo / "exported").is_file():
@@ -1610,27 +1765,44 @@ class TabletRuntime:
         if undo and disk_lock_status() != "readonly":
             raise RuntimeError("升级前镜像已导出，但内置闪存只读状态仍未确认，请保持供电")
 
+    def acquire_reboot_lock(self):
+        return work_lock(RUN)
+
+    def prepare_reboot(self, mode):
+        if mode in ("android", "macos"):
+            table = executor._parse(self.info(), self.disk.read_gpt())
+            if layout.detect_layout(table) == "stock" and mode != "android":
+                raise ValueError("恢复原厂后只能进入 Android")
+
+    def execute_reboot_locked(self, mode):
+        self.check_reboot(mode=mode)
+        _sync_fs()
+        if mode == "fastboot":
+            _run("reboot-bootloader")
+        else:
+            if mode in ("android", "macos"):
+                table = executor._parse(self.info(), self.disk.read_gpt())
+                if layout.detect_layout(table) == "stock":
+                    if mode != "android":
+                        raise ValueError("恢复原厂后只能进入 Android")
+                else:
+                    _run("boot-switch", "set-next", mode)
+            _run("reboot", "-f")
+
     def reboot(self, mode):
         with work_lock(RUN):
-            self.check_reboot()
-            _sync_fs()
-            if mode == "fastboot":
-                _run("reboot-bootloader")
-            else:
-                if mode in ("android", "macos"):
-                    table = executor._parse(self.info(), self.disk.read_gpt())
-                    if layout.detect_layout(table) == "stock":
-                        if mode != "android":
-                            raise ValueError("恢复原厂后只能进入 Android")
-                    else:
-                        _run("boot-switch", "set-next", mode)
-                _run("reboot", "-f")
+            self.execute_reboot_locked(mode)
 
     def _begin(self, params):
-        boot_slot.check_restart(RUN)
-        if self.writable or self.session is not None or params.get("confirmed") is not True:
+        action = params.get("action") if isinstance(params, dict) else None
+        allow_scratch_recovery = bool(
+            action in ACTIONS and self._journal_allows_safe_recovery(target_action=action)
+        )
+        if allow_scratch_recovery and action == "install" and params.get("erase_userdata") is not True:
+            allow_scratch_recovery = False
+        boot_slot.check_restart(RUN, allow_install_pending=allow_scratch_recovery)
+        if action not in ACTIONS or self.writable or self.session is not None or params.get("confirmed") is not True:
             raise ValueError("需要明确确认安装事务")
-        action = params["action"]
         self._set_reference_utc(params.get("host_utc"))
         self.seed_settings = {}
         if action in ("install", "reinstall"):
@@ -1671,6 +1843,7 @@ class TabletRuntime:
         self.fw_blobs = None
         self.lock_failure = None
         self._rollback_clean = False
+        self._created_install_pending = False
         self.failure = None
         self.read_only = None
         if isinstance(self.disk, LocalDisk):
@@ -1680,7 +1853,10 @@ class TabletRuntime:
         self.windows = ExitStack()
         session.enter_context(work_lock(RUN))
         self.session = session
-        boot_slot.check_restart(RUN)
+        allow_scratch_recovery = self._journal_allows_safe_recovery(target_action=action)
+        if allow_scratch_recovery and action == "install" and params.get("erase_userdata") is not True:
+            allow_scratch_recovery = False
+        boot_slot.check_restart(RUN, allow_install_pending=allow_scratch_recovery)
         if undo_directory():
             raise RuntimeError("存在未结束的升级事务，请先用 export-undo 导出备份并核实磁盘")
         self.work = Path(self.session.enter_context(tempfile.TemporaryDirectory(dir=RUN)))
@@ -1799,9 +1975,10 @@ class TabletRuntime:
                         raise ValueError("平板触控、图形、视频或无线固件与在线检查记录不一致")
                     if device_firmware.wifi_digest(files) != expected:
                         raise ValueError("平板选用的无线固件与本次预缩容记录不一致")
-        # 将发布包下载目录放在会话外受控缓存（RUN/release-cache/v<ver>），以便 Wi-Fi 下载中断后跨会话按 Range 续传并经 SHA-256 核验复用。
+        # 仅在显式平板在线拉包路径启用会话外受控缓存（RUN/release-cache/v<ver>），避免 host-usb --wifi-ssid 与上传目录分裂。
+        use_online_cache = bool(params.get("online_release_cache")) or bool(getattr(self, "_use_online_release_cache", False))
         safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", str(params.get("version") or "unknown"))
-        self.release = (RUN / "release-cache" / f"v{safe_ver}") if params.get("wifi_ssid") else (self.work / "release")
+        self.release = (RUN / "release-cache" / f"v{safe_ver}") if (use_online_cache and action != "restore") else (self.work / "release")
         self.cache = self.work / "apple"
         self.release.mkdir(parents=True, exist_ok=True)
         self.cache.mkdir()
@@ -1860,8 +2037,11 @@ class TabletRuntime:
                 )
                 self.disk.preflight_boot_slot(self.slot)
             # 即使工具在切换后返回错误，也必须进入只读锁回流程；并建立独立 install-pending 事务锁。
-            boot_slot.set_install_pending(f"action={self.action} slot={self.slot}", root=RUN)
+            had_install_pending = boot_slot.has_install_pending(root=RUN)
             (RUN / boot_slot.RELOCK).touch(exist_ok=False)
+            boot_slot.set_install_pending(f"action={self.action} slot={self.slot}", root=RUN)
+            if not had_install_pending:
+                self._created_install_pending = True
             self.read_only = False
             self.writable = True
             _run("blockdev", "--setrw", DISK)
@@ -1870,7 +2050,20 @@ class TabletRuntime:
         """在打开磁盘写权限或格式化任何暂存区前，完整校验发布包、用户态签名模块、内核预链接套件与本机设备树内存布局。"""
         if self.action == "restore":
             return
-        manifest = prebuilt.verify_release_dir(self.release, audit=True)
+        req_sig = bool(self.params.get("require_signature", False)) if isinstance(self.params, dict) else False
+        pub_keys = _normalize_inline_public_keys(
+            self.params.get("public_keys") if isinstance(self.params, dict) else None,
+            require_signature=req_sig,
+        )
+        if pub_keys is not None or req_sig:
+            manifest = prebuilt.verify_release_dir(
+                self.release,
+                audit=True,
+                public_keys=pub_keys,
+                require_signature=req_sig,
+            )
+        else:
+            manifest = prebuilt.verify_release_dir(self.release, audit=True)
         if isinstance(self.disk, LocalDisk) and manifest["version"] != (ROOT / "VERSION").read_text().strip():
             raise ValueError("安装器与目标发布包版本不一致")
         if (manifest["version"] != self.params["version"]
@@ -2023,10 +2216,10 @@ class TabletRuntime:
     def upload_path(self, name, offset, size, *, digest=None):
         if not self.session or self.assembled or self.action == "restore":
             raise ValueError("当前事务未开放上传")
-        release = (prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.INSTALLER_NAME,
-                   *prebuilt.ARCHIVE_NAMES.values())
+        release = (prebuilt.MANIFEST_NAME, prebuilt.SUMS_NAME, prebuilt.SIGNATURE_NAME,
+                   prebuilt.INSTALLER_NAME, *prebuilt.ARCHIVE_NAMES.values())
         if name in ("release/" + n for n in release) and offset is None and not self.writable:
-            return self.work / name
+            return self.release / Path(name).name
         if name in ("apple/" + n for n in assemble.BOOT_INPUTS) and offset is None and not self.writable:
             return self.cache / Path(name).name
         if self.action in ("install", "reinstall") and name.startswith("apple/"):
@@ -2176,7 +2369,14 @@ class TabletRuntime:
                                 on_gpt_written=lambda: self._record_stage("gpt_written"))
                 self._record_stage("gpt_committed")
             else:
-                executor.cmd_restore_android(self.disk, opts)
+                tx_params = self.params if isinstance(self.params, dict) else {}
+                restore_opts = dict(
+                    opts,
+                    allow_mismatched_baseline=bool(tx_params.get("allow_mismatched_baseline", False)),
+                    allow_modified_init_boot=bool(tx_params.get("allow_modified_init_boot", True)),
+                    on_restore_start=lambda: self._record_stage("restore_start"),
+                )
+                executor.cmd_restore_android(self.disk, restore_opts)
             boot_slot.clear_install_pending(root=RUN)
             self._record_stage("restore_committed")
             return
@@ -2187,6 +2387,7 @@ class TabletRuntime:
             raise ValueError("待提交的启动镜像发生变化")
         if self.action == "upgrade":
             retained = RUN / boot_slot.UNDO_DIR
+            self._record_stage("upgrade_start")
             try:
                 executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
                                                     prepare_undo=self._prepare_undo,
@@ -2306,18 +2507,35 @@ class TabletRuntime:
                     raise ValueError("未确认本机安装请求")
                 wifi_config(params.get("wifi_ssid"), params.get("wifi_psk"),
                             security=params.get("wifi_security"))
-                if _read(RUN / "setup-status") == "running":
-                    raise RuntimeError("平板正在安装")
-                # 内核参数启动的协调器等待 USB 交接。其余情况启动独立进程。
-                if (RUN / "waiting").exists():
-                    atomic_write(RUN / "setup.json", json.dumps(params).encode())
-                    return {"started": True}
-                with (RUN / "setup.log").open("ab") as log:
-                    child = subprocess.Popen([sys.executable, __file__, "--stdin"], stdin=subprocess.PIPE,
-                                             stdout=log, stderr=log, start_new_session=True)
-                    child.stdin.write(json.dumps(params).encode())
-                    child.stdin.close()
-                return {"started": True}
+                _normalize_inline_public_keys(
+                    params.get("public_keys"),
+                    require_signature=bool(params.get("require_signature", False)),
+                )
+                with work_lock(RUN):
+                    if _read(RUN / "setup-status") in ("starting", "running") or (RUN / "setup.json").exists():
+                        raise RuntimeError("平板正在安装")
+                    # 内核参数启动的协调器等待 USB 交接。其余情况启动独立进程。
+                    wifi_params = dict(params)
+                    if wifi_params.get("action") != "restore":
+                        wifi_params["online_release_cache"] = True
+                    atomic_write(RUN / "setup-status", b"starting\n")
+                    wrote_setup_json = False
+                    try:
+                        if (RUN / "waiting").exists():
+                            atomic_write(RUN / "setup.json", json.dumps(wifi_params).encode())
+                            wrote_setup_json = True
+                            return {"started": True}
+                        with (RUN / "setup.log").open("ab") as log:
+                            child = subprocess.Popen([sys.executable, __file__, "--stdin"], stdin=subprocess.PIPE,
+                                                     stdout=log, stderr=log, start_new_session=True)
+                            child.stdin.write(json.dumps(wifi_params).encode())
+                            child.stdin.close()
+                        return {"started": True}
+                    except BaseException:
+                        if wrote_setup_json:
+                            (RUN / "setup.json").unlink(missing_ok=True)
+                        atomic_write(RUN / "setup-status", b"failed\n")
+                        raise
             elif not self.session or not self._same_transaction_params(params):
                 raise ValueError("事务参数不匹配")
             elif verb == "run-assemble" and not self.assembled:
@@ -2359,6 +2577,8 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
         if action != "restore" and not connected:
             connect_wifi(params.get("wifi_ssid"), params.get("wifi_psk"),
                          security=params.get("wifi_security"), runner=runner)
+        if isinstance(runtime, TabletRuntime):
+            runtime._use_online_release_cache = (action != "restore")
         runtime.execute("unlock-disk", params)
         if action != "restore":
             downloads = {}
@@ -2366,15 +2586,21 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
             resumed_bytes = sum(
                 p.stat().st_size
                 for p in runtime.release.glob("*.partial")
-                if p.is_file() and not p.is_symlink()
+                if p.is_file() and not p.is_symlink() and not p.name.endswith(".chunks.partial")
             )
 
             def release_progress(name, done, size):
                 nonlocal total
-                if size is None:
+                if name == prebuilt.MANIFEST_NAME or size is None:
                     return
                 if total is None:
-                    manifest = json.loads((runtime.release / prebuilt.MANIFEST_NAME).read_bytes())
+                    manifest_file = runtime.release / prebuilt.MANIFEST_NAME
+                    if not manifest_file.is_file():
+                        return
+                    try:
+                        manifest = json.loads(manifest_file.read_bytes())
+                    except (OSError, ValueError):
+                        return
                     total = sum(entry["size"] for entry in manifest["archives"].values())
                     total += manifest.get("installer", {}).get("size", 0)
                 downloads[name] = done
@@ -2387,12 +2613,21 @@ def setup_wifi(params, *, runtime=None, runner=subprocess.run, connected=False, 
                 else:
                     progress(0, done_sum, total)
 
+            req_sig = bool(params.get("require_signature", False))
+            pub_keys = _normalize_inline_public_keys(
+                params.get("public_keys"),
+                require_signature=req_sig,
+            )
             dl_kwargs = dict(
                 version=params["version"],
                 release_base=params.get("release_base", prebuilt.DEFAULT_RELEASE_BASE),
                 proxy=proxy,
                 progress_cb=release_progress if progress else None,
             )
+            if pub_keys is not None:
+                dl_kwargs["public_keys"] = pub_keys
+            if req_sig:
+                dl_kwargs["require_signature"] = True
             try:
                 sig = inspect.signature(prebuilt.download_release).parameters
                 if ("parallel_workers" in sig
@@ -2471,31 +2706,37 @@ def main():
     parser.add_argument("--wifi-security", choices=("open", "wpa2-psk", "wpa3-sae"))
     parser.add_argument("--config", type=Path, default=RUN / "setup.json")
     args = parser.parse_args()
-    if args.stdin:
-        params = json.load(sys.stdin)
-    elif args.config.is_file():
-        params = json.loads(args.config.read_bytes())
-    elif args.wifi_ssid or kernel_option("pad.wifi_ssid"):
-        params = dict(action=kernel_option("pad.action") or "install",
-                      confirmed=kernel_option("pad.apply") == "1",
-                      erase_userdata=kernel_option("pad.erase_userdata") == "1",
-                      wifi_ssid=kernel_option("pad.wifi_ssid"),
-                      wifi_security=kernel_option("pad.wifi_security"))
-    else:
-        marker = RUN / "waiting"
-        marker.touch()
-        try:
-            while not args.config.is_file():
-                time.sleep(0.25)
+    try:
+        if args.stdin:
+            params = json.load(sys.stdin)
+        elif args.config.is_file():
             params = json.loads(args.config.read_bytes())
-            args.config.unlink()
-        finally:
-            marker.unlink(missing_ok=True)
-    for key in ("proxy", "wifi_ssid", "wifi_psk", "wifi_security"):
-        if getattr(args, key):
-            params[key] = getattr(args, key)
-    params.setdefault("version", (ROOT / "VERSION").read_text().strip())
-    params.setdefault("serial", device_info()["serial"])
+        elif args.wifi_ssid or kernel_option("pad.wifi_ssid"):
+            params = dict(action=kernel_option("pad.action") or "install",
+                          confirmed=kernel_option("pad.apply") == "1",
+                          erase_userdata=kernel_option("pad.erase_userdata") == "1",
+                          wifi_ssid=kernel_option("pad.wifi_ssid"),
+                          wifi_security=kernel_option("pad.wifi_security"))
+        else:
+            marker = RUN / "waiting"
+            marker.touch()
+            try:
+                while not args.config.is_file():
+                    time.sleep(0.25)
+                params = json.loads(args.config.read_bytes())
+                args.config.unlink()
+            finally:
+                marker.unlink(missing_ok=True)
+        for key in ("proxy", "wifi_ssid", "wifi_psk", "wifi_security"):
+            if getattr(args, key):
+                params[key] = getattr(args, key)
+        params.setdefault("version", (ROOT / "VERSION").read_text().strip())
+        params.setdefault("serial", device_info()["serial"])
+        if params.get("action") != "restore":
+            params.setdefault("online_release_cache", True)
+    except Exception:
+        atomic_write(RUN / "setup-status", b"failed\n")
+        raise
     from installer.tablet_server import heartbeat
     done = threading.Event()
 

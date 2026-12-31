@@ -21,6 +21,11 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include "PadAlsFilter.h"
+
+static PadAlsFilter gAlsFilter;
+static volatile uint32_t gAlsResetGen = 0u;
+static bool gDropStaleAlsEvents = false;
 
 extern "C" {
 typedef void (*Opd2404AdspStateFn)(void *ctx, int up);
@@ -141,6 +146,7 @@ uint64_t nowMs()
 
 struct RxSlot {
     uint32_t len;
+    uint32_t alsGen;
     uint8_t data[kQrtrMaxPkt];
 };
 
@@ -182,6 +188,7 @@ struct SensorsState {
     uint32_t hallStableRaw = 1;
     uint32_t hallDebounce = 0;
     uint32_t hallClosed = 0;
+    bool hallBootClosed = false;
     uint32_t hallChanges = 0;
     uint32_t hallSeeCloseStreak = 0;
     uint32_t hallLastMsgId = 0;
@@ -219,6 +226,7 @@ struct SensorsState {
     uint8_t lastIndRaw[24]{};
     uint32_t lastIndRawLen = 0;
     SensorSlot sens[kSensCount]{};
+    bool alsPrimeValid = false;
 
     volatile int32_t stage = 0;
 };
@@ -240,6 +248,7 @@ void onQrtrRx(void *, const uint8_t *data, uint32_t len)
     if (gSens.rxCount < kRxRingSlots) {
         auto &slot = gSens.rxRing[(gSens.rxHead + gSens.rxCount) % kRxRingSlots];
         slot.len = len <= kQrtrMaxPkt ? len : kQrtrMaxPkt;
+        slot.alsGen = __atomic_load_n(&gAlsResetGen, __ATOMIC_ACQUIRE);
         memcpy(slot.data, data, slot.len);
         gSens.rxCount++;
     } else {
@@ -539,11 +548,32 @@ void queryAllSuids()
     gSens.suidQueryMs = nowMs();
 }
 
-void subscribeSensor(unsigned idx, bool forceStream)
+void resetSensorsOnLinkReset()
+{
+    gSens.suidQueried = false;
+    gSens.requeriedAfterRpc = false;
+    gSens.triedAltMsgId = false;
+    gSens.suidQueryMs = 0;
+    gSens.sscClientId = 0;
+    gSens.alsPrimeValid = false;
+    for (unsigned i = 0; i < kSensCount; ++i) {
+        gSens.sens[i].hasSuid = false;
+        gSens.sens[i].subSent = false;
+        gSens.sens[i].subFallback = false;
+        gSens.sens[i].suidLo = 0;
+        gSens.sens[i].suidHi = 0;
+        gSens.sens[i].events = 0;
+        gSens.sens[i].dataCount = 0;
+        gSens.sens[i].lastMs = 0;
+    }
+}
+
+void subscribeSensor(unsigned idx, bool useAltMode)
 {
     auto &s = gSens.sens[idx];
     if (!s.hasSuid) return;
-    const bool onChange = (!forceStream) && (idx == kSensAls || idx == kSensHall);
+    // ALS 默认订阅 2 Hz 流式采样以匹配 3 点中值滤波（若无事件再回退 on-change）；Hall 默认 on-change。
+    const bool onChange = (idx == kSensAls) ? useAltMode : ((!useAltMode) && (idx == kSensHall));
     if (onChange) {
         (void)sendSscRequest(s.suidLo, s.suidHi, kSnsStdOnChangeCfgMsgId, nullptr, 0u, 0u);
     } else {
@@ -633,6 +663,7 @@ void applyHallState(bool closed);
 
 void decodeStdSensorEvent(unsigned idx, const uint8_t *buf, uint32_t len)
 {
+    if (idx == kSensAls && gDropStaleAlsEvents) return;
     auto &s = gSens.sens[idx];
     PbReader r{buf, 0, len};
     uint32_t cnt = 0;
@@ -670,16 +701,12 @@ void decodeStdSensorEvent(unsigned idx, const uint8_t *buf, uint32_t len)
         s.dataCount = cnt;
         s.events++;
         s.lastMs = nowMs();
-        if (idx == kSensAls && opd2404_als_hid_update) {
-            static int32_t lastPushedMlux = -1;
-            static uint64_t lastPushMs = 0;
-            const int32_t cur = s.valMilli[0];
-            const int32_t diff = cur > lastPushedMlux ? cur - lastPushedMlux : lastPushedMlux - cur;
-            const int32_t thresh = (lastPushedMlux > 25000) ? (lastPushedMlux / 50) : 500;
-            if (lastPushedMlux < 0 || diff >= thresh || s.lastMs >= lastPushMs + 1000ULL) {
-                opd2404_als_hid_update(cur);
-                lastPushedMlux = cur;
-                lastPushMs = s.lastMs;
+        if (idx == kSensAls) {
+            gSens.alsPrimeValid = true;
+            int32_t smoothedMlux = 0;
+            if (opd2404_als_filter_push(&gAlsFilter, s.valMilli[0], s.lastMs, &smoothedMlux) &&
+                opd2404_als_hid_update) {
+                opd2404_als_hid_update(smoothedMlux);
             }
         } else if (idx == kSensHall) {
             // bu52053nvx 上报 1.0 表示磁铁靠近（合盖），0.0 表示开盖。
@@ -895,6 +922,7 @@ checkSsc:
             gSens.stage = 4;
         } else if (gSens.sscNode == node && gSens.sscPort == port) {
             gSens.sscFound = false;
+            resetSensorsOnLinkReset();
         }
     }
 }
@@ -953,6 +981,7 @@ void processQrtrPacket(const uint8_t *pkt, uint32_t len)
         gSens.remoteCount = 0;
         gSens.helloReceived = false;
         gSens.sscFound = false;
+        resetSensorsOnLinkReset();
         break;
     default:
         break;
@@ -968,15 +997,20 @@ void publishClamshell(bool closed)
 
 void applyHallState(bool closed)
 {
+    if (!closed) {
+        gSens.hallBootClosed = false;
+    }
     const uint32_t nextClosed = closed ? 1u : 0u;
-    if (nextClosed == gSens.hallClosed) return;
-    gSens.hallClosed = nextClosed;
+    if (nextClosed == __atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gSens.hallClosed, nextClosed, __ATOMIC_RELEASE);
     gSens.hallChanges++;
     const int sleepEn = __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE);
-    IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d)\n",
-          closed ? "closed" : "open", gSens.hallChanges, sleepEn);
+    const bool suppressBootSleep = closed && gSens.hallBootClosed;
+    IOLog("OPD2404 Hall: %s (chg=%u sleep_en=%d%s)\n",
+          closed ? "closed" : "open", gSens.hallChanges, sleepEn,
+          suppressBootSleep ? " boot-suppress" : "");
     publishClamshell(closed);
-    if (sleepEn) {
+    if (sleepEn && !suppressBootSleep) {
         if (&opd2404_handle_lid_state) {
             opd2404_handle_lid_state(closed);
         } else if (opd2404_display_sleep_request) {
@@ -1000,8 +1034,11 @@ void initHallGpio()
     const uint32_t raw = *reinterpret_cast<volatile uint32_t *>(gSens.hallVa + 0x04u) & 1u;
     gSens.hallBootRaw = raw;
     gSens.hallRaw = raw;
-    gSens.hallStableRaw = raw;
-    gSens.hallClosed = 0u; // Never force-sleep at boot; only transition away from boot-open state
+    // 保持 hallStableRaw=1 与 hallClosed=0 语义一致：合盖开机时允许 pollHallGpio() 防抖收敛到真实合盖态，
+    // 同时以独立门禁 hallBootClosed 抑制开机瞬间强制休眠（直至首次开盖解除）。
+    gSens.hallStableRaw = 1u;
+    gSens.hallBootClosed = (raw == 0u);
+    __atomic_store_n(&gSens.hallClosed, 0u, __ATOMIC_RELEASE);
     publishClamshell(false);
 }
 
@@ -1041,6 +1078,10 @@ extern "C" void opd2404_sensors_system_sleep(bool pause)
     if (!gSens.lock) return;
     IOLockLock(gSens.lock);
     sensorsPaused = pause;
+    if (!pause) {
+        /* 通过原子代号通知 sensorsThread 单线程复位环境光滤波历史，避免跨线程数据竞争。 */
+        __atomic_add_fetch(&gAlsResetGen, 1u, __ATOMIC_RELEASE);
+    }
     IOLockWakeup(gSens.lock, &gSens.rxCount, false);
     IOLockUnlock(gSens.lock);
 }
@@ -1059,6 +1100,7 @@ void sensorsThread(void *, wait_result_t)
     }
 
     uint32_t prevUp = 0, prevDown = 0;
+    uint32_t seenAlsResetGen = __atomic_load_n(&gAlsResetGen, __ATOMIC_ACQUIRE);
     uint64_t nextHallMs = 0;
 
     for (;;) {
@@ -1074,7 +1116,7 @@ void sensorsThread(void *, wait_result_t)
             gSens.helloReceived = false;
             gSens.remoteCount = 0;
             gSens.sscFound = false;
-            gSens.suidQueried = false;
+            resetSensorsOnLinkReset();
             gSens.stage = 1;
         }
         if (up != prevUp) {
@@ -1085,27 +1127,44 @@ void sensorsThread(void *, wait_result_t)
             gSens.remoteNode = kQrtrNodeBroadcast;
             gSens.remoteCount = 0;
             gSens.sscFound = false;
-            gSens.suidQueried = false;
+            resetSensorsOnLinkReset();
             gSens.stage = 2;
             if (opd2404_adsp_qrtr_set_active) opd2404_adsp_qrtr_set_active(true);
             if (qrtrCtrl(kQrtrHello, nullptr) == 0) gSens.helloSent = true;
         }
 
+        // 唤醒后在排空 rxRing 之前先复位环境光滤波历史与预热有效状态，并跳过休眠期间积压的旧代号 ALS 事件。
+        const uint32_t alsGen = __atomic_load_n(&gAlsResetGen, __ATOMIC_ACQUIRE);
+        if (alsGen != seenAlsResetGen) {
+            seenAlsResetGen = alsGen;
+            opd2404_als_filter_init(&gAlsFilter);
+            gSens.alsPrimeValid = false;
+        }
         // Drain all queued QRTR packets
         for (;;) {
             static uint8_t pkt[kQrtrMaxPkt];
             uint32_t len = 0;
+            uint32_t pktAlsGen = seenAlsResetGen;
             IOSimpleLockLock(gSens.rxLock);
             if (gSens.rxCount) {
                 auto &slot = gSens.rxRing[gSens.rxHead];
                 len = slot.len;
+                pktAlsGen = slot.alsGen;
                 memcpy(pkt, slot.data, len);
                 gSens.rxHead = (gSens.rxHead + 1u) % kRxRingSlots;
                 gSens.rxCount--;
             }
             IOSimpleLockUnlock(gSens.rxLock);
             if (!len) break;
+            const uint32_t curAlsGen = __atomic_load_n(&gAlsResetGen, __ATOMIC_ACQUIRE);
+            if (curAlsGen != seenAlsResetGen) {
+                seenAlsResetGen = curAlsGen;
+                opd2404_als_filter_init(&gAlsFilter);
+                gSens.alsPrimeValid = false;
+            }
+            gDropStaleAlsEvents = (pktAlsGen != seenAlsResetGen);
             processQrtrPacket(pkt, len);
+            gDropStaleAlsEvents = false;
         }
 
         const uint64_t now = nowMs();
@@ -1166,13 +1225,16 @@ void sensorsThread(void *, wait_result_t)
             nextHallMs = now + 50ULL;
         }
         // Keep AppleHIDALSService primed if PadAlsHid started after the initial ALS sample
-        if (gSens.sens[kSensAls].events && opd2404_als_hid_update && opd2404_als_hid_stats) {
+        if (gSens.alsPrimeValid && gSens.sens[kSensAls].events && opd2404_als_hid_update && opd2404_als_hid_stats) {
             static uint64_t nextAlsSyncMs = 0;
             if (now >= nextAlsSyncMs) {
                 uint32_t started = 0, reps = 0;
                 opd2404_als_hid_stats(&started, &reps, nullptr, nullptr, nullptr, nullptr);
                 if (started && reps == 0u) {
-                    opd2404_als_hid_update(gSens.sens[kSensAls].valMilli[0]);
+                    const int32_t primeMlux = gAlsFilter.initialized
+                        ? gAlsFilter.last_pushed_mlux
+                        : gSens.sens[kSensAls].valMilli[0];
+                    opd2404_als_hid_update(primeMlux);
                 }
                 nextAlsSyncMs = now + 2000ULL;
             }
@@ -1213,12 +1275,44 @@ extern "C" void opd2404_sensors_start(void)
 
 extern "C" int32_t opd2404_sensors_get_lux_mlux(void)
 {
-    return gSens.sens[kSensAls].events ? gSens.sens[kSensAls].valMilli[0] : -1;
+    return (gSens.alsPrimeValid && gSens.sens[kSensAls].events) ? gSens.sens[kSensAls].valMilli[0] : -1;
 }
 
 extern "C" int opd2404_sensors_hall_closed(void)
 {
-    return static_cast<int>(gSens.hallClosed);
+    return static_cast<int>(__atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE));
+}
+
+extern "C" int opd2404_sensors_refresh_hall_on_wake(void)
+{
+    if (!gSens.hallVa) {
+        return static_cast<int>(__atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE));
+    }
+    const uint32_t prevClosed = __atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE);
+    unsigned ones = 0u;
+    for (unsigned i = 0u; i < 3u; ++i) {
+        if (i) IODelay(80);
+        ones += (*reinterpret_cast<volatile uint32_t *>(gSens.hallVa + 0x04u) & 1u);
+    }
+    const uint32_t raw = (ones >= 2u) ? 1u : 0u;
+    const bool closed = (raw == 0u);
+    const uint32_t nextClosed = closed ? 1u : 0u;
+    gSens.hallRaw = raw;
+    gSens.hallStableRaw = raw;
+    gSens.hallDebounce = 0u;
+    gSens.hallSeeCloseStreak = 0u;
+    if (!closed) {
+        gSens.hallBootClosed = false;
+    }
+    // 唤醒阶段仅同步刷新霍尔状态与 AppleClamshellState，禁止在清除 gSystemSleeping
+    // 及恢复 GPU/GLINK/sensors/cpuidle 前提前触发亮屏或用户活跃请求；显示恢复统一由 PadSleep.cpp 编排。
+    if (nextClosed != prevClosed) {
+        __atomic_store_n(&gSens.hallClosed, nextClosed, __ATOMIC_RELEASE);
+        gSens.hallChanges++;
+        IOLog("OPD2404 Hall: %s on wake (chg=%u)\n", closed ? "closed" : "open", gSens.hallChanges);
+    }
+    publishClamshell(closed);
+    return closed ? 1 : 0;
 }
 
 extern "C" int opd2404_sensors_get_hall_sleep(void)
@@ -1247,7 +1341,8 @@ extern "C" unsigned opd2404_sensors_report(char *out, size_t room)
         "  gyro(icm4x607): suid=%u ev=%u rad_s_milli=(%d,%d,%d) st=%u\n"
         "  mag(mmc56x3x): suid=%u ev=%u uT_milli=(%d,%d,%d) st=%u\n"
         "  hall_see(bu52053): suid=%u ev=%u val=%d st=%u msg=%u\n",
-        st, gSens.hallCfg, gSens.hallBootRaw, gSens.hallRaw, gSens.hallClosed, gSens.hallChanges,
+        st, gSens.hallCfg, gSens.hallBootRaw, gSens.hallRaw,
+        __atomic_load_n(&gSens.hallClosed, __ATOMIC_ACQUIRE), gSens.hallChanges,
         __atomic_load_n(&gSens.hallSleepEnabled, __ATOMIC_ACQUIRE),
         gSens.linkUps, gSens.linkDowns, gSens.helloSent ? 1u : 0u, gSens.helloReceived ? 1u : 0u,
         gSens.helloReceived ? static_cast<int>(gSens.remoteNode) : -1,

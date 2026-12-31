@@ -21,7 +21,7 @@ if __name__ == "__main__":
 from installer import prebuilt
 from installer.assemble import PRELINK_FILES, derive_device_identity, validate_prelink_inputs
 from installer.prebuilt import ComplianceError
-from scripts import build_pad_companion, pad_adt_identity, stage_pad_dualmode as stage
+from scripts import build_pad_baa_compat, build_pad_companion, pad_adt_identity, stage_pad_dualmode as stage
 from tools.build_installer_img import RUNTIME, extract_ramdisk_file, inspect_installer_img
 
 PROFILE = "profiles/os/macos-27.3-26C5035r/profile.toml"
@@ -107,7 +107,8 @@ def _verify_userland_metal(addon, listed):
 
 
 def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_service=None,
-                    powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None, gpu_bundle=None):
+                    powerd=None, torch=None, rotated=None, audio_hal=None, video_service=None,
+                    gpu_bundle=None, baa_compat=None):
     addon = Path(addon)
     prebuilt.audit_prebuilt_tree(addon, kind="userland")
     replaced = tuple(spec.BUNDLE_REL + "/" for spec, source in
@@ -155,6 +156,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
     stage.stage_media_into_addon(media, hashes, audio_hal, video_service)
     if gpu_bundle:
         stage.stage_native_metal_into_addon(media, hashes, gpu_bundle)
+    if baa_compat:
+        stage.stage_baa_compat_into_addon(media, hashes, baa_compat, required=True)
     for name, (mode, data) in media.items():
         _audit_name(name)
         target = dest / "addon" / name
@@ -195,7 +198,8 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         validate({}, [], folder, required=True)
     (dest / "cdhashes.json").write_text(json.dumps(hashes) + "\n", encoding="utf-8")
     prebuilt.require_board_userland(dest, require_audio_hal=bool(audio_hal),
-                                    require_video_service=bool(video_service))
+                                    require_video_service=bool(video_service),
+                                    require_baa_compat=True)
     return {"native_metal": _verify_userland_metal(dest / "addon", {h.lower() for h in hashes})}
 
 
@@ -256,7 +260,8 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
         dest = Path(tmp)
         prebuilt.extract_archive(archive_path, dest, kind="userland")
         prebuilt.require_board_userland(dest, require_audio_hal=require_audio_hal,
-                                        require_video_service=require_video_service)
+                                        require_video_service=require_video_service,
+                                        require_baa_compat=require_all_packages)
         cdhashes_path = dest / "cdhashes.json"
         if not cdhashes_path.is_file():
             raise ComplianceError("发布用户态归档缺少 cdhashes.json")
@@ -266,6 +271,18 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
             raise ComplianceError("发布用户态归档 cdhashes.json 格式无效")
         hash_set = {h.lower() for h in hashes}
         addon = dest / "addon"
+        for spec in build_pad_baa_compat.LIBS:
+            dylib = addon / spec["rel"]
+            if not dylib.exists():
+                continue
+            if not dylib.is_file() or dylib.is_symlink():
+                raise ComplianceError(f"发布用户态归档需要普通文件 addon/{spec['rel']}")
+            try:
+                measured = build_pad_baa_compat.verify_dylib_and_cdhash(dylib, spec["ident"])
+            except (ValueError, OSError) as exc:
+                raise ComplianceError(f"发布用户态归档 {dylib.name} 签名无效，{exc}") from exc
+            if measured["cdhash"].lower() not in hash_set:
+                raise ComplianceError(f"发布用户态归档 {dylib.name} 的 CDHash 未收录在 cdhashes.json 中")
         native_metal = None
         if require_all_packages or (addon / prebuilt.METAL_BUNDLE).exists() or (addon / prebuilt.METAL_MARKER).exists():
             native_metal = _verify_userland_metal(addon, hash_set)
@@ -280,10 +297,14 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
             all_hashes = [report["cdhash"], *(report.get("extra_cdhashes") or ())]
             if any(h.lower() not in hash_set for h in all_hashes):
                 raise ComplianceError(f"发布用户态组件 {label} 的 CDHash 未收录在 cdhashes.json 中")
+        comp_dir = dest / "pad-companion"
+        comp_report = comp_dir / "report.json"
+        upd_bin = comp_dir / "bin/pad-update"
+        if require_all_packages:
+            if upd_bin.is_symlink() or not upd_bin.is_file() or not upd_bin.stat().st_size:
+                raise ComplianceError("正式发布用户态归档缺少必需的 pad-companion/bin/pad-update")
         if expected_version is not None:
             exp_ver = prebuilt._version(expected_version)
-            comp_dir = dest / "pad-companion"
-            comp_report = comp_dir / "report.json"
             if comp_report.is_file():
                 meta = json.loads(comp_report.read_text(encoding="utf-8"))
                 raw_pv = meta.get("project_version")
@@ -296,21 +317,24 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
                         raise ComplianceError(
                             f"发布 pad-companion 版本 {comp_ver!r} 与发布版本 {exp_ver!r} 不一致"
                         )
-            upd_bin = comp_dir / "bin/pad-update"
-            if upd_bin.is_file():
-                upd_bytes = upd_bin.read_bytes()
-                zstart = upd_bytes.find(b"PK\x03\x04")
-                if zstart < 0:
-                    raise ComplianceError("发布 pad-companion/bin/pad-update 不是有效的 zipapp")
-                try:
-                    with zipfile.ZipFile(io.BytesIO(upd_bytes[zstart:])) as zf:
-                        raw_uv = zf.read("VERSION").decode("utf-8").strip()
-                except (KeyError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
-                    raise ComplianceError(f"发布 pad-companion/bin/pad-update 缺少有效的 VERSION: {exc}") from exc
-                try:
-                    upd_ver = prebuilt._version(raw_uv)
-                except ValueError as exc:
-                    raise ComplianceError(f"发布 pad-update 内置 VERSION 无效: {raw_uv!r}") from exc
+        if require_all_packages or upd_bin.is_file():
+            if upd_bin.is_symlink() or not upd_bin.is_file() or not upd_bin.stat().st_size:
+                raise ComplianceError("发布 pad-companion/bin/pad-update 无效")
+            upd_bytes = upd_bin.read_bytes()
+            zstart = upd_bytes.find(b"PK\x03\x04")
+            if zstart < 0:
+                raise ComplianceError("发布 pad-companion/bin/pad-update 不是有效的 zipapp")
+            try:
+                with zipfile.ZipFile(io.BytesIO(upd_bytes[zstart:])) as zf:
+                    raw_uv = zf.read("VERSION").decode("utf-8").strip()
+            except (KeyError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+                raise ComplianceError(f"发布 pad-companion/bin/pad-update 缺少有效的 VERSION: {exc}") from exc
+            try:
+                upd_ver = prebuilt._version(raw_uv)
+            except ValueError as exc:
+                raise ComplianceError(f"发布 pad-update 内置 VERSION 无效: {raw_uv!r}") from exc
+            if expected_version is not None:
+                exp_ver = prebuilt._version(expected_version)
                 if upd_ver != exp_ver:
                     raise ComplianceError(
                         f"发布 pad-update 内置版本 {upd_ver!r} 与发布版本 {exp_ver!r} 不一致"
@@ -331,14 +355,18 @@ def _audit_userland_archive(archive_path, *, require_all_packages=False,
         return native_metal
 
 
-def verify_release(directory, *, require_audio_hal=False, require_video_service=False):
+def verify_release(directory, *, require_audio_hal=False, require_video_service=False,
+                   public_keys=None, require_signature=False):
     directory = Path(directory)
-    allowed = {prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.INSTALLER_NAME,
-               *prebuilt.ARCHIVE_NAMES.values()}
+    allowed = {prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME, prebuilt.SIGNATURE_NAME,
+               prebuilt.INSTALLER_NAME, *prebuilt.ARCHIVE_NAMES.values()}
     for path in directory.iterdir():
         if path.name not in allowed or path.is_symlink() or not path.is_file():
             raise ComplianceError(f"发布目录存在未授权文件 {path.name}")
-    manifest = prebuilt.verify_release_dir(directory, audit=True)
+    manifest = prebuilt.verify_release_dir(directory, audit=True,
+                                           public_keys=public_keys,
+                                           require_signature=require_signature,
+                                           require_all_packages=True)
     if not {"boot", "kernel", "userland"} <= manifest["archives"].keys():
         raise ComplianceError("发布目录缺少引导、内核或用户态归档")
     if "native_metal" not in manifest.get("components", {}):
@@ -389,6 +417,8 @@ def verify_release(directory, *, require_audio_hal=False, require_video_service=
 def _publish(directory, version, manifest):
     tag = "v" + version
     names = [prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME]
+    if (Path(directory) / prebuilt.SIGNATURE_NAME).is_file():
+        names.append(prebuilt.SIGNATURE_NAME)
     names.extend(entry["filename"] for entry in manifest["archives"].values())
     if "installer" in manifest:
         names.append(prebuilt.INSTALLER_NAME)
@@ -404,11 +434,23 @@ def _publish(directory, version, manifest):
         subprocess.run([*gh, "upload", tag, *assets, "--clobber"], cwd=ROOT, check=True)
 
 
+def _derive_ed25519_public_key_pem(private_key_pem) -> bytes:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_private_key
+
+    key = load_pem_private_key(prebuilt._load_pem_bytes(private_key_pem), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ComplianceError("签名私钥必须为 Ed25519 类型")
+    return key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+
+
 def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, kernel, startup_json,
                   userland_addon, cdhashes, stage0=None, build_stage0=False, cross_prefix="aarch64-linux-gnu-",
                   unixnu_root=None, boot_switch=None, companion=None, osk=None, wifi_service=None,
                   powerd=None, torch=None, rotated=None, host_tools=None, installer_img=None, version=None,
-                  output=None, publish=False, audio_hal=None, video_service=None, gpu_bundle=None):
+                  output=None, publish=False, audio_hal=None, video_service=None, gpu_bundle=None,
+                  baa_compat=None,
+                  signing_key=None, key_id="default", public_keys=None, require_signature=False):
     """返回已通过目录审计的 prebuilt-manifest；默认输出到 out/release/v<版本>。"""
     version = prebuilt._version(version)
     output = Path(output) if output else ROOT / "out/release" / ("v" + version)
@@ -433,7 +475,7 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         userland_components = _stage_userland(
             stages["userland"], userland_addon, cdhashes, boot_switch, companion, osk, wifi_service,
             powerd=powerd, torch=torch, rotated=rotated, audio_hal=audio_hal,
-            video_service=video_service, gpu_bundle=gpu_bundle)
+            video_service=video_service, gpu_bundle=gpu_bundle, baa_compat=baa_compat)
         addon = stages["userland"] / "addon"
         has_audio = (addon / stage.audio.BUNDLE_REL).is_dir()
         has_video = (addon / stage.video.BUNDLE_REL).is_dir()
@@ -451,9 +493,27 @@ def build_release(*, uefi, adt, identity_offsets, unixnu_toml, root_policies, ke
         for kind, folder in stages.items():
             if kind != "kernel":
                 prebuilt.audit_prebuilt_tree(folder, kind="kernel")
+        verify_public_keys = public_keys
+        verify_require_signature = require_signature
+        if signing_key is not None and not verify_public_keys:
+            verify_public_keys = {key_id: _derive_ed25519_public_key_pem(signing_key)}
+            verify_require_signature = True
+        verified_manifest = [None]
+
+        def _verify_staged(staged_dir):
+            verified_manifest[0] = verify_release(
+                staged_dir,
+                require_audio_hal=has_audio,
+                require_video_service=has_video,
+                public_keys=verify_public_keys,
+                require_signature=verify_require_signature,
+            )
+
         prebuilt.pack_release(stages, output, version=version, components=userland_components,
-                              installer_img=installer_img)
-    manifest = verify_release(output, require_audio_hal=has_audio, require_video_service=has_video)
+                              installer_img=installer_img,
+                              signing_key_pem=signing_key, key_id=key_id,
+                              verify_cb=_verify_staged)
+    manifest = verified_manifest[0]
     if publish:
         _publish(output, version, manifest)
     return manifest
@@ -465,20 +525,28 @@ def main(argv=None):
     parser.add_argument("--version")
     parser.add_argument("--cross-prefix", default="aarch64-linux-gnu-")
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--signing-key", type=Path, help="可选：Ed25519 私钥 PEM，用于签发 prebuilt-manifest.sig")
+    parser.add_argument("--key-id", default="default", help="签发 prebuilt-manifest.sig 时写入的 key_id")
+    parser.add_argument("--public-key", "--verify-public-key", action="append", type=Path, dest="public_keys",
+                        help="可选：受信 Ed25519 公钥 PEM 路径（可重复指定）用于验签审计")
+    parser.add_argument("--require-signature", action="store_true",
+                        help="强制要求并校验 prebuilt-manifest.sig")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--stage0", type=Path)
     group.add_argument("--build-stage0", action="store_true")
     required = ("uefi", "adt", "identity-offsets", "unixnu-toml", "root-policies", "kernel",
                 "startup-json", "userland-addon", "cdhashes")
     for name in (*required, "output", "unixnu-root", "boot-switch", "companion", "osk", "wifi-service",
-                 "powerd", "torch", "rotated", "audio-hal", "video-service", "gpu-bundle", "host-tools", "installer-img"):
+                 "powerd", "torch", "rotated", "audio-hal", "video-service", "gpu-bundle", "baa-compat",
+                 "host-tools", "installer-img"):
         parser.add_argument("--" + name, type=Path)
     options = vars(parser.parse_args(argv))
     directory = options.pop("verify_only")
     if directory:
         if options["publish"]:
             parser.error("--verify-only 与 --publish 互斥")
-        manifest = verify_release(directory)
+        manifest = verify_release(directory, public_keys=options["public_keys"],
+                                  require_signature=options["require_signature"])
     else:
         for name in required:
             if not options[name.replace("-", "_")]:

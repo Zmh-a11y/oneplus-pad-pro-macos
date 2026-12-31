@@ -17,22 +17,56 @@ class Wave6KernelPenAudioHardeningTests(unittest.TestCase):
         # 直接编译驱动的报文处理函数，替换内核时钟和 HID 输出端。
         touch = (ROOT / "package/PadTouchHid.cpp").read_text(encoding="utf-8")
         pen = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
+        touch_ctrl_fn = touch[touch.index('extern "C" int opd2404_touch_get_rotation('):
+                              touch.index('extern "C" void native_touch_set_sink(')]
         functions = [
-            pen[pen.index('extern "C" void opd2404_pen_frame('):
+            pen[pen.index('static void padPanelPenSetRange('):
                 pen.index('extern "C" void opd2404_pen_stats(')],
-            touch[touch.index('extern "C" int opd2404_touch_get_rotation('):
-                  touch.index('extern "C" void native_touch_set_sink(')],
-            touch[touch.index('extern "C" void opd2404_digitizer_frame('):
+            touch[touch.index('static void resetScreenTrackpad('):
                   touch.index('extern "C" unsigned opd2404_digitizer_report(')],
         ]
+        # 将强符号定义放在独立编译单元，避免同 TU 弱符号判空触发 GCC 12+ -Werror=address
+        weak_stub_tu = r"""
+#include <cerrno>
+#include "package/PadTouchRotation.h"
+#include "package/PadTouchTrackpadPolicy.h"
+
+extern PadTouchRotationState touchRot;
+extern volatile int touchMode;
+extern volatile int touchWakeEnabled;
+extern "C" int gHallClosed;
+extern "C" void opd2404_screen_trackpad_request_start(void);
+extern "C" int opd2404_sensors_hall_closed(void) { return gHallClosed; }
+""" + touch_ctrl_fn
         harness = r"""
 #include <cassert>
 #include <cerrno>
 #include <cstring>
 #include "package/PadTouchRotation.h"
+#include "package/PadTouchTrackpadPolicy.h"
 
 PadTouchRotationState touchRot{}, panelPenRot{};
-extern "C" int opd2404_touch_get_rotation() __attribute__((weak));
+volatile int touchMode = OPD2404_TOUCH_MODE_DIRECT;
+volatile int touchWakeEnabled = 1;
+int activeTouchMode = OPD2404_TOUCH_MODE_DIRECT;
+PadTouchTpState screenTpState = {};
+unsigned screenTpFrames = 0, pointerUps = 0, touchResets = 0;
+uint32_t lidTouchDrops = 0, wakeReleases = 0;
+uint64_t lastPointerUp = 0, wakeDeadline = 0;
+bool waitForLift = false, wakeContact = false, waitWakeLift = false;
+static void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result) { *result = abstime; }
+static bool sendPointer(bool, unsigned, unsigned) { return true; }
+static bool handleTouchWake(unsigned, uint64_t) { return false; }
+static int opd2404_touch_wake_send(bool) { return 0; }
+extern "C" int gHallClosed = 0;
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak));
+extern "C" void opd2404_screen_trackpad_register_provider(void *) {}
+extern "C" void opd2404_screen_trackpad_ensure_started(void) {}
+extern "C" void opd2404_screen_trackpad_request_start(void) {}
+extern "C" bool opd2404_screen_trackpad_mt_enabled(void) { return true; }
+extern "C" bool opd2404_screen_trackpad_report(const uint8_t *, size_t) { return true; }
+extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak));
+extern "C" int opd2404_touch_set_rotation(int);
 uint32_t gKernelRotateFlag = 0u;
 static uint32_t kernelTouchRotateEnabledMask() { return opd2404_touch_rot_parse_kernel_flag(gKernelRotateFlag); }
 static uint32_t padPanelPenKernelRotateMask() { return opd2404_touch_rot_parse_kernel_flag(gKernelRotateFlag); }
@@ -62,8 +96,10 @@ void trackPointer(unsigned n, const int *, const int *xs, const int *ys, uint64_
 }
 struct Pen {
     uint8_t bytes[10];
-    void publish(const uint8_t *p) { memcpy(bytes, p, sizeof(bytes)); }
-    void leaveRange() {}
+    unsigned publishCount = 0;
+    unsigned leaveCount = 0;
+    void publish(const uint8_t *p) { memcpy(bytes, p, sizeof(bytes)); ++publishCount; }
+    void leaveRange() { ++leaveCount; }
 } device, *panelPen = &device;
 """ + "\n".join(functions) + r"""
 static void send(int x, int y, int expectedX, int expectedY, int expectedPtrX, int expectedPtrY, int tx, int ty) {
@@ -141,14 +177,35 @@ int main() {
     lift();
     assert(opd2404_touch_set_rotation(0) == 0);
     send(x, y, x, y, x, y, 15, -20);
+
+    // 3) 合盖状态下拦截手写笔输入并触发离屏抬笔（leaveRange）
+    const unsigned pubBeforeLid = device.publishCount;
+    const unsigned leaveBeforeLid = device.leaveCount;
+    assert(panelPenTipDown && gPenInRange == 1u);
+    gHallClosed = 1;
+    uint8_t penPkt[14] = {1, 0, 100, 0, 100, 0, 50, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 13; ++i) penPkt[13] -= penPkt[i];
+    opd2404_pen_frame(penPkt);
+    assert(device.leaveCount == leaveBeforeLid + 1u);
+    assert(device.publishCount == pubBeforeLid);
+    assert(!panelPenTipDown && gPenInRange == 0u);
+    // 持续合盖不再重复触发 leaveRange 或 publish
+    opd2404_pen_frame(penPkt);
+    assert(device.leaveCount == leaveBeforeLid + 1u);
+    assert(device.publishCount == pubBeforeLid);
+    gHallClosed = 0;
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
+            main_src = Path(tmp) / "panel_reports.cpp"
+            stub_src = Path(tmp) / "weak_stubs.cpp"
             exe = Path(tmp) / "panel_reports"
+            main_src.write_text(harness, encoding="utf-8")
+            stub_src.write_text(weak_stub_tu, encoding="utf-8")
             subprocess.run(
                 [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT),
-                 "-x", "c++", "-", "-o", str(exe)],
-                input=harness, text=True, check=True,
+                 str(main_src), str(stub_src), "-o", str(exe)],
+                check=True,
             )
             subprocess.run([str(exe)], check=True)
 
@@ -243,7 +300,8 @@ int main(void) {
                 )
                 subprocess.run([str(exe)], check=True)
         powerd = (ROOT / "userland/powerd/pad-powerd.m").read_text(encoding="utf-8")
-        self.assertIn("opd2404_lpm_cpu_cap_mhz_ex(enabled, haveCpuCap, curCpuCap)", powerd)
+        self.assertIn("opd2404_perf_plan(&gPerf,", powerd)
+        self.assertIn("bool allOk = !perfPlan.defer_commit && lpmFlagOk && cpuCapOk && gpuOk && perfProfileOk;", powerd)
         self.assertIn("gLpmRetryPending = !allOk;", powerd)
 
         # Codex-R2-18 / R2-19 / R2-20 / R2-30 / R2-31 / R2-40
@@ -261,7 +319,7 @@ int main(void) {
         uart = (ROOT / "package/PadPogoUart.inc").read_text(encoding="utf-8")
         self.assertIn("capsHoldDeadline", uart)
         self.assertIn("opd2404_pogo_peek_led", uart)
-        self.assertIn("backAsEsc = false;\n                searchHeld = false;", uart)
+        self.assertIn("backAsEsc = searchHeld = searchCombo = capsPhysDown = false;", uart)
         hid = (ROOT / "package/PadPogoHid.inc").read_text(encoding="utf-8")
         self.assertIn("else (void)submitWirelessMergedKeys(wirelessCover);", hid)
         sc = (ROOT / "package/PadSc8547.cpp").read_text(encoding="utf-8")

@@ -8,19 +8,23 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include "AksDiagExport.h"
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(NATIVE_AKS_HOST_TEST)
+#include <kern/clock.h>
+#endif
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreIdentityFile.h")
 #include "NativeKeyStoreIdentityFile.h"
 #define SHENG_HAVE_AKS_IDENTITY_FILE 1
 #endif
 #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreKeybagFile.h")
 #include <IOKit/IOLib.h>
-#include <kern/clock.h>
 #include <libkern/OSAtomic.h>
 #include "NativeKeyStoreKeybagFile.h"
 #define SHENG_HAVE_AKS_KEYBAG_FILE 1
 #endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int proc_selfpid(void) __attribute__((weak_import));
+extern "C" bool opd2404_desktop_processes_running(void) __attribute__((weak_import));
+extern "C" void opd2404_refresh_desktop_session(void) __attribute__((weak_import));
 #if defined(SHENG_HAVE_AKS_IDENTITY_FILE) || defined(SHENG_HAVE_AKS_KEYBAG_FILE)
 extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
@@ -29,6 +33,16 @@ extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
+
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(NATIVE_AKS_HOST_TEST)
+static uint64_t pad_aks_uptime_ns(void) {
+    uint64_t ticks = 0, ns = 0;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &ns);
+    return ns;
+}
+#endif
+
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -240,10 +254,7 @@ int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
     return sheng_xnu_copyin(uaddr, dst, len);
 }
 uint64_t native_aks_keybag_now_seconds(void) {
-    clock_sec_t sec = 0;
-    clock_nsec_t nsec = 0;
-    clock_get_system_nanotime(&sec, &nsec);
-    return static_cast<uint64_t>(sec);
+    return pad_aks_uptime_ns() / NSEC_PER_SEC;
 }
 void *native_aks_keybag_alloc_scratch(size_t bytes) {
     if (!bytes || bytes > (32u * 1024u * 1024u)) return nullptr;
@@ -304,11 +315,13 @@ static void aks_publish(void) {
         memcpy(row + used, token, (size_t)n + 1);
         used += (unsigned)n;
     }
-    char head[48];
+    char head[48] = {};
     snprintf(head, sizeof head, "AKS opens=%u calls=%u",
              __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED),
              __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
-    for (unsigned i = 0; i < 47; ++i) boot_progress_ext[0][i] = head[i] ? head[i] : ' ';
+    unsigned hi = 0;
+    for (; hi < 47 && head[hi]; ++hi) boot_progress_ext[0][hi] = head[hi];
+    for (; hi < 47; ++hi) boot_progress_ext[0][hi] = ' ';
     boot_progress_ext[0][47] = 0;
     unsigned i = 0;
     for (; i < 47 && row[i]; ++i) boot_progress_ext[1][i] = row[i];
@@ -474,6 +487,42 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
         __atomic_store_n(&slot->rc, result, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
     }
+}
+bool native_aks_data_ready(void) {
+#if defined(SHENG_HAVE_AKS_KEYBAG_FILE) || defined(SHENG_HAVE_AKS_IDENTITY_FILE)
+    return keybag_data_ready();
+#else
+    return false;
+#endif
+}
+bool native_aks_desktop_ready(void) {
+    if (!&opd2404_desktop_processes_running) return false;
+#if (defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)) && !defined(NATIVE_AKS_HOST_TEST)
+    if (&opd2404_refresh_desktop_session) {
+        // One scan at a time, followed by the same quiet interval even during login.
+        static uint64_t nextRefreshNs = 0;
+        constexpr uint64_t refreshing = UINT64_MAX;
+        constexpr uint64_t intervalNs = 250ULL * NSEC_PER_MSEC;
+        uint64_t next = __atomic_load_n(&nextRefreshNs, __ATOMIC_RELAXED);
+        if (next != refreshing && pad_aks_uptime_ns() >= next &&
+            __atomic_compare_exchange_n(&nextRefreshNs, &next, refreshing, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            opd2404_refresh_desktop_session();
+            __atomic_store_n(&nextRefreshNs, pad_aks_uptime_ns() + intervalNs, __ATOMIC_RELEASE);
+        }
+    }
+#endif
+    // Other scans and the exit hook can change the shared readiness bit at any time.
+    return opd2404_desktop_processes_running();
+}
+bool native_aks_effaceable_window_allowed(void) {
+    unsigned allowBoot = 0;
+    if (PE_parse_boot_argn("opd2404-apfs-no-effaceable", &allowBoot, sizeof(allowBoot)) && allowBoot != 0)
+        return false;
+    unsigned restore = 0;
+    if (!PE_parse_boot_argn("opd2404-restore-no-effaceable", &restore, sizeof(restore)) || restore == 0)
+        return false;
+    return true;
 }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;

@@ -130,6 +130,63 @@ int main() {
         assert(sawVid && sawUi);
     }
 
+    // 8. canFastMoveCursor: pure route-equivalence guard for OUT_XY cursor-move fast path.
+    {
+        bool act[4] = {true, true, false, false};
+        Geometry bg = {0, 0, 3000, 2120, 0, 0, 3000, 2120};
+        Geometry curA = {0, 0, 64, 64, 100, 100, 64, 64};
+        Geometry curB = {0, 0, 64, 64, 140, 120, 64, 64}; // same slice 0
+        Geometry curSplit = {0, 0, 64, 64, 730, 120, 64, 64}; // crosses slice 0/1 split
+        Geometry curClip = {0, 0, 64, 64, 140, 120, 48, 64}; // clipped width change
+        Geometry curScaled = {0, 0, 32, 32, 140, 120, 64, 64};
+        Geometry gA[4] = {bg, curA, {}, {}};
+        Geometry gB[4] = {bg, curB, {}, {}};
+        Geometry gS[4] = {bg, curSplit, {}, {}};
+        Geometry gC[4] = {bg, curClip, {}, {}};
+        Geometry gSc[4] = {bg, curScaled, {}, {}};
+        Video v[4]{};
+        LayerCaps caps[4] = {{false}, {false}, {false}, {false}};
+        Plan pA{}, pB{}, pS{}, pC{}, pSc{};
+        assert(allocate(act, gA, v, caps, true, true, pA));
+        assert(allocate(act, gB, v, caps, true, true, pB));
+        assert(allocate(act, gS, v, caps, true, true, pS));
+        assert(allocate(act, gC, v, caps, true, true, pC));
+        assert(allocate(act, gSc, v, caps, true, true, pSc));
+        assert(canFastMoveCursor(pA, pB, bg, bg, curA, curB, true, true));
+        assert(!canFastMoveCursor(pA, pA, bg, bg, curA, curA, true, true)); // no move
+        assert(!canFastMoveCursor(pA, pS, bg, bg, curA, curSplit, true, true)); // split change
+        assert(!canFastMoveCursor(pA, pC, bg, bg, curA, curClip, true, true)); // clipped
+        assert(!canFastMoveCursor(pA, pSc, bg, bg, curA, curScaled, true, true)); // scaled
+        assert(!canFastMoveCursor(pA, pB, bg, bg, curA, curB, false, true)); // inactive prev
+        Geometry bgOther = {0, 0, 3000, 2120, 0, 0, 2999, 2120};
+        assert(!canFastMoveCursor(pA, pB, bg, bgOther, curA, curB, true, true)); // bg changed
+        // Multi-slice vertical-only move preserves split crop -> allowed; horizontal across split -> rejected.
+        Geometry curSplitV = {0, 0, 64, 64, 730, 180, 64, 64};
+        Geometry curSplitH = {0, 0, 64, 64, 735, 180, 64, 64};
+        Geometry gSV[4] = {bg, curSplitV, {}, {}};
+        Geometry gSH[4] = {bg, curSplitH, {}, {}};
+        Plan pSV{}, pSH{};
+        assert(allocate(act, gSV, v, caps, true, true, pSV));
+        assert(allocate(act, gSH, v, caps, true, true, pSH));
+        assert(canFastMoveCursor(pS, pSV, bg, bg, curSplit, curSplitV, true, true));
+        assert(!canFastMoveCursor(pS, pSH, bg, bg, curSplit, curSplitH, true, true));
+        // Empty prev, usesMr/usesDma45/pipeMask mismatch, and sx/sy/dh changes rejected.
+        Plan pEmpty{};
+        assert(!canFastMoveCursor(pEmpty, pB, bg, bg, curA, curB, true, true));
+        Plan pMr = pA; pMr.usesMr = true;
+        assert(!canFastMoveCursor(pMr, pB, bg, bg, curA, curB, true, true));
+        Plan pDma = pA; pDma.usesDma45 = true;
+        assert(!canFastMoveCursor(pDma, pB, bg, bg, curA, curB, true, true));
+        Plan pMask = pA; pMask.pipeMask ^= 1u;
+        assert(!canFastMoveCursor(pMask, pB, bg, bg, curA, curB, true, true));
+        Geometry curSx = {1, 0, 64, 64, 140, 120, 64, 64};
+        Geometry curSy = {0, 1, 64, 64, 140, 120, 64, 64};
+        Geometry curDh = {0, 0, 64, 64, 140, 120, 64, 48};
+        assert(!canFastMoveCursor(pA, pB, bg, bg, curA, curSx, true, true));
+        assert(!canFastMoveCursor(pA, pB, bg, bg, curA, curSy, true, true));
+        assert(!canFastMoveCursor(pA, pB, bg, bg, curA, curDh, true, true));
+    }
+
     std::puts("pad_dpu_rm: OK");
     return 0;
 }

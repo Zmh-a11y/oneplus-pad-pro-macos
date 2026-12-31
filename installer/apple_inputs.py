@@ -513,6 +513,8 @@ class IpswFetcher:
         if dest.is_file() and not dest.is_symlink() and dest.stat().st_size == info.file_size:
             try:
                 saved = json.loads(record.read_bytes())
+                if not isinstance(saved, dict):
+                    saved = {}
             except (OSError, ValueError):
                 saved = {}
             if all(saved.get(k) == v for k, v in provenance.items()):
@@ -607,6 +609,258 @@ def unwrap_im4p(data):
     return data[start:at]
 
 
+def _lzvn_sequences(data):
+    """逐条返回 (原文字节, 匹配长度, 回溯距离)。末尾的 8 字节是 LZVN 结束指令。"""
+    end = len(data) - 8
+    if end < 0 or data[end] != 0x06:
+        raise ValueError("LZVN 缺少结束指令")
+    at = distance = 0
+    while at < end:
+        op = data[at]
+        at += 1
+        if op in (0x0E, 0x16):
+            continue
+        if op >= 0xE0:  # 只有原文，或沿用上一次距离的匹配
+            length = op & 15
+            if not length:
+                length = 16 + data[at]
+                at += 1
+            literal, match = (length, 0) if op < 0xF0 else (0, length)
+        elif 0xA0 <= op < 0xC0:  # 14 位距离，5 位匹配长度
+            word = struct.unpack_from("<H", data, at)[0]
+            at += 2
+            literal = (op >> 3) & 3
+            match = 3 + ((op & 7) << 2) + (word & 3)
+            distance = word >> 2
+        else:
+            literal, match, kind = op >> 6, 3 + ((op >> 3) & 7), op & 7
+            if 0x70 <= op < 0x80 or op >= 0xD0 or (kind == 6 and not literal):
+                raise ValueError("LZVN 指令无效")
+            if kind < 6:
+                distance = (kind << 8) | data[at]
+                at += 1
+            elif kind == 7:
+                distance = struct.unpack_from("<H", data, at)[0]
+                at += 2
+            # kind == 6 沿用上一次距离。
+        if at + literal > end:
+            raise ValueError("LZVN 指令截断")
+        yield data[at:at + literal], match, distance
+        at += literal
+
+
+def _lzfse_frequencies(data):
+    """bvx2 表按低位优先编码，依次覆盖 L、M、D 和 256 个原文字节。"""
+    bits = int.from_bytes(data, "little")
+    remaining = len(data) * 8
+    frequencies = []
+    for _ in range(360):
+        if not bits & 1:
+            width, value = 2, (bits >> 1) & 1
+        elif not bits & 2:
+            width, value = 3, 2 + ((bits >> 2) & 1)
+        elif not bits & 4:
+            width, value = 5, 4 + ((bits >> 3) & 3)
+        elif not bits & 8:
+            width, value = 8, 8 + ((bits >> 4) & 15)
+        else:
+            width, value = 14, 24 + ((bits >> 4) & 1023)
+        frequencies.append(value)
+        bits >>= width
+        remaining -= width
+    if not 0 <= remaining < 8:
+        raise ValueError("LZFSE 压缩频率表长度无效")
+    return frequencies
+
+
+def _fse_table(frequencies, states, extra_bits):
+    if sum(frequencies) != states:
+        raise ValueError("LZFSE 频率表未归一化")
+    table = []
+    base = 0
+    for frequency, extra in zip(frequencies, extra_bits):
+        # 频率 f 对应 f 个连续状态。将序号归一化到 [states, 2*states)，
+        # 低位补入下一状态；额外的原始位只参与 L/M/D 数值解码。
+        for rank in range(frequency, 2 * frequency):
+            shift = states.bit_length() - rank.bit_length()
+            table.append((shift + extra, (rank << shift) - states, extra, base))
+        base += 1 << extra
+    return table
+
+
+class _FseBits:
+    """反向读取小端位流。每个符号至多 23 位，未对齐时也只需读取 4 字节。"""
+
+    def __init__(self, data, tail):
+        if not -7 <= tail <= 0 or (tail and not data):
+            raise ValueError("LZFSE 位流尾部无效")
+        self.position = len(data) * 8 + tail
+        self.data = bytes(data) + bytes(4)
+
+    def decode(self, table, state):
+        width, delta, extra, base = table[state]
+        pos = self.position - width
+        if pos < 0:
+            raise ValueError("LZFSE 位流截断")
+        self.position = pos
+        word = struct.unpack_from("<I", self.data, pos >> 3)[0]
+        value = (word >> (pos & 7)) & ((1 << width) - 1)
+        return delta + (value >> extra), base + (value & ((1 << extra) - 1))
+
+
+class _LzfseBlock:
+    """bvx1 与 bvx2 仅头部和频率表编码不同，共用四路原文和 L/M/D 解码。"""
+
+    def __init__(self, data, at, tables):
+        # 块布局见 https://github.com/lzfse/lzfse/blob/master/src/lzfse_internal.h
+        if data[at:at + 4] == b"bvx1":
+            # 50 字节固定头、360 个 uint16 频率、2 字节对齐填充。
+            if at + 772 > len(data):
+                raise ValueError("LZFSE v1 头截断")
+            size, n_literals, n_matches, literal_bytes, lmd_bytes, literal_tail = struct.unpack_from(
+                "<5Ii", data, at + 8)
+            self.literal_states = list(struct.unpack_from("<4H", data, at + 32))
+            lmd_tail, ls, ms, ds = struct.unpack_from("<i3H", data, at + 40)
+            if size != literal_bytes + lmd_bytes:
+                raise ValueError("LZFSE v1 载荷长度无效")
+            freq = struct.unpack_from("<360H", data, at + 50)
+            at += 772
+        else:
+            if at + 32 > len(data):
+                raise ValueError("LZFSE v2 头截断")
+            a, b, c = struct.unpack_from("<3Q", data, at + 8)
+            size = c & 0xFFFFFFFF
+            if not 32 <= size <= 32 + 360 * 14 // 8 or at + size > len(data):
+                raise ValueError("LZFSE v2 头长度无效")
+            n_literals, literal_bytes, n_matches = (a >> shift & 0xFFFFF for shift in (0, 20, 40))
+            lmd_bytes = (b >> 40) & 0xFFFFF
+            literal_tail, lmd_tail = ((word >> 60 & 7) - 7 for word in (a, b))
+            self.literal_states = [b >> shift & 1023 for shift in (0, 10, 20, 30)]
+            ls, ms, ds = (c >> shift & 1023 for shift in (32, 42, 52))
+            freq = _lzfse_frequencies(data[at + 32:at + size]) if size > 32 else None
+            at += size
+
+        lmd_start = at + literal_bytes
+        self.end = lmd_start + lmd_bytes
+        # 每个原文字节最多 10 位，每组 L/M/D 最多 14 + 17 + 23 位。
+        if (n_literals > 40000 or n_literals % 4 or n_matches > 10000 or self.end > len(data)
+                or literal_bytes > (n_literals * 10 + 7) // 8
+                or not 8 <= lmd_bytes <= 8 + (n_matches * 54 + 7) // 8):
+            raise ValueError("LZFSE 块长度无效")
+        if max(self.literal_states) >= 1024 or ls >= 64 or ms >= 64 or ds >= 256:
+            raise ValueError("LZFSE 初始状态无效")
+        if freq is not None:
+            tables = (
+                _fse_table(freq[:20], 64, (0,) * 16 + (2, 3, 5, 8)),
+                _fse_table(freq[20:40], 64, (0,) * 16 + (3, 5, 8, 11)),
+                _fse_table(freq[40:104], 256, (i // 4 for i in range(64))),
+                _fse_table(freq[104:], 1024, (0,) * 256),
+            )
+        if tables is None:
+            raise ValueError("LZFSE 首块缺少频率表")
+        self.tables = tables
+        self.literal_count, self.match_count = n_literals, n_matches
+        self.match_states = ls, ms, ds
+        self.literals = _FseBits(data[at:lmd_start], literal_tail)
+        # L/M/D 流开头的 8 字节是预读填充，不属于有效位。
+        self.matches = _FseBits(data[lmd_start + 8:self.end], lmd_tail)
+
+    def __iter__(self):
+        lengths, matches, distances, symbols = self.tables
+        states = self.literal_states
+        literals = bytearray(self.literal_count)
+        for i in range(self.literal_count):
+            lane = i & 3
+            states[lane], literals[i] = self.literals.decode(symbols, states[lane])
+        ls, ms, ds = self.match_states
+        at = distance = 0
+        for _ in range(self.match_count):
+            ls, length = self.matches.decode(lengths, ls)
+            ms, match = self.matches.decode(matches, ms)
+            ds, new_distance = self.matches.decode(distances, ds)
+            distance = new_distance or distance
+            if at + length > len(literals):
+                raise ValueError("LZFSE 原文截断")
+            yield literals[at:at + length], match, distance
+            at += length
+        if len(literals) - at > 3 or self.literals.position or self.matches.position:
+            raise ValueError("LZFSE 块存在多余数据")
+
+
+_DEFAULT_MAX_LZFSE_OUTPUT_BYTES = 512 << 20
+
+
+def _decode_lzfse(payload, out, *, max_output_bytes=_DEFAULT_MAX_LZFSE_OUTPUT_BYTES):
+    """将 Apple LZFSE 流分块写出，只保留跨块回溯所需的历史。"""
+    if max_output_bytes is not None and (type(max_output_bytes) is not int or max_output_bytes <= 0):
+        raise ValueError("LZFSE 最大输出字节上限无效")
+    data = memoryview(payload)
+    window = bytearray()
+    history = 262139  # D 的最大可编码距离
+    tables = None
+    total_output = 0
+    at = 0
+    while True:
+        magic = data[at:at + 4]
+        if magic == b"bvx$":
+            out.write(window)
+            return
+        if at + 8 > len(data):
+            raise ValueError("LZFSE 块头或结束标记截断")
+        remaining = struct.unpack_from("<I", data, at + 4)[0]
+        if max_output_bytes is not None and total_output + remaining > max_output_bytes:
+            raise ValueError("LZFSE 解压输出超过最大字节上限")
+        if magic == b"bvx-":
+            start = at + 8
+            at = start + remaining
+            if at > len(data):
+                raise ValueError("LZFSE 原文块截断")
+            sequences = ((data[i:min(i + CHUNK, at)], 0, 0) for i in range(start, at, CHUNK))
+        elif magic == b"bvxn":
+            if at + 12 > len(data):
+                raise ValueError("LZVN 块头截断")
+            start = at + 12
+            at = start + struct.unpack_from("<I", data, at + 8)[0]
+            if at > len(data):
+                raise ValueError("LZVN 块截断")
+            sequences = _lzvn_sequences(data[start:at])
+        elif magic in (b"bvx1", b"bvx2"):
+            sequences = _LzfseBlock(data, at, tables)
+            at, tables = sequences.end, sequences.tables
+        else:
+            raise ValueError("未知 LZFSE 块类型")
+
+        for literals, length, distance in sequences:
+            step_bytes = len(literals) + length
+            remaining -= step_bytes
+            if remaining < 0:
+                raise ValueError("LZFSE 超出声明的块长度")
+            total_output += step_bytes
+            if max_output_bytes is not None and total_output > max_output_bytes:
+                raise ValueError("LZFSE 解压输出超过最大字节上限")
+            window.extend(literals)
+            if length:
+                if not 0 < distance <= len(window):
+                    raise ValueError("LZFSE 回溯距离无效")
+                start = len(window) - distance
+                if length <= distance:
+                    window.extend(window[start:start + length])
+                else:  # 重叠匹配直接流式扩展单一 bytearray，避免产生大临时副本。
+                    unit = bytes(window[start:])
+                    if len(unit) < 4096 and length > len(unit):
+                        unit = unit * min((length + len(unit) - 1) // len(unit), max(1, 4096 // len(unit)))
+                    left = length
+                    while left > 0:
+                        take = min(left, len(unit))
+                        window.extend(unit[:take])
+                        left -= take
+            if len(window) >= CHUNK + history:
+                out.write(memoryview(window)[:-history])
+                del window[:-history]
+        if remaining:
+            raise ValueError("LZFSE 解码长度不符")
+
+
 def decode_kernelcache(im4p_bytes, output_path, *, expected_sha256=None, lzfse_bin=None):
     payload = unwrap_im4p(im4p_bytes)
     dest = Path(output_path)
@@ -615,6 +869,9 @@ def decode_kernelcache(im4p_bytes, output_path, *, expected_sha256=None, lzfse_b
         packed, raw = Path(tmp) / "kernel.lzfse", Path(tmp) / "kernel.fat"
         if payload.startswith((macho, fat)):
             raw.write_bytes(payload)
+        elif not lzfse_bin and sys.platform != "darwin" and not shutil.which("lzfse"):
+            with raw.open("wb") as out:
+                _decode_lzfse(payload, out)
         else:
             packed.write_bytes(payload)
             cmd = [lzfse_bin or "lzfse", "-decode"]

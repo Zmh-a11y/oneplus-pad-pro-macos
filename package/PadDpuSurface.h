@@ -115,4 +115,20 @@ PageProof checkSurfacePages(const PadDpuSurface &s, const uint64_t *ptes, Lookup
     }
     return different ? DifferentExtent : Disjoint;
 }
+
+// Bounded non-blocking retry for IOLockTryLock on g.lock in opd2404_surface_fences().
+// Live OPD2404 v0.6.67 showed FENCE_FALLBACK lock=13064 from single-shot trylock
+// colliding with short submit/retire critical sections, kicking swaps onto 200us-1ms
+// timers. Retrying up to 8 attempts with 2 us spacing (<= 14 us total) avoids timer
+// fallbacks with zero blocking and zero deadlock risk.
+template<class TryLockFn, class DelayFn>
+inline bool tryAcquireBounded(TryLockFn &&tryLock, DelayFn &&delay,
+                              unsigned maxAttempts = 8u, unsigned delayUs = 2u) {
+    if (!maxAttempts) return false;
+    for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
+        if (tryLock()) return true;
+        if (attempt + 1u < maxAttempts && delayUs) delay(delayUs);
+    }
+    return false;
+}
 } // namespace pad_dpu

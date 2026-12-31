@@ -248,7 +248,62 @@ static inline bool PadGithubParseDetail(const char *line, PadGithubDetail *out)
 #include <CommonCrypto/CommonDigest.h>
 #include <removefile.h>
 #else
-#include <openssl/sha.h>
+#include <stdint.h>
+#include <string.h>
+static inline void padGhSha256(const uint8_t *data, size_t len, uint8_t out[32])
+{
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    for (size_t off = 0; off < total; off += 64u) {
+        uint8_t blk[64];
+        memset(blk, 0, sizeof(blk));
+        for (size_t i = 0; i < 64u; ++i) {
+            size_t pos = off + i;
+            if (pos < len) blk[i] = data[pos];
+            else if (pos == len) blk[i] = 0x80u;
+            else if (pos >= total - 8u) blk[i] = (uint8_t)(bitlen >> (8u * (total - 1u - pos)));
+        }
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)blk[i*4] << 24) | ((uint32_t)blk[i*4+1] << 16) |
+                   ((uint32_t)blk[i*4+2] << 8) | (uint32_t)blk[i*4+3];
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = ((w[i-15] >> 7) | (w[i-15] << 25)) ^ ((w[i-15] >> 18) | (w[i-15] << 14)) ^ (w[i-15] >> 3);
+            uint32_t s1 = ((w[i-2] >> 17) | (w[i-2] << 15)) ^ ((w[i-2] >> 19) | (w[i-2] << 13)) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    for (int i = 0; i < 8; ++i) {
+        out[i*4] = (uint8_t)(h[i] >> 24); out[i*4+1] = (uint8_t)(h[i] >> 16);
+        out[i*4+2] = (uint8_t)(h[i] >> 8); out[i*4+3] = (uint8_t)h[i];
+    }
+}
 #endif
 
 #define PAD_GH_CACHE "/private/var/db/opd2404-update"
@@ -272,6 +327,12 @@ typedef enum {
 
 typedef bool (*PadGithubCommitGate)(void *context, const char *stage);
 
+#define PAD_GH_RUN_TIMEOUT (-3)
+#define PAD_GH_PROXY_PROBE_TIMEOUT_MS 5000LL
+#define PAD_GH_PYTHON_PROBE_TIMEOUT_MS 10000LL
+#define PAD_GH_PKGUTIL_TIMEOUT_MS 15000LL
+#define PAD_GH_EXTRACT_TIMEOUT_MS 60000LL
+
 typedef struct {
     PadGithubProgress progress;
     PadGithubDetailCallback detail;
@@ -284,6 +345,7 @@ typedef struct {
     long long watch_resumed;
     const char *watch_phase;
     const char *watch_label;
+    long long timeout_ms; /* 基于 CLOCK_MONOTONIC 的子进程总超时保护（<=0 表示不限时） */
 } PadGhRunOpts;
 
 static inline long long padGhNowMs(void)
@@ -301,7 +363,8 @@ static inline void padGhEmitDetail(const PadGhRunOpts *opts, const PadGithubDeta
 static inline bool padGhIsCommitStage(const char *stage)
 {
     return stage && (!strcmp(stage, "backup") || !strcmp(stage, "switch") ||
-                     !strcmp(stage, "verify_commit") || !strcmp(stage, "complete"));
+                     !strcmp(stage, "verify_commit") || !strcmp(stage, "complete") ||
+                     !strcmp(stage, "rollback"));
 }
 
 static inline void padGhProcessLine(const char *line, const PadGhRunOpts *opts, bool *in_commit_zone, bool *cancelled, int gate_fd)
@@ -317,12 +380,12 @@ static inline void padGhProcessLine(const char *line, const PadGhRunOpts *opts, 
                 if (opts->commit_gate) allow = opts->commit_gate(opts->context, stage);
                 else if (opts->cancel_flag && __atomic_load_n(opts->cancel_flag, __ATOMIC_ACQUIRE)) allow = false;
                 if (!allow) {
-                    if (gate_fd >= 0) { char ch = 'C'; (void)write(gate_fd, &ch, 1); }
+                    if (gate_fd >= 0) { char ch = 'C'; ssize_t wr = write(gate_fd, &ch, 1); (void)wr; }
                     if (cancelled) *cancelled = true;
                     return;
                 }
                 *in_commit_zone = true;
-                if (gate_fd >= 0) { char ch = 'G'; (void)write(gate_fd, &ch, 1); }
+                if (gate_fd >= 0) { char ch = 'G'; ssize_t wr = write(gate_fd, &ch, 1); (void)wr; }
             }
         }
         if (opts->progress) opts->progress(opts->context, percent, stage);
@@ -333,12 +396,12 @@ static inline void padGhProcessLine(const char *line, const PadGhRunOpts *opts, 
                 if (opts->commit_gate) allow = opts->commit_gate(opts->context, detail.phase);
                 else if (opts->cancel_flag && __atomic_load_n(opts->cancel_flag, __ATOMIC_ACQUIRE)) allow = false;
                 if (!allow) {
-                    if (gate_fd >= 0) { char ch = 'C'; (void)write(gate_fd, &ch, 1); }
+                    if (gate_fd >= 0) { char ch = 'C'; ssize_t wr = write(gate_fd, &ch, 1); (void)wr; }
                     if (cancelled) *cancelled = true;
                     return;
                 }
                 *in_commit_zone = true;
-                if (gate_fd >= 0) { char ch = 'G'; (void)write(gate_fd, &ch, 1); }
+                if (gate_fd >= 0) { char ch = 'G'; ssize_t wr = write(gate_fd, &ch, 1); (void)wr; }
             }
         }
         if (opts->detail) opts->detail(opts->context, &detail);
@@ -410,36 +473,124 @@ static inline int padGhRunEx(const char *const argv[], const char *runtime, char
 
     bool ok = true;
     bool cancelled = false;
+    bool timed_out = false;
     bool in_commit_zone = false;
     bool term_sent = false;
     bool kill_sent = false;
+    bool reaped = false;
+    int status = 0;
     long long term_ms = 0;
     long long start_ms = padGhNowMs();
     long long last_poll_ms = 0;
+    const long long timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 0;
+
+    int flags = fcntl(fds[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
 
     if (output && capacity) {
-        FILE *stream = fdopen(fds[0], "r");
-        if (stream) {
-            size_t n = fread(output, 1, capacity - 1, stream);
-            output[n] = 0;
-            if (fgetc(stream) != EOF || memchr(output, 0, n)) ok = false;
-            if (ferror(stream)) ok = false;
-            fclose(stream);
-        } else {
-            ok = false;
-            close(fds[0]);
+        size_t used = 0;
+        output[0] = 0;
+        bool eof = false;
+        while (!eof) {
+            long long now = padGhNowMs();
+            if (opts && opts->cancel_flag && __atomic_load_n(opts->cancel_flag, __ATOMIC_ACQUIRE)) {
+                cancelled = true;
+                if (!term_sent) {
+                    kill(pid, SIGTERM);
+                    term_sent = true;
+                    term_ms = now;
+                } else if (!kill_sent && now - term_ms > 2000) {
+                    kill(pid, SIGKILL);
+                    kill_sent = true;
+                }
+            }
+            if (timeout_ms > 0 && now - start_ms >= timeout_ms) {
+                timed_out = true;
+                ok = false;
+                if (!term_sent) {
+                    kill(pid, SIGTERM);
+                    term_sent = true;
+                    term_ms = now;
+                }
+                break;
+            }
+            int wait_ms = 200;
+            if (timeout_ms > 0) {
+                long long rem = timeout_ms - (now - start_ms);
+                if (rem <= 0) rem = 1;
+                if (rem < wait_ms) wait_ms = (int)rem;
+            }
+            struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+                char chunk[1024];
+                ssize_t n = read(fds[0], chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (memchr(chunk, 0, (size_t)n)) ok = false;
+                    size_t avail = (capacity - 1) - used;
+                    size_t copy = (size_t)n < avail ? (size_t)n : avail;
+                    if (copy > 0) {
+                        memcpy(output + used, chunk, copy);
+                        used += copy;
+                        output[used] = 0;
+                    }
+                    if ((size_t)n > avail) {
+                        ok = false;
+                        break;
+                    }
+                } else if (n == 0) {
+                    eof = true;
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    ok = false;
+                    eof = true;
+                }
+            } else if (pr > 0 && (pfd.revents & POLLNVAL)) {
+                ok = false;
+                eof = true;
+            } else if (pr == 0) {
+                if (!reaped) {
+                    pid_t wp = waitpid(pid, &status, WNOHANG);
+                    if (wp == pid) reaped = true;
+                }
+                if (reaped) {
+                    char drain_buf[256];
+                    ssize_t dn = read(fds[0], drain_buf, sizeof(drain_buf));
+                    if (dn > 0) {
+                        if (memchr(drain_buf, 0, (size_t)dn)) ok = false;
+                        size_t avail = (capacity - 1) - used;
+                        size_t copy = (size_t)dn < avail ? (size_t)dn : avail;
+                        if (copy > 0) {
+                            memcpy(output + used, drain_buf, copy);
+                            used += copy;
+                            output[used] = 0;
+                        }
+                        if ((size_t)dn > avail) {
+                            ok = false;
+                            break;
+                        }
+                    } else if (dn == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        eof = true;
+                    } else if (errno != EINTR) {
+                        ok = false;
+                        eof = true;
+                    }
+                }
+            } else if (pr < 0 && errno != EINTR) {
+                ok = false;
+                eof = true;
+            }
         }
+        output[used] = 0;
+        close(fds[0]);
     } else {
         char linebuf[1024];
         size_t linelen = 0;
         bool dropping = false;
-        int flags = fcntl(fds[0], F_GETFL, 0);
-        if (flags >= 0) fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
         bool eof = false;
         while (!eof) {
+            long long now = padGhNowMs();
             if (!in_commit_zone && opts && opts->cancel_flag && __atomic_load_n(opts->cancel_flag, __ATOMIC_ACQUIRE)) {
                 cancelled = true;
-                long long now = padGhNowMs();
                 if (!term_sent) {
                     /* 协作式取消：仅发一次 SIGTERM，Python 在写启动分区临界区会延迟退出直至回读完成 */
                     kill(pid, SIGTERM);
@@ -450,8 +601,24 @@ static inline int padGhRunEx(const char *const argv[], const char *runtime, char
                     kill_sent = true;
                 }
             }
+            if (!in_commit_zone && timeout_ms > 0 && now - start_ms >= timeout_ms) {
+                timed_out = true;
+                ok = false;
+                if (!term_sent) {
+                    kill(pid, SIGTERM);
+                    term_sent = true;
+                    term_ms = now;
+                }
+                break;
+            }
+            int wait_ms = 250;
+            if (!in_commit_zone && timeout_ms > 0) {
+                long long rem = timeout_ms - (now - start_ms);
+                if (rem <= 0) rem = 1;
+                if (rem < wait_ms) wait_ms = (int)rem;
+            }
             struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
-            int pr = poll(&pfd, 1, 250);
+            int pr = poll(&pfd, 1, wait_ms);
             if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
                 char chunk[1024];
                 ssize_t n = read(fds[0], chunk, sizeof(chunk));
@@ -480,14 +647,32 @@ static inline int padGhRunEx(const char *const argv[], const char *runtime, char
                     ok = false;
                     eof = true;
                 }
+            } else if (pr > 0 && (pfd.revents & POLLNVAL)) {
+                ok = false;
+                eof = true;
+            } else if (pr == 0) {
+                if (!reaped) {
+                    pid_t wp = waitpid(pid, &status, WNOHANG);
+                    if (wp == pid) reaped = true;
+                }
+                if (reaped) {
+                    struct pollfd check_pfd = { .fd = fds[0], .events = POLLIN };
+                    if (poll(&check_pfd, 1, 0) <= 0 || !(check_pfd.revents & POLLIN)) {
+                        if (!dropping && linelen > 0) {
+                            linebuf[linelen] = 0;
+                            padGhProcessLine(linebuf, opts, &in_commit_zone, &cancelled, gate_fds[1]);
+                        }
+                        eof = true;
+                    }
+                }
             } else if (pr < 0 && errno != EINTR) {
                 ok = false;
                 eof = true;
             }
             if (opts && opts->watch_file && opts->detail) {
-                long long now = padGhNowMs();
-                if (now - last_poll_ms >= 500) {
-                    last_poll_ms = now;
+                long long watch_now = padGhNowMs();
+                if (watch_now - last_poll_ms >= 500) {
+                    last_poll_ms = watch_now;
                     struct stat wst;
                     if (!lstat(opts->watch_file, &wst) && S_ISREG(wst.st_mode)) {
                         PadGithubDetail d;
@@ -497,7 +682,7 @@ static inline int padGhRunEx(const char *const argv[], const char *runtime, char
                         d.done_bytes = (long long)wst.st_size;
                         d.total_bytes = opts->watch_total_hint;
                         d.resumed_bytes = opts->watch_resumed;
-                        long long elapsed = now - start_ms;
+                        long long elapsed = watch_now - start_ms;
                         long long delta = d.done_bytes - d.resumed_bytes;
                         d.bps = (elapsed > 200 && delta > 0) ? (delta * 1000LL / elapsed) : 0;
                         d.retry = -1;
@@ -513,26 +698,74 @@ static inline int padGhRunEx(const char *const argv[], const char *runtime, char
         close(fds[0]);
     }
     if (use_gate_pipe) close(gate_fds[1]);
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            if (opts && opts->active_pid) __atomic_store_n(opts->active_pid, -1, __ATOMIC_RELEASE);
-            return -1;
+    while (!reaped) {
+        pid_t wp = waitpid(pid, &status, WNOHANG);
+        if (wp == pid) {
+            reaped = true;
+            break;
         }
+        if (wp < 0) {
+            if (errno == EINTR) continue;
+            if (opts && opts->active_pid) __atomic_store_n(opts->active_pid, -1, __ATOMIC_RELEASE);
+            return timed_out ? PAD_GH_RUN_TIMEOUT : -1;
+        }
+        long long now = padGhNowMs();
+        if (!in_commit_zone && opts && opts->cancel_flag &&
+            __atomic_load_n(opts->cancel_flag, __ATOMIC_ACQUIRE)) {
+            cancelled = true;
+            if (!term_sent) {
+                kill(pid, SIGTERM);
+                term_sent = true;
+                term_ms = now;
+            } else if (!kill_sent && now - term_ms > 15000) {
+                kill(pid, SIGKILL);
+                kill_sent = true;
+            }
+        }
+        if (!in_commit_zone && (timed_out || (timeout_ms > 0 && now - start_ms >= timeout_ms))) {
+            timed_out = true;
+            ok = false;
+            if (!term_sent) {
+                kill(pid, SIGTERM);
+                term_sent = true;
+                term_ms = now;
+            } else if (!kill_sent && now - term_ms >= 1000) {
+                kill(pid, SIGKILL);
+                kill_sent = true;
+            }
+        }
+        (void)poll(NULL, 0, 20);
     }
     if (opts && opts->active_pid) __atomic_store_n(opts->active_pid, -1, __ATOMIC_RELEASE);
+    if (timed_out) return PAD_GH_RUN_TIMEOUT;
     if (cancelled) return -2;
     return ok && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-static inline int padGhRun(const char *const argv[], const char *runtime, char *output, size_t capacity,
-                           PadGithubProgress progress, void *context)
+static inline int padGhRunTimedEx(const char *const argv[], const char *runtime, char *output, size_t capacity,
+                                  long long timeout_ms, PadGithubProgress progress, void *context,
+                                  int *cancel_flag, pid_t *active_pid)
 {
     PadGhRunOpts opts;
     memset(&opts, 0, sizeof(opts));
     opts.progress = progress;
     opts.context = context;
+    opts.timeout_ms = timeout_ms;
+    opts.cancel_flag = cancel_flag;
+    opts.active_pid = active_pid;
     return padGhRunEx(argv, runtime, output, capacity, &opts);
+}
+
+static inline int padGhRunTimed(const char *const argv[], const char *runtime, char *output, size_t capacity,
+                                long long timeout_ms, PadGithubProgress progress, void *context)
+{
+    return padGhRunTimedEx(argv, runtime, output, capacity, timeout_ms, progress, context, NULL, NULL);
+}
+
+static inline int padGhRun(const char *const argv[], const char *runtime, char *output, size_t capacity,
+                           PadGithubProgress progress, void *context)
+{
+    return padGhRunTimed(argv, runtime, output, capacity, 0, progress, context);
 }
 
 static inline bool padGhProxyValid(const char *proxy)
@@ -552,7 +785,7 @@ static inline bool padGhDetectSystemProxy(char *buf, size_t cap)
 #ifdef __APPLE__
     char output[4096];
     const char *args[] = {"/usr/sbin/scutil", "--proxy", NULL};
-    if (padGhRun(args, NULL, output, sizeof(output), NULL, NULL)) return false;
+    if (padGhRunTimed(args, NULL, output, sizeof(output), PAD_GH_PROXY_PROBE_TIMEOUT_MS, NULL, NULL)) return false;
     const char *prefixes[2] = {"HTTPS", "HTTP"};
     for (int i = 0; i < 2; ++i) {
         char enKey[32], hostKey[32], portKey[32];
@@ -621,7 +854,8 @@ static inline bool padGhPythonUsable(const char *path, const char *runtime)
         "if sys.version_info >= (3, 14): from compression import zstd\n"
         "if sys.version_info >= (3, 9) and ssl.create_default_context().get_ca_certs(): print('pad-python-ok')",
         NULL};
-    return !padGhRun(args, runtime, output, sizeof(output), NULL, NULL) && !strcmp(output, "pad-python-ok\n");
+    return !padGhRunTimed(args, runtime, output, sizeof(output), PAD_GH_PYTHON_PROBE_TIMEOUT_MS, NULL, NULL) &&
+           !strcmp(output, "pad-python-ok\n");
 }
 
 static inline bool padGhVerifyPackage(const char *path)
@@ -641,7 +875,8 @@ static inline bool padGhVerifyPackage(const char *path)
 #ifdef __APPLE__
     bool valid = CC_SHA256(data, (CC_LONG)size, digest) != NULL;
 #else
-    bool valid = SHA256(data, size, digest) != NULL;
+    padGhSha256((const uint8_t *)data, size, digest);
+    bool valid = true;
 #endif
     munmap(data, size);
     if (!valid) return false;
@@ -759,9 +994,13 @@ static inline PadGithubStatus padGhInstallPython(const char *tmp, const char *pr
             return PadGhDigestMismatch;
         }
     }
+    int *cancel_flag = opts ? opts->cancel_flag : NULL;
+    pid_t *active_pid = opts ? opts->active_pid : NULL;
     const char *signature[] = {"/usr/sbin/pkgutil", "--check-signature", pkg, NULL};
-    if (padGhRun(signature, NULL, output, sizeof(output), NULL, NULL) ||
-        !strstr(output, "Developer ID Installer: Python Software Foundation (BMM5U3QVKW)")) {
+    int sig_rc = padGhRunTimedEx(signature, NULL, output, sizeof(output), PAD_GH_PKGUTIL_TIMEOUT_MS,
+                                 NULL, NULL, cancel_flag, active_pid);
+    if (sig_rc == -2) return PadGhCancelled;
+    if (sig_rc || !strstr(output, "Developer ID Installer: Python Software Foundation (BMM5U3QVKW)")) {
         unlink(pkg);
         return PadGhSignatureFailed;
     }
@@ -770,8 +1009,14 @@ static inline PadGithubStatus padGhInstallPython(const char *tmp, const char *pr
      * Extract only the framework; no package scripts or system install. */
     const char *xar[] = {"/usr/bin/xar", "-xf", pkg, "-C", tmp, "Python_Framework.pkg", NULL};
     const char *tar[] = {"/usr/bin/tar", "-xf", payload, "-C", framework, NULL};
-    if (padGhRun(xar, NULL, NULL, 0, NULL, NULL) || padGhRun(tar, NULL, NULL, 0, NULL, NULL))
-        return PadGhExtractionFailed;
+    int xar_rc = padGhRunTimedEx(xar, NULL, NULL, 0, PAD_GH_EXTRACT_TIMEOUT_MS,
+                                 NULL, NULL, cancel_flag, active_pid);
+    if (xar_rc == -2) return PadGhCancelled;
+    if (xar_rc) return PadGhExtractionFailed;
+    int tar_rc = padGhRunTimedEx(tar, NULL, NULL, 0, PAD_GH_EXTRACT_TIMEOUT_MS,
+                                 NULL, NULL, cancel_flag, active_pid);
+    if (tar_rc == -2) return PadGhCancelled;
+    if (tar_rc) return PadGhExtractionFailed;
     if (!padGhPythonUsable(python, runtime)) return PadGhPythonFailed;
     bool replaced = !rename(PAD_GH_RUNTIME, old);
     if (!replaced && errno != ENOENT) return PadGhCacheError;
@@ -783,15 +1028,42 @@ static inline PadGithubStatus padGhInstallPython(const char *tmp, const char *pr
     return PadGhOK;
 }
 
+static inline bool padGhTrustedOwner(uid_t uid)
+{
+#ifdef PAD_GH_TEST_ALLOW_CURRENT_UID
+    return uid == 0 || uid == geteuid();
+#else
+    return uid == 0;
+#endif
+}
+
+static inline bool padGhEnsureCache(void)
+{
+    const uid_t uid = geteuid();
+#ifdef __APPLE__
+    if (!padGhTrustedOwner(uid)) return false;
+#endif
+    struct stat dir;
+    if ((mkdir(PAD_GH_CACHE, 0700) && errno != EEXIST) || lstat(PAD_GH_CACHE, &dir) ||
+        !S_ISDIR(dir.st_mode) || dir.st_uid != uid || (dir.st_mode & 0002)) return false;
+    const mode_t mode = dir.st_mode & 07777;
+    if (mode == 0700) return true;
+    /* 组可写目录仅修复旧回滚程序在 umask 0007 下创建的 0770。 */
+    if (!padGhTrustedOwner(dir.st_uid) || ((mode & 0020) && mode != 0770)) return false;
+    struct stat checked;
+    return !chmod(PAD_GH_CACHE, 0700) && !lstat(PAD_GH_CACHE, &checked) &&
+           S_ISDIR(checked.st_mode) && checked.st_uid == uid &&
+           checked.st_dev == dir.st_dev && checked.st_ino == dir.st_ino &&
+           (checked.st_mode & 07777) == 0700;
+}
+
 static inline PadGithubStatus PadGithubEnsurePythonEx(const char *proxy, const char **path,
                                                       const PadGhRunOpts *opts)
 {
     if (!path || !padGhProxyValid(proxy)) return PadGhInvalidArgument;
     *path = NULL;
     if (opts && opts->progress) opts->progress(opts->context, 0, "python_check");
-    struct stat dir;
-    if ((mkdir(PAD_GH_CACHE, 0700) && errno != EEXIST) || lstat(PAD_GH_CACHE, &dir) ||
-        !S_ISDIR(dir.st_mode) || dir.st_uid != geteuid() || (dir.st_mode & 0022)) return PadGhCacheError;
+    if (!padGhEnsureCache()) return PadGhCacheError;
     int lock = open(PAD_GH_CACHE "/.runtime.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (lock < 0) return PadGhCacheError;
     if (flock(lock, LOCK_EX | LOCK_NB)) {
@@ -838,6 +1110,122 @@ static inline PadGithubStatus PadGithubEnsurePython(const char *proxy, const cha
     return PadGithubEnsurePythonEx(proxy, path, &opts);
 }
 
+static inline bool padGhTrustedRegularFileStat(const char *path, const struct stat *st)
+{
+    if (!S_ISREG(st->st_mode) || !padGhTrustedOwner(st->st_uid) || (st->st_mode & 0022))
+        return false;
+
+    /* 只有系统祖先目录可由 wheel/admin 组写，OPD2404、opd2404-update 等专属目录仍须严格保护。 */
+    char prefix[PATH_MAX];
+    const char *p = path + 1;
+    while ((p = strchr(p, '/')) != NULL) {
+        size_t plen = (size_t)(p - path);
+        if (plen == 0 || plen >= sizeof(prefix)) return false;
+        memcpy(prefix, path, plen);
+        prefix[plen] = '\0';
+        struct stat dst;
+        if (lstat(prefix, &dst) != 0) return false;
+        if (S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode)) return false;
+        if (!padGhTrustedOwner(dst.st_uid)) return false;
+        if ((dst.st_mode & 0022) != 0) {
+            const bool systemParent = !strcmp(prefix, "/Library") ||
+                !strcmp(prefix, "/Library/Application Support") || !strcmp(prefix, "/private") ||
+                !strcmp(prefix, "/private/var") || !strcmp(prefix, "/private/var/db");
+            bool allowed = systemParent && dst.st_uid == 0 && !(dst.st_mode & 0002) &&
+                           (dst.st_gid == 0 || dst.st_gid == 80);
+#ifdef PAD_GH_TEST_ALLOW_CURRENT_UID
+            if (dst.st_uid == 0 && (dst.st_mode & S_ISVTX) &&
+                (!strcmp(prefix, "/tmp") || !strcmp(prefix, "/private/tmp") ||
+                 !strcmp(prefix, "/var/tmp"))) allowed = true;
+#endif
+            if (!allowed) return false;
+        }
+        ++p;
+    }
+    return true;
+}
+
+static inline bool padGhIsTrustedRegularFile(const char *path)
+{
+    struct stat st;
+    return path && path[0] == '/' && strlen(path) < PATH_MAX &&
+           lstat(path, &st) == 0 && padGhTrustedRegularFileStat(path, &st);
+}
+
+static inline bool padGhIsRegularFile(const char *path)
+{
+    return padGhIsTrustedRegularFile(path);
+}
+
+static inline const char *padGhResolveOtaPubkey(bool *require_sig_out)
+{
+    static const char *const kPubKeys[] = {
+        "/Library/Application Support/OPD2404/ota-manifest-pub.pem",
+        "/private/var/ngpu/etc/ota-manifest-pub.pem",
+    };
+    static const char *const kRequireFlags[] = {
+        "/Library/Application Support/OPD2404/.require-signature",
+        "/private/var/ngpu/etc/.require-signature",
+    };
+    /* 独立全量扫描全部受控配置目录的 .require-signature 哨兵，防止高优先级目录缺哨兵绕过验签 */
+    bool require_sig = false;
+    bool invalid_flag = false;
+    for (size_t idx = 0; idx < sizeof(kRequireFlags) / sizeof(kRequireFlags[0]); ++idx) {
+        const char *path = kRequireFlags[idx];
+        struct stat st;
+        const int rc = lstat(path, &st);
+        if (rc != 0 && (errno == ENOENT || errno == ENOTDIR)) continue;
+        require_sig = true;
+        if (rc != 0 || !padGhTrustedRegularFileStat(path, &st)) {
+            invalid_flag = true;
+            fprintf(stderr, "Refusing signature downgrade at %s (%s)\n",
+                    path, rc != 0 ? strerror(errno) : "untrusted signature flag");
+        }
+    }
+    if (require_sig_out) *require_sig_out = require_sig;
+    if (invalid_flag) return NULL;
+
+    for (size_t idx = 0; idx < sizeof(kPubKeys) / sizeof(kPubKeys[0]); ++idx) {
+        if (padGhIsTrustedRegularFile(kPubKeys[idx])) {
+            return kPubKeys[idx];
+        }
+    }
+    return NULL;
+}
+
+static inline bool padGhRollbackPythonUsable(const char *path, const char *runtime)
+{
+    char resolved[PATH_MAX], output[64];
+    struct stat file, stub;
+    if (!path || !*path || !realpath(path, resolved) || !strcmp(resolved, "/usr/bin/python3") ||
+        access(path, X_OK) || stat(resolved, &file) || !S_ISREG(file.st_mode)) return false;
+    if (!stat("/usr/bin/python3", &stub) && file.st_dev == stub.st_dev && file.st_ino == stub.st_ino)
+        return false;
+    if (runtime) {
+        struct stat parent;
+        size_t n = strlen(runtime);
+        if (strncmp(resolved, runtime, n) || resolved[n] != '/' || lstat(runtime, &parent) ||
+            !S_ISDIR(parent.st_mode) || parent.st_uid != geteuid() || (parent.st_mode & 0077) ||
+            file.st_uid != geteuid()) return false;
+    } else if (!geteuid()) {
+        char check[PATH_MAX];
+        snprintf(check, sizeof(check), "%s", resolved);
+        for (;;) {
+            if (stat(check, &file) || file.st_uid || (file.st_mode & 0002) ||
+                (file.st_gid && (file.st_mode & 0020))) return false;
+            char *slash = strrchr(check, '/');
+            if (!slash || slash == check) break;
+            *slash = 0;
+        }
+    }
+    const char *args[] = {path, "-I", "-S", "-B", "-c",
+        "import sys, hashlib, json, mmap, plistlib, shutil, zipfile, zlib\n"
+        "if sys.version_info >= (3, 9): print('pad-rollback-py-ok')",
+        NULL};
+    return !padGhRunTimed(args, runtime, output, sizeof(output), PAD_GH_PYTHON_PROBE_TIMEOUT_MS, NULL, NULL) &&
+           !strcmp(output, "pad-rollback-py-ok\n");
+}
+
 static inline PadGithubStatus PadGithubRunUpdateForChannelEx(const char *version, bool allow_prerelease,
                                                              const char *proxy, const PadGhRunOpts *opts)
 {
@@ -845,6 +1233,14 @@ static inline PadGithubStatus PadGithubRunUpdateForChannelEx(const char *version
     const char *pre;
     if (version && *version && !padGhVersion(version, core, &pre))
         return PadGhInvalidArgument;
+    if (!padGhProxyValid(proxy))
+        return PadGhInvalidArgument;
+    bool require_sig = false;
+    const char *pubkey = padGhResolveOtaPubkey(&require_sig);
+    /* 哨兵异常或缺少受信公钥时，在启动更新器之前拒绝执行。 */
+    if (require_sig && !pubkey) {
+        return PadGhSignatureFailed;
+    }
     const char *explicit_proxy = (proxy && *proxy) ? proxy : NULL;
     char detected_proxy[320] = {0};
     const char *bootstrap_proxy = explicit_proxy;
@@ -857,7 +1253,7 @@ static inline PadGithubStatus PadGithubRunUpdateForChannelEx(const char *version
         status = PadGithubEnsurePythonEx(NULL, &python, opts);
     }
     if (status != PadGhOK) return status;
-    const char *args[14] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
+    const char *args[20] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--yes"};
     int i = 7;
     if (version && *version) {
         args[i++] = "--version";
@@ -870,10 +1266,125 @@ static inline PadGithubStatus PadGithubRunUpdateForChannelEx(const char *version
         args[i++] = "--proxy";
         args[i++] = explicit_proxy;
     }
+    if (pubkey) {
+        args[i++] = "--public-key";
+        args[i++] = pubkey;
+    }
+    if (require_sig) {
+        args[i++] = "--require-signature";
+    }
+    args[i] = NULL;
     const char *runtime = !strcmp(python, PAD_GH_PYTHON) ? PAD_GH_RUNTIME : NULL;
     int rc = padGhRunEx(args, runtime, NULL, 0, opts);
     if (rc == -2) return PadGhCancelled;
     return rc ? PadGhUpdateFailed : PadGhOK;
+}
+
+static inline PadGithubStatus PadGithubRunRollbackEx(const char *proxy_override, const PadGhRunOpts *opts)
+{
+    if (!padGhProxyValid(proxy_override))
+        return PadGhInvalidArgument;
+    if (opts && opts->progress) opts->progress(opts->context, 5, "rollback");
+    if (opts && opts->detail) {
+        PadGithubDetail d;
+        memset(&d, 0, sizeof(d));
+        snprintf(d.phase, sizeof(d.phase), "%s", "rollback");
+        snprintf(d.msg, sizeof(d.msg), "%s", "正在准备回退运行环境…");
+        d.done_bytes = -1;
+        d.total_bytes = -1;
+        d.resumed_bytes = -1;
+        d.bps = -1;
+        d.retry = -1;
+        d.max_retry = -1;
+        d.exact_percent = 5;
+        padGhEmitDetail(opts, &d);
+    }
+
+    /* 命中本机 Python 时不会经过 PadGithubEnsurePythonEx，探测前也要准备私有目录。 */
+    if (!padGhEnsureCache()) return PadGhCacheError;
+
+    /* 与常规更新对齐：优先复用受控 pyruntime / PAD_GH_PYTHON 或官方/受控本机 Python，
+     * 严禁调用会弹出 xcrun 占位弹窗或挂起的 /usr/bin/python3。 */
+    const char *python = NULL;
+    static const char *const kLocalCandidates[] = {
+        PAD_GH_PYTHON,
+        "/Library/Frameworks" PAD_GH_FRAMEWORK "/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+        NULL
+    };
+    for (int i = 0; kLocalCandidates[i]; ++i) {
+        const char *cand_rt = (i == 0) ? PAD_GH_RUNTIME : NULL;
+        if (padGhRollbackPythonUsable(kLocalCandidates[i], cand_rt)) {
+            python = kLocalCandidates[i];
+            break;
+        }
+    }
+
+    if (!python) {
+        const char *explicit_proxy = (proxy_override && *proxy_override) ? proxy_override : NULL;
+        char detected_proxy[320] = {0};
+        const char *bootstrap_proxy = explicit_proxy;
+        if (!bootstrap_proxy && padGhDetectSystemProxy(detected_proxy, sizeof(detected_proxy))) {
+            bootstrap_proxy = detected_proxy;
+        }
+        PadGithubStatus status = PadGithubEnsurePythonEx(bootstrap_proxy, &python, opts);
+        if (status == PadGhDownloadFailed && bootstrap_proxy && !explicit_proxy) {
+            status = PadGithubEnsurePythonEx(NULL, &python, opts);
+        }
+        if (status != PadGhOK) return status;
+    }
+
+    if (opts && opts->progress) opts->progress(opts->context, 25, "rollback");
+    if (opts && opts->detail) {
+        PadGithubDetail d;
+        memset(&d, 0, sizeof(d));
+        snprintf(d.phase, sizeof(d.phase), "%s", "rollback");
+        snprintf(d.msg, sizeof(d.msg), "%s", "正在校验并回退至上一引导版本…");
+        d.done_bytes = -1;
+        d.total_bytes = -1;
+        d.resumed_bytes = -1;
+        d.bps = -1;
+        d.retry = -1;
+        d.max_retry = -1;
+        d.exact_percent = 25;
+        padGhEmitDetail(opts, &d);
+    }
+
+    const char *args[12] = {python, "-I", "-S", "-B", "-u", PAD_GH_UPDATE, "--rollback", "--yes", NULL};
+    const char *runtime = !strcmp(python, PAD_GH_PYTHON) ? PAD_GH_RUNTIME : NULL;
+    PadGhRunOpts rb_opts;
+    memset(&rb_opts, 0, sizeof(rb_opts));
+    if (opts) {
+        rb_opts = *opts;
+        /* 回退切换启动分区属于不可取消临界操作，禁用中途 SIGTERM、超时强杀与更新握手管道 */
+        rb_opts.commit_gate = NULL;
+        rb_opts.cancel_flag = NULL;
+        rb_opts.timeout_ms = 0;
+    }
+    int rc = padGhRunEx(args, runtime, NULL, 0, opts ? &rb_opts : NULL);
+    if (rc == 0) {
+        if (opts && opts->progress) opts->progress(opts->context, 100, "done");
+        if (opts && opts->detail) {
+            PadGithubDetail d;
+            memset(&d, 0, sizeof(d));
+            snprintf(d.phase, sizeof(d.phase), "%s", "done");
+            snprintf(d.msg, sizeof(d.msg), "%s", "已切换至上一引导版本，校验通过，重启后生效");
+            d.done_bytes = -1;
+            d.total_bytes = -1;
+            d.resumed_bytes = -1;
+            d.bps = -1;
+            d.retry = -1;
+            d.max_retry = -1;
+            d.exact_percent = 100;
+            padGhEmitDetail(opts, &d);
+        }
+        return PadGhOK;
+    }
+    if (rc == -2) return PadGhCancelled;
+    return PadGhUpdateFailed;
 }
 
 static inline PadGithubStatus PadGithubRunUpdateForChannel(const char *version, bool allow_prerelease,
@@ -1014,7 +1525,7 @@ static inline NSData *padGhFetch(NSString *url, NSString *proxy, NSInteger *stat
         "-w", "\n%{http_code}", url.UTF8String, NULL};
     NSMutableData *data = [NSMutableData dataWithLength:PAD_GH_MAX_JSON + 5];
     char *bytes = (char *)data.mutableBytes;
-    if (padGhRun(args, NULL, bytes, data.length, NULL, NULL)) return nil;
+    if (padGhRunTimed(args, NULL, bytes, data.length, 30000LL, NULL, NULL)) return nil;
     size_t n = strlen(bytes);
     if (n < 4 || bytes[n - 4] != '\n' || strspn(bytes + n - 3, "0123456789") != 3) return nil;
     *status = atoi(bytes + n - 3);

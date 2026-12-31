@@ -1,6 +1,112 @@
-*.patch text eol=lf
-*.sh text eol=lf
-pins/*.toml text eol=lf
+# Default to LF for detected text, even with core.autocrlf=true.
+* text=auto eol=lf
+
+# Repository metadata and build entry points.
+.gitattributes text eol=lf
+.gitignore text eol=lf
+VERSION text eol=lf
+NOTICE text eol=lf
+LICENSE text eol=lf
+LICENSES/** text eol=lf
+toolchain/clang-pad-wrapper text eol=lf
+scripts/pad-audio text eol=lf
 boot/installer/init text eol=lf
 boot/installer/udhcpc.script text eol=lf
+**/Makefile text eol=lf
+
+# Patch files and extensionless XNU series lists.
+patches/** text eol=lf
+patches/xnu/series text eol=lf
+patches/xnu/edge-series text eol=lf
+patches/xnu/soc-series text eol=lf
+*.patch text eol=lf
+
+# Source files and scripts.
+*.py text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.inc text eol=lf
+*.m text eol=lf
+*.mm text eol=lf
+*.S text eol=lf
+*.ll text eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.js text eol=lf
+*.pl text eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+
+# Configuration and documentation.
+*.json text eol=lf
+pins/*.toml text eol=lf
+*.toml text eol=lf
+*.toml.example text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.plist text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+
+# Device trees, firmware and kernel configuration.
+*.dts text eol=lf
+*.dtsi text eol=lf
+*.inf text eol=lf
+*.dec text eol=lf
+*.dsc text eol=lf
+*.fdf text eol=lf
+*.config text eol=lf
+*_defconfig text eol=lf
+
+# systemd units and udev rules.
+systemd/** text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.rules text eol=lf
+
+# Override directory rules for Windows batch scripts and binary files.
 *.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+
+*.bin binary
+*.dtb binary
+*.dtbo binary
+*.img binary
+*.fat binary
+*.dmg binary
+*.efi binary
+*.elf binary
+*.ko binary
+*.a binary
+*.o binary
+*.dylib binary
+*.so binary
+*.dll binary
+*.exe binary
+
+*.zst binary
+*.gz binary
+*.xz binary
+*.bz2 binary
+*.lz4 binary
+*.zip binary
+*.tar binary
+*.tgz binary
+*.7z binary

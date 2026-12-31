@@ -27,6 +27,7 @@ extern "C" volatile uint32_t native_adreno_wc_enabled;
 extern "C" volatile uint32_t native_adreno_cp_aperture[4], native_adreno_table_switches[8], native_adreno_cp_check[6];
 extern "C" volatile uint32_t native_adreno_bo_memory[8], native_adreno_view_diag[6], native_adreno_table_pages[4], native_adreno_kernel_alloc_fail[6];
 #include "PadA750Map.h"
+#include "PadA750DcvsPolicy.h"
 extern "C" volatile uint32_t native_adreno_map_fail[7][2], native_adreno_client_stats[5][6], native_adreno_method_stats[22][4];
 extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
 extern "C" uint64_t opd2404_cache_ranges[4], opd2404_read_worker[2], opd2404_snooped_imports[3], opd2404_read_clean_bytes[2], opd2404_private_noncoh[2];
@@ -167,6 +168,7 @@ static bool padA750GraphicsLive;
 static unsigned padA750GraphicsReady;
 // padA750ResetInProgress is defined in PadA750Cp.inc so padA750PreemptRead can guard OOB_GPU.
 static volatile uint32_t padA750DcvsInGx;
+static volatile uint32_t padA750IrqInFlight;
 static void padWriteGpuHangTrace(uint32_t completed);
 extern "C" volatile uint64_t armcpu_wdt_gpu_reset_cnt __attribute__((weak_import));
 static char padA750GraphicsReport[190];
@@ -185,8 +187,12 @@ static volatile uint32_t padA750GpuIrqCpProtect;
 static volatile uint32_t padA750GpuIrqCpHwFault;
 static volatile uint32_t padA750GpuIrqRbbmStatus;
 static volatile uint32_t padA750GpuIrqEmptyStreak;
+static volatile uint32_t padA750GpuIrqFenceClosedStreak;
+static volatile uint32_t padA750GpuIrqFenceClosed;
 static volatile uint32_t padA750GpuIrqStormMasked;
 static thread_call_t padA750PreemptCall;
+static thread_call_t padA750GpuIrqCall;
+static void *padA750GpuIrqCookie;
 static uint32_t padA750PreemptSetupStatus;
 static volatile uint32_t padA750PreemptIrqs;
 static volatile uint32_t padA750PreemptLastStatus;
@@ -196,58 +202,37 @@ static void padA750FinishPreemption(thread_call_param_t, thread_call_param_t)
     (void)native_adreno_preempt_irq();
 }
 
-static void padA750GpuInterrupt(void *cookie)
+static bool padA750ProcessGpuIrq(void *cookie, bool heldKeepalive)
 {
-    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
-        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
-        return;
-    }
-    const bool ifpc = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0;
-    if (ifpc) {
-        // Hold GMU keepalive and wait for AHB fence open (matching Linux a6xx_irq)
-        // so GX cannot collapse between SPI assertion and RBBM_INT_0_STATUS/CLEAR.
-        padA750KeepaliveSet(true);
-        uint32_t fenceCtrl = 1u;
-        for (unsigned poll = 0; poll < 500; ++poll) {
-            if (!padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl) && !fenceCtrl)
-                break;
-            IODelay(1);
-        }
-        if (fenceCtrl) {
-            padA750KeepaliveSet(false);
-            // GX already collapsed after CP updated the DDR fence page; still kick
-            // the completion worker so completed submits are never left pending.
-            native_adreno_gpu_interrupt(1u << 20);
-            if (__atomic_load_n(&padGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
-                __atomic_add_fetch(&padGpuIdleWakeGeneration, 1u, __ATOMIC_RELEASE);
-                thread_wakeup(event_t(&padGpuIdleEvent));
-            }
-            return;
-        }
-    }
     const auto &io = *static_cast<const ShengGmuIo *>(cookie);
     uint32_t status;
     if (io.read32(io.cookie, ShengGmuGpu, PAD_CP_RBBM_INT_0_STATUS * 4, &status) || status == UINT32_MAX) {
-        if (!ifpc) {
+        bool masked = false;
+        if (!heldKeepalive) {
+            __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
             (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+            masked = true;
         } else {
             if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 64u) {
                 __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
                 (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+                masked = true;
             }
             padA750KeepaliveSet(false);
         }
-        return;
+        return !masked;
     }
     status &= PAD_CP_A750_GPU_IRQ_MASK;
     if (!status) {
+        bool masked = false;
         if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 64u) {
             __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
             (void)padWriteA750Cp(cookie, PAD_CP_RBBM_INT_0_MASK, 0);
             (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+            masked = true;
         }
-        if (ifpc) padA750KeepaliveSet(false);
-        return;
+        if (heldKeepalive) padA750KeepaliveSet(false);
+        return !masked;
     }
     __atomic_store_n(&padA750GpuIrqEmptyStreak, 0u, __ATOMIC_RELAXED);
     // Fatal error bits (AHB, ATB, GPC, CP_HW_ERROR, GPU_HANG, UCHE_OOB/TRAP, TSB, FUSE)
@@ -270,11 +255,12 @@ static void padA750GpuInterrupt(void *cookie)
         (void)padWriteA750Cp(cookie, PAD_CP_RBBM_INT_0_MASK, PAD_CP_A750_GPU_IRQ_MASK & ~kFatalGpuIrqMask);
     }
     if (padWriteA750Cp(cookie, PAD_CP_RBBM_INT_CLEAR_CMD, status) || io.barrier(io.cookie)) {
+        __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
         (void)armcpu_spi_mask(kPadA750GpuSpi, true);
-        if (ifpc) padA750KeepaliveSet(false);
-        return;
+        if (heldKeepalive) padA750KeepaliveSet(false);
+        return false;
     }
-    if (ifpc) padA750KeepaliveSet(false);
+    if (heldKeepalive) padA750KeepaliveSet(false);
     // Defer CP_SW (bit 8) preemption completion out of hard IRQ context onto a high-priority
     // thread_call so taking/unlocking g.lock never touches the interrupted thread's turnstile.
     if (status & (1u << 8)) {
@@ -290,6 +276,147 @@ static void padA750GpuInterrupt(void *cookie)
         __atomic_add_fetch(&padGpuIdleWakeGeneration, 1u, __ATOMIC_RELEASE);
         thread_wakeup(event_t(&padGpuIdleEvent));
     }
+    return true;
+}
+
+static void padA750FinishDeferredIrq(thread_call_param_t, thread_call_param_t)
+{
+    void *cookie = __atomic_load_n(&padA750GpuIrqCookie, __ATOMIC_ACQUIRE);
+    if (!cookie || __atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) return;
+    padA750KeepaliveSet(true);
+    uint32_t fenceCtrl = 1u;
+    bool lineCleared = false;
+    // Cap fast spin at ~120 us, then yield up to 2 x 1 ms while either the fence opens
+    // or IFPC finishes collapsing and deasserts GMU_RBBM_INT_UNMASKED_STATUS.
+    for (unsigned poll = 0; poll < 32u; ++poll) {
+        if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+            padA750KeepaliveSet(false);
+            return;
+        }
+        if (!padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl) && !fenceCtrl)
+            break;
+        uint32_t pwrClk = 0u, unmasked = 0u;
+        const bool pwrOk = !padReadA750GmuCoreReg(kPadGmuRegGfxPwrClkStatus, pwrClk);
+        const bool umOk = !padReadA750GmuCoreReg(kPadGmuRegRbbmIntUnmasked, unmasked);
+        if (pad_a750::isIfpcCollapsedAndDeasserted(pwrOk, pwrClk, umOk, unmasked, PAD_CP_A750_GPU_IRQ_MASK)) {
+            lineCleared = true;
+            break;
+        }
+        if (poll < 30u) IODelay(4);
+        else IOSleep(1);
+    }
+    bool unmaskOk = true;
+    if (!fenceCtrl && !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&padA750GpuIrqFenceClosedStreak, 0u, __ATOMIC_RELAXED);
+        unmaskOk = padA750ProcessGpuIrq(cookie, true);
+    } else {
+        padA750KeepaliveSet(false);
+        if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        if (lineCleared) {
+            __atomic_store_n(&padA750GpuIrqFenceClosedStreak, 0u, __ATOMIC_RELAXED);
+        } else if (fenceCtrl && __atomic_add_fetch(&padA750GpuIrqFenceClosedStreak, 1u, __ATOMIC_RELAXED) > 64u) {
+            __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
+            unmaskOk = false;
+        }
+        native_adreno_gpu_interrupt(1u << 20);
+        if (__atomic_load_n(&padGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&padGpuIdleWakeGeneration, 1u, __ATOMIC_RELEASE);
+            thread_wakeup(event_t(&padGpuIdleEvent));
+        }
+    }
+    if (unmaskOk &&
+        !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&padA750GpuIrqStormMasked, __ATOMIC_ACQUIRE)) {
+        (void)armcpu_spi_mask(kPadA750GpuSpi, false);
+    }
+}
+
+static void padA750GpuInterrupt(void *cookie)
+{
+    struct IrqInFlightGuard {
+        IrqInFlightGuard() { __atomic_add_fetch(&padA750IrqInFlight, 1u, __ATOMIC_SEQ_CST); }
+        ~IrqInFlightGuard() { __atomic_sub_fetch(&padA750IrqInFlight, 1u, __ATOMIC_RELEASE); }
+    } irqGuard;
+    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST)) {
+        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+        return;
+    }
+    const bool heldKeepalive = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0;
+    if (heldKeepalive) {
+        // Hold GMU keepalive and wait for AHB fence open (matching Linux a6xx_irq)
+        // so GX cannot collapse between SPI assertion and RBBM_INT_0_STATUS/CLEAR.
+        padA750KeepaliveSet(true);
+        uint32_t fenceCtrl = 1u;
+        bool collapsedDeasserted = false;
+        // Cap hard-IRQ spin at 64 us; exit immediately if GX already collapsed and
+        // deasserted GMU_RBBM_INT_UNMASKED_STATUS in the CX always-on domain.
+        for (unsigned poll = 0; poll < 64u; ++poll) {
+            if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+                padA750KeepaliveSet(false);
+                (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+                return;
+            }
+            if (!padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl) && !fenceCtrl)
+                break;
+            if (poll >= 4u) {
+                uint32_t pwrClk = 0u, unmasked = 0u;
+                const bool pwrOk = !padReadA750GmuCoreReg(kPadGmuRegGfxPwrClkStatus, pwrClk);
+                const bool umOk = !padReadA750GmuCoreReg(kPadGmuRegRbbmIntUnmasked, unmasked);
+                if (pad_a750::isIfpcCollapsedAndDeasserted(pwrOk, pwrClk, umOk, unmasked, PAD_CP_A750_GPU_IRQ_MASK)) {
+                    collapsedDeasserted = true;
+                    break;
+                }
+            }
+            IODelay(1);
+        }
+        if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+            padA750KeepaliveSet(false);
+            (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+            return;
+        }
+        if (fenceCtrl) {
+            padA750KeepaliveSet(false);
+            __atomic_add_fetch(&padA750GpuIrqFenceClosed, 1u, __ATOMIC_RELAXED);
+            // Deliver completed fence notification immediately with zero deferred latency.
+            native_adreno_gpu_interrupt(1u << 20);
+            if (__atomic_load_n(&padGpuIdleWaiters, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&padGpuIdleWakeGeneration, 1u, __ATOMIC_RELEASE);
+                thread_wakeup(event_t(&padGpuIdleEvent));
+            }
+            if (!collapsedDeasserted) {
+                uint32_t pwrClk = 0u, unmasked = 0u;
+                const bool pwrOk = !padReadA750GmuCoreReg(kPadGmuRegGfxPwrClkStatus, pwrClk);
+                const bool umOk = !padReadA750GmuCoreReg(kPadGmuRegRbbmIntUnmasked, unmasked);
+                collapsedDeasserted = pad_a750::isIfpcCollapsedAndDeasserted(
+                    pwrOk, pwrClk, umOk, unmasked, PAD_CP_A750_GPU_IRQ_MASK);
+            }
+            if (collapsedDeasserted) {
+                __atomic_store_n(&padA750GpuIrqFenceClosedStreak, 0u, __ATOMIC_RELAXED);
+                return;
+            }
+            if (padA750GpuIrqCall && !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&padA750GpuIrqCookie, cookie, __ATOMIC_RELEASE);
+                (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+                thread_call_enter(padA750GpuIrqCall);
+                return;
+            }
+            if (__atomic_add_fetch(&padA750GpuIrqFenceClosedStreak, 1u, __ATOMIC_RELAXED) > 64u) {
+                __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
+                (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+                return;
+            }
+            return;
+        }
+        __atomic_store_n(&padA750GpuIrqFenceClosedStreak, 0u, __ATOMIC_RELAXED);
+    }
+    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+        if (heldKeepalive) padA750KeepaliveSet(false);
+        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+        return;
+    }
+    (void)padA750ProcessGpuIrq(cookie, heldKeepalive);
 }
 
 static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t completed)
@@ -311,12 +438,19 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
     }
     __atomic_store_n(&padA750ResetInProgress, 1u, __ATOMIC_SEQ_CST);
     (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+    for (unsigned wait = 0; wait < 500u && __atomic_load_n(&padA750IrqInFlight, __ATOMIC_ACQUIRE) != 0u; ++wait) {
+        IODelay(100);
+    }
+    if (padA750GpuIrqCall) thread_call_cancel_wait(padA750GpuIrqCall);
     for (unsigned wait = 0; wait < 500u && __atomic_load_n(&padA750DcvsInGx, __ATOMIC_ACQUIRE) != 0u; ++wait) {
         IODelay(100);
     }
 
     auto finishReset = [&](IOReturn rc) {
         if (rc == kIOReturnSuccess) {
+            __atomic_store_n(&padA750GpuIrqEmptyStreak, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&padA750GpuIrqFenceClosedStreak, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&padA750GpuIrqStormMasked, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&padA750ResetInProgress, 0u, __ATOMIC_RELEASE);
             (void)armcpu_spi_mask(kPadA750GpuSpi, false);
         } else {
@@ -329,6 +463,14 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
         return rc;
     };
 
+    const uint32_t irqStillInFlight = __atomic_load_n(&padA750IrqInFlight, __ATOMIC_ACQUIRE);
+    const uint32_t dcvsStillInGx = __atomic_load_n(&padA750DcvsInGx, __ATOMIC_ACQUIRE);
+    if (irqStillInFlight != 0u || dcvsStillInGx != 0u) {
+        IOLog("OPD2404 A750: reset drain timeout (irq_in_flight=%u dcvs_in_gx=%u completed=%u), aborting soft reset\n",
+              irqStillInFlight, dcvsStillInGx, completed);
+        return finishReset(kIOReturnTimeout);
+    }
+
     const bool hadIfpc = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0;
     if (hadIfpc) {
         if (!padA750OobGpuSet())
@@ -337,6 +479,7 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
         // under GMU while HFI_FEATURE_IFPC is active desynchronizes GMU's IFPC state machine,
         // causing GMU to lock AHB_FENCE_CTRL closed on the next collapse. Keeping OOB_GPU
         // held after crash recovery guarantees safe post-hang operation without wedging GMU.
+        __atomic_store_n(&padA750ResetOobHeld, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&padA750IfpcActive, 0u, __ATOMIC_RELEASE);
     } else if (!padA750GxAwakeRaw()) {
         return finishReset(kIOReturnNotReady);
@@ -466,6 +609,10 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     if (!padA750PreemptCall) {
         padA750PreemptCall = thread_call_allocate_with_priority(
             padA750FinishPreemption, nullptr, THREAD_CALL_PRIORITY_HIGH);
+    }
+    if (!padA750GpuIrqCall) {
+        padA750GpuIrqCall = thread_call_allocate_with_priority(
+            padA750FinishDeferredIrq, nullptr, THREAD_CALL_PRIORITY_HIGH);
     }
     stage = 3;
     if (const auto status = padA750Submit.attach(vm, &padA750CpRing))

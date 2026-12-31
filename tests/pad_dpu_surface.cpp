@@ -82,5 +82,23 @@ int main() {
         assert(check()==NoProof);
         assert(checkSurfacePages(s,nullptr,[](uint64_t){return Disjoint;})==NoProof);
     }
+    // Bounded trylock retry helper (PadDpuFence.inc contention fix).
+    {
+        unsigned tries = 0, delays = 0;
+        assert(tryAcquireBounded([&]() { return ++tries == 1u; }, [&](unsigned) { ++delays; }));
+        assert(tries == 1u && delays == 0u);
+        tries = 0; delays = 0;
+        assert(tryAcquireBounded([&]() { return ++tries == 5u; }, [&](unsigned us) { assert(us == 2u); ++delays; }));
+        assert(tries == 5u && delays == 4u);
+        tries = 0; delays = 0;
+        assert(!tryAcquireBounded([&]() { ++tries; return false; }, [&](unsigned us) { assert(us == 2u); ++delays; }));
+        assert(tries == 8u && delays == 7u);
+        tries = 0; delays = 0;
+        assert(!tryAcquireBounded([&]() { ++tries; return false; }, [&](unsigned) { ++delays; }, 0u, 2u));
+        assert(tries == 0u && delays == 0u);
+        tries = 0; delays = 0;
+        assert(tryAcquireBounded([&]() { return ++tries == 3u; }, [&](unsigned) { ++delays; }, 4u, 0u));
+        assert(tries == 3u && delays == 0u);
+    }
     puts("DPU alias scope: unrelated, interior, different extent, unmapped and malformed slot OK");
 }

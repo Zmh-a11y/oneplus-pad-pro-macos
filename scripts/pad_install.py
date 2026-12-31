@@ -3,9 +3,12 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager, suppress
+import errno
 import getpass
 import hashlib
+import http.client
 import inspect
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -394,11 +397,25 @@ def _host_device_lock_dir(serial: str, cache_dir: Path | None = None) -> Path:
 def host_device_lock(serial: str, *, cache_dir: Path | None = None):
     """按设备序列号绑定主机并发互斥文件锁，防止同一平板被多终端并发刷写。"""
     lock_dir = _host_device_lock_dir(serial, cache_dir)
+    cm = work_lock(lock_dir)
     try:
-        with work_lock(lock_dir):
-            yield lock_dir
+        cm.__enter__()
     except OSError as exc:
-        raise RuntimeError(f"设备 {serial} 已有正在运行的主机安装或恢复任务，请勿并发操作") from exc
+        lock_busy = (
+            exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN))
+            or getattr(exc, "winerror", None) in (32, 33)
+        )
+        if lock_busy:
+            raise RuntimeError(f"设备 {serial} 已有正在运行的主机安装或恢复任务，请勿并发操作") from exc
+        raise RuntimeError(f"无法创建或访问设备 {serial} 的主机锁文件 ({lock_dir}): {exc}") from exc
+    exc_info = (None, None, None)
+    try:
+        yield lock_dir
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        cm.__exit__(*exc_info)
 
 
 def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[str, tuple[int, bytes]]:
@@ -427,14 +444,14 @@ def _fetch_upstream_wcn7850(cache_dir: Path, proxy: str | None = None) -> dict[s
                             part.replace(local)
                             last_exc = None
                             break
-                        except (OSError, ValueError) as exc:
+                        except (OSError, ValueError, http.client.HTTPException) as exc:
                             last_exc = exc
                             with suppress(OSError):
                                 part.unlink()
                     if last_exc is not None:
                         raise last_exc
             staged["opt/caihong/upstream-ath12k/" + staged_name] = (0o644, local.read_bytes())
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         print(f"提示：未能缓存上游 WCN7850 无线固件（{exc}），将回退使用平板原厂固件", file=sys.stderr)
         return {}
     return staged
@@ -467,6 +484,8 @@ def _bootstrap_options(sub):
     mode = sub.add_mutually_exclusive_group()
     mode.add_argument("--keep-android-data", action="store_true", help="保留 Android 数据（安装默认）")
     mode.add_argument("--erase-userdata", action="store_true", help="清空 Android 数据")
+    sub.add_argument("--pure-macos", action="store_true",
+                     help="首次安装时启用纯 macOS 单系统空间最大化布局（清空原厂 Android 数据，仅保留最小 4 GiB 占位）")
     sub.add_argument("--allow-mismatched-baseline", action="store_true",
                      help="仅用于 restore：在已确认底包兼容时放行基线不匹配恢复")
     init_boot_mode = sub.add_mutually_exclusive_group()
@@ -476,6 +495,10 @@ def _bootstrap_options(sub):
                                 help="恢复单系统时严格校验 init_boot 哈希一致（拒绝已被 Root 改写的 init_boot）")
     sub.add_argument("--dry-run", action="store_true", help="只读预览")
     sub.add_argument("--yes", action="store_true", help="预览后直接执行")
+    sub.add_argument("--public-key", action="append", type=Path, dest="public_keys",
+                     help="受信 Ed25519 公钥 PEM 路径（可重复指定，指定后主机和平板均强制验签）")
+    sub.add_argument("--require-signature", action="store_true",
+                     help="强制要求并校验发布清单 Ed25519 签名")
 
 
 def _tool(name, runner, serial, *args, timeout=15, check=True):
@@ -486,31 +509,41 @@ def _tool(name, runner, serial, *args, timeout=15, check=True):
     return "\n".join(s for s in (result.stdout, result.stderr) if s).strip()
 
 
-def _lookup_cached_device_identity(serial: str) -> tuple[str | None, str | None]:
+def _lookup_cached_device_identity(
+    serial: str,
+    cache_dir: Path | None = None,
+) -> tuple[str | None, str | None]:
     """在纯 Fastboot 模式下（一加原厂 ABL product 仅返回 pineapple），从本机同序列号历史备份记录恢复已核实的零售型号与项目号。"""
     if not serial:
         return None, None
-    rec_root = ROOT / ".cache/pad-installer/recovery"
-    if not rec_root.is_dir():
-        return None, None
-    candidates = sorted(
-        rec_root.glob("*/transaction.json"),
-        key=lambda p: p.stat().st_mtime if p.is_file() else 0,
-        reverse=True,
-    )
-    for tx_file in candidates:
-        with suppress(OSError, ValueError, TypeError):
-            rec = json.loads(tx_file.read_text(encoding="utf-8"))
-            if not isinstance(rec, dict) or rec.get("serial") != serial:
-                continue
-            mdl = rec.get("model")
-            prj = baseline.normalize_project_id(rec.get("project_id"))
-            if mdl in layout.CFG["supported_models"]:
-                return mdl, (prj if prj in layout.CFG["supported_project_ids"] else None)
+    roots: list[Path] = []
+    if cache_dir is not None:
+        roots.append(Path(cache_dir).expanduser() / "recovery")
+    roots.append(ROOT / ".cache/pad-installer/recovery")
+    seen_roots: set[Path] = set()
+    for rec_root in roots:
+        resolved = rec_root.resolve()
+        if resolved in seen_roots or not rec_root.is_dir():
+            continue
+        seen_roots.add(resolved)
+        candidates = sorted(
+            rec_root.glob("*/transaction.json"),
+            key=lambda p: p.stat().st_mtime if p.is_file() else 0,
+            reverse=True,
+        )
+        for tx_file in candidates:
+            with suppress(OSError, ValueError, TypeError):
+                rec = json.loads(tx_file.read_text(encoding="utf-8"))
+                if not isinstance(rec, dict) or rec.get("serial") != serial:
+                    continue
+                mdl = rec.get("model")
+                prj = baseline.normalize_project_id(rec.get("project_id"))
+                if mdl in layout.CFG["supported_models"]:
+                    return mdl, (prj if prj in layout.CFG["supported_project_ids"] else None)
     return None, None
 
 
-def _fastboot_info(serial, runner, model=None):
+def _fastboot_info(serial, runner, model=None, *, cache_dir: Path | None = None):
     def variable(name):
         text = _tool("fastboot", runner, serial, "getvar", name)
         value = re.search(rf"(?m)\b{re.escape(name)}:\s*(\S+)", text)
@@ -535,7 +568,7 @@ def _fastboot_info(serial, runner, model=None):
         raise ValueError("引导加载程序报告的机型与预检不一致")
     resolved_model = model or (product if product in layout.CFG["supported_models"] else "")
     if not resolved_model and runner is subprocess.run:
-        cached_model, cached_prj = _lookup_cached_device_identity(serial)
+        cached_model, cached_prj = _lookup_cached_device_identity(serial, cache_dir=cache_dir)
         if cached_model:
             resolved_model = cached_model
             if not fb_prj and cached_prj:
@@ -550,6 +583,58 @@ def _fastboot_info(serial, runner, model=None):
     if fb_prj:
         out["project_id"] = fb_prj
     return out
+
+
+def _load_validated_public_key_pems(public_keys, *, require_signature: bool = False) -> list[str] | None:
+    if require_signature and not public_keys:
+        raise prebuilt.ComplianceError(
+            "启用 --require-signature 强制验签时必须同时通过 --public-key 提供受信 Ed25519 公钥"
+        )
+    if not public_keys:
+        return None
+    pems: list[str] = []
+    for item in public_keys:
+        raw = prebuilt._load_pem_bytes(item)
+        if prebuilt._ed25519_extract_raw_public_key(raw) is None:
+            raise prebuilt.ComplianceError(f"无效的 Ed25519 公钥 PEM: {item}")
+        pems.append(raw.decode("utf-8"))
+    return pems
+
+
+def _bootstrap_signature_options(args) -> dict:
+    keys = getattr(args, "public_keys", None) or None
+    required = bool(keys or getattr(args, "require_signature", False))
+    return dict(public_keys=_load_validated_public_key_pems(keys, require_signature=required),
+                require_signature=required)
+
+
+def _verify_signed_installer_img(image: Path, *, public_keys, expected_version: str | None = None) -> None:
+    if not public_keys:
+        raise prebuilt.ComplianceError("启用 --require-signature 强制验签时必须提供受信 Ed25519 公钥")
+    img = Path(image)
+    if img.is_symlink() or not img.is_file() or img.name != prebuilt.INSTALLER_NAME:
+        raise prebuilt.ComplianceError(
+            "启用 --require-signature 强制验签时禁止使用未绑定已签名发布清单的独立 --installer-img"
+        )
+    parent = img.parent
+    sums_path = parent / prebuilt.SUMS_NAME
+    manifest_path = parent / prebuilt.MANIFEST_NAME
+    sig_path = parent / prebuilt.SIGNATURE_NAME
+    for req in (sums_path, manifest_path, sig_path):
+        if req.is_symlink() or not req.is_file():
+            raise prebuilt.ComplianceError(
+                "启用 --require-signature 强制验签时禁止使用未绑定已签名发布清单的独立 --installer-img"
+            )
+    sums = prebuilt._parse_sums(sums_path.read_bytes())
+    manifest, assets = prebuilt._checked_manifest(manifest_path, sums)
+    prebuilt.verify_manifest_signature(manifest_path.read_bytes(), sig_path.read_bytes(), public_keys)
+    if prebuilt.INSTALLER_NAME not in assets:
+        raise prebuilt.ComplianceError("已签名发布清单未包含 installer.img 记录")
+    if expected_version is not None and manifest["version"] != expected_version:
+        raise prebuilt.ComplianceError("签名发布清单版本与指定版本不一致")
+    entry = assets[prebuilt.INSTALLER_NAME]
+    if img.stat().st_size != entry["size"] or file_sha256(img) != sums[prebuilt.INSTALLER_NAME]:
+        raise prebuilt.ComplianceError("本地 --installer-img 与已签名发布清单摘要不符")
 
 
 def _check_device(info, *, action=None):
@@ -568,7 +653,10 @@ def _check_device(info, *, action=None):
         raise ValueError("未识别到有效的活动槽位（需要 A 槽或 B 槽）")
     # The tablet rechecks the disk layout, backup and OTA state before unlocking.
     reason = info.get("ota_unknown_reason")
-    defer = (reason == "root_unavailable" or (action == "restore" and reason == "metadata_blank"))
+    defer = (
+        reason == "root_unavailable"
+        or (action in ("restore", "upgrade", "reinstall") and reason == "metadata_blank")
+    )
     if info.get("ota_snapshot_unknown") and not defer:
         raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
     if info.get("ota_snapshot_pending"):
@@ -595,6 +683,7 @@ def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
     if len(ports) != 1:
         return None
     rebooted_serial = None
+    reboot_mode = "normal"
     try:
         with usb_transport.open_tablet_transport("serial", port=ports[0], serial=explicit_serial, timeout=8) as ch:
             if ch.command("ping") != "pong":
@@ -603,10 +692,53 @@ def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
             live_ser = str(live.get("serial") or "").strip()
             if explicit_serial and live_ser and live_ser != explicit_serial:
                 return None
-            ch.command("lock-disk")
-            ch.command("reboot normal")
+            lock_resp_raw = ch.command("lock-disk")
+            lock_status = {}
+            with suppress(ValueError, TypeError):
+                parsed = json.loads(lock_resp_raw)
+                if isinstance(parsed, dict):
+                    lock_status = parsed
+            fastboot_allowed = bool(
+                lock_status.get("fastboot_recovery_allowed")
+                or (not lock_status and live.get("fastboot_recovery_allowed"))
+            )
+            if fastboot_allowed:
+                ch.command("reboot fastboot")
+                reboot_mode = "fastboot"
+            else:
+                try:
+                    ch.command("reboot normal")
+                    reboot_mode = "normal"
+                except RuntimeError:
+                    if live.get("fastboot_recovery_allowed"):
+                        ch.command("reboot fastboot")
+                        reboot_mode = "fastboot"
+                    else:
+                        raise
             rebooted_serial = explicit_serial or live_ser or None
     except Exception:
+        return None
+    if reboot_mode == "fastboot":
+        _log("检测到平板当前处于仅允许 Fastboot 恢复的内存安装状态，已自动通知平板安全重启至 Fastboot...")
+        deadline = time.monotonic() + 45.0
+        with _ActivityHeartbeat("正在等待平板重启进入 Fastboot 模式"):
+            while time.monotonic() < deadline:
+                for tool, states in (("fastboot", ("fastboot",)), ("adb", ("device", "recovery"))):
+                    try:
+                        res = subprocess.run(
+                            [tool, "devices"], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=8, check=False,
+                        )
+                    except OSError:
+                        continue
+                    for line in (res.stdout or "").splitlines():
+                        fields = line.split()
+                        if (len(fields) >= 2 and fields[1] in states
+                                and ":" not in fields[0]
+                                and (not rebooted_serial or fields[0] == rebooted_serial)):
+                            _log(f"  -> 平板已上线（{fields[1]}，序列号 {fields[0]}）。")
+                            return fields[0]
+                time.sleep(1.5)
         return None
     _log("检测到平板当前仍停留在上一轮内存安装环境中，已通过 USB 自动通知平板安全重启回到 Android...")
     _log("正在等待平板开机上线（约需 25~45 秒；开机进入桌面后请解锁屏幕）...")
@@ -676,7 +808,7 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
     try:
         mode = query("get-state")
     except (OSError, subprocess.SubprocessError):
-        return _check_device(_fastboot_info(serial, fastboot))
+        return _check_device(_fastboot_info(serial, fastboot, cache_dir=getattr(args, "cache_dir", None)))
     if mode not in ("device", "recovery"):
         raise ValueError("请允许 USB 调试或进入引导加载程序")
     props = dict(re.findall(r"(?m)^\[([^]]+)\]: \[([^\r\n]*)\]", query("shell", "getprop")))
@@ -727,6 +859,11 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
 def plan_bootstrap(args, info):
     _check_device(info, action=args.action)
     wizard = args.mode == "tablet-wizard"
+    if wizard and (getattr(args, "require_signature", False) or getattr(args, "public_keys", None)):
+        raise ValueError(
+            "平板触控向导模式（tablet-wizard）无法继承主机公钥配置，请改用 host-usb 或 tablet-wifi 模式执行签名校验"
+        )
+    signature = _bootstrap_signature_options(args)
     if args.action not in tablet_setup.ACTIONS:
         raise ValueError("未知操作")
     if args.action in ("install", "reinstall") and not wizard:
@@ -752,7 +889,15 @@ def plan_bootstrap(args, info):
     if ((getattr(args, "strict_init_boot", False) or getattr(args, "allow_modified_init_boot", False))
             and args.action != "restore"):
         raise ValueError("--strict-init-boot / --allow-modified-init-boot 仅支持 restore 恢复单系统操作")
-    erase = args.action == "restore" or args.erase_userdata
+    pure_macos = bool(getattr(args, "pure_macos", False))
+    if pure_macos:
+        if args.action != "install":
+            raise ValueError("--pure-macos 仅适用于首次安装（--action install）")
+        if args.keep_android_data:
+            raise ValueError("--pure-macos 需要清空原厂 Android 数据，不能与 --keep-android-data 同时使用")
+        if args.android_gib is not None or args.data_gib is not None:
+            raise ValueError("--pure-macos 不能与 --android-gib 或 --data-gib 同时指定")
+    erase = args.action == "restore" or args.erase_userdata or pure_macos
     if args.android_gib is not None and (args.action != "install" or
                                          args.android_gib < layout.CFG["min_android_gib"]):
         raise ValueError("首次安装的 Android 数据分区至少需要 24 GiB")
@@ -772,11 +917,13 @@ def plan_bootstrap(args, info):
     release = cache / "release"
     image = args.installer_img or release / prebuilt.INSTALLER_NAME
     if args.installer_img:
+        if signature["require_signature"]:
+            _verify_signed_installer_img(image, public_keys=signature["public_keys"], expected_version=version)
         inspect_installer_img(image, action=args.action)
     steps = ["校验本地安装镜像" if args.installer_img else "下载或校验缓存中的安装镜像"]
     plan = dict(info=info, cache=cache, release=release, image=image, version=version, wifi=wifi,
                 steps=steps, keep_android_data=not erase, erase_userdata=erase,
-                android_gib=args.android_gib, data_gib=args.data_gib)
+                pure_macos=pure_macos, android_gib=args.android_gib, data_gib=args.data_gib)
     if not wizard and not wifi and args.action != "restore":
         steps.append("在电脑缓存并校验发布包和所需的 IPSW 组件")
     if info["mode"] == "device" and args.action == "install" and not erase:
@@ -797,7 +944,9 @@ def plan_bootstrap(args, info):
     else:
         steps.append("平板下载并校验发布包" if wifi else "通过 USB 传输并校验发布包")
         if args.action == "install":
-            if erase:
+            if pure_macos:
+                steps.append("启用纯 macOS 单系统空间最大化布局（清空 Android 数据并保留最小 4 GiB 占位），使用 unixnu-data 暂存安装文件")
+            elif erase:
                 steps.append("清空 Android 数据，使用 unixnu-data 暂存安装文件")
             else:
                 steps.append("保留 Android 数据，复核预缩容结果或离线缩小 F2FS 后使用 unixnu-data 暂存安装文件")
@@ -817,6 +966,7 @@ def plan_bootstrap(args, info):
 def _cache_inputs(args, plan):
     release = plan["release"]
     cache_release = args.mode == "host-usb" and args.action != "restore"
+    signature = plan.get("signature_options") or _bootstrap_signature_options(args)
     uploads = []
     if cache_release or not args.installer_img:
         _log(f"[1/6] 正在获取并校验板级预编译发布包 (v{plan['version']})...")
@@ -838,7 +988,7 @@ def _cache_inputs(args, plan):
             manifest = prebuilt.download_release(
                 release, version=plan["version"], release_base=args.release_base,
                 assets=None if cache_release else [prebuilt.INSTALLER_NAME], proxy=args.proxy,
-                progress_cb=_on_release_progress)
+                progress_cb=_on_release_progress, **signature)
         finally:
             for prev in active_bars.values():
                 prev.clear_inline()
@@ -851,8 +1001,10 @@ def _cache_inputs(args, plan):
             raise ValueError("发布包缺少启动、内核或用户组件")
         if cache_release:
             _log("  -> 正在审计发布包签名清单与内核组件完整性...")
-            prebuilt.verify_release_dir(release, audit=True)
+            prebuilt.verify_release_dir(release, audit=True, **signature)
             names = [prebuilt.SUMS_NAME, prebuilt.MANIFEST_NAME]
+            if signature["require_signature"] or (release / prebuilt.SIGNATURE_NAME).is_file():
+                names.append(prebuilt.SIGNATURE_NAME)
             names += [item["filename"] for item in manifest["archives"].values()]
             if "installer" in manifest:
                 names.append(prebuilt.INSTALLER_NAME)
@@ -866,6 +1018,8 @@ def _cache_inputs(args, plan):
         raise ValueError(f"安装镜像内置版本 {embedded!r} 与所选版本 {plan['version']!r} 不一致")
     digest = _file_sha256_with_progress(image, f"校验 {image.name}")
     if args.installer_img:
+        if signature["require_signature"]:
+            _verify_signed_installer_img(image, public_keys=signature["public_keys"], expected_version=plan["version"])
         sidecar = image.with_name(image.name + ".sha256")
         sums = image.parent / prebuilt.SUMS_NAME
         if sidecar.is_file():
@@ -1279,7 +1433,9 @@ def _print_install_partition_summary(args, plan: dict, budget: dict | None) -> N
 
     planned_gpt = None
     if budget is not None:
-        if plan["android_gib"] is not None or plan["data_gib"] is not None:
+        if plan.get("pure_macos"):
+            planned_gpt = tablet_setup.plan_install_layout(budget["table"], pure_macos=True)
+        elif plan["android_gib"] is not None or plan["data_gib"] is not None:
             planned_gpt = tablet_setup.plan_install_layout(
                 budget["table"], data_gib=plan["data_gib"], android_gib=plan["android_gib"]
             )
@@ -1301,7 +1457,9 @@ def _print_install_partition_summary(args, plan: dict, budget: dict | None) -> N
 
     if planned_gpt is not None:
         bd = _format_gpt_breakdown(planned_gpt)
-        if plan["android_gib"] is not None:
+        if plan.get("pure_macos"):
+            title = f"纯 macOS 单系统空间最大化布局（保留最小 {layout.MIN_PURE_MACOS_ANDROID_GIB} GiB Android 占位，{data_policy_note}）"
+        elif plan["android_gib"] is not None:
             title = f"自定义容量（指定 Android 数据区 {plan['android_gib']} GiB，{data_policy_note}{used_suffix}）"
         elif plan["data_gib"] is not None:
             title = f"自定义容量（指定 macOS Data 数据区 {plan['data_gib']} GiB，{data_policy_note}{used_suffix}）"
@@ -1314,6 +1472,12 @@ def _print_install_partition_summary(args, plan: dict, budget: dict | None) -> N
             f"（{_fmt_bytes(bd['boot_bytes'])} 引导 + {_fmt_bytes(bd['nvram_bytes'])} 守卫 + {_fmt_bytes(bd['root_bytes'])} 系统根）"
         )
         print(f"  - macOS 用户数据分区 (unixnu-data) {_fmt_bytes(bd['macos_data_bytes'])}")
+        return
+
+    if plan.get("pure_macos"):
+        print(
+            f"分区方案  纯 macOS 单系统空间最大化布局（清空原有 Android 数据，仅保留最小 {layout.MIN_PURE_MACOS_ANDROID_GIB} GiB 占位，其余空间全部分配给 macOS）"
+        )
         return
 
     if plan["android_gib"] is not None:
@@ -1865,10 +2029,12 @@ def prepare_encrypted_userdata_online(info, args, plan, *, adb=subprocess.run) -
         _log("  -> 正在检查当前槽引导结构并核对发布包根策略...")
         boot_snapshot = _online_boot_snapshot(slot, root, read)
         release = plan["release"]
+        signature = plan.get("signature_options") or _bootstrap_signature_options(args)
         if args.mode != "host-usb":
-            prebuilt.download_release(release, version=plan["version"],
-                                      release_base=args.release_base, proxy=args.proxy)
-        manifest = prebuilt.verify_release_dir(release, audit=True)
+            prebuilt.download_release(
+                release, version=plan["version"],
+                release_base=args.release_base, proxy=args.proxy, **signature)
+        manifest = prebuilt.verify_release_dir(release, audit=True, **signature)
         if manifest["version"] != plan["version"]:
             raise ValueError("预缩容发布版本不一致")
         with tempfile.TemporaryDirectory() as tmp:
@@ -2110,18 +2276,28 @@ def _maybe_fix_windows_fastboot_guid() -> bool:
         encoding="utf-8",
     )
     _log("  -> 检测到平板 Fastboot 接口在当前 Windows 上尚未绑定接口标识，请在弹出的管理员授权框中点击“是”...")
+    ps_path = str(fix_script).replace('"', '\\"').replace("'", "''")
     elevate_cmd = (
-        f"Start-Process -FilePath 'powershell.exe' -Verb RunAs "
-        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{fix_script}') -Wait"
+        f"$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs "
+        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{ps_path}\"') "
+        f"-PassThru -Wait; "
+        f"if (-not $p) {{ exit 1 }}; exit $p.ExitCode"
     )
-    with suppress(Exception):
-        subprocess.run(
+    try:
+        res = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", elevate_cmd],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=False,
         )
-        time.sleep(2.0)
-        return True
-    return False
+    except Exception as exc:
+        _log(f"  -> Windows USB 驱动提权执行失败：{exc}")
+        return False
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        suffix = f"（{detail}）" if detail else ""
+        _log(f"  -> Windows USB 驱动提权执行失败（退出码 {res.returncode}）{suffix}")
+        return False
+    time.sleep(2.0)
+    return True
 
 
 def _wait_for_fastboot_device(
@@ -2219,7 +2395,7 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
                 _wait_for_fastboot_device(
                     serial, fastboot, adb=adb, expect_bootloader_from_adb=True, info=info
                 )
-            live = _check_device(_fastboot_info(serial, fastboot, info["model"]))
+            live = _check_device(_fastboot_info(serial, fastboot, info["model"], cache_dir=getattr(args, "cache_dir", None)))
         if live["current_slot"] != info["current_slot"]:
             raise ValueError("引导加载程序活动槽位与预检不一致")
         _log(f"  -> Fastboot 核验通过（{live['current_slot'].upper()} 槽），正在发送并启动内存安装镜像 ({_fmt_bytes(image.stat().st_size)})...")
@@ -2242,6 +2418,7 @@ def execute_bootstrap(args, plan=None, *, adb=None, fastboot=None,
     want_size_prompt = (
         args.action == "install"
         and args.mode != "tablet-wizard"
+        and not plan.get("pure_macos")
         and plan["android_gib"] is None
         and plan["data_gib"] is None
         and (getattr(args, "prompt_partition_size", False) or (not args.yes and not args.dry_run))
@@ -2295,14 +2472,14 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
     params = dict(action=args.action, version=plan["version"], serial=serial, confirmed=True,
                   keep_android_data=plan["keep_android_data"], erase_userdata=plan["erase_userdata"],
                   android_gib=plan["android_gib"], data_gib=plan["data_gib"],
+                  online_release_cache=bool(plan["wifi"]),
                   host_utc=int(time.time()))
+    if plan.get("pure_macos"):
+        params["pure_macos"] = True
     if args.action == "restore":
         if getattr(args, "allow_mismatched_baseline", False):
             params["allow_mismatched_baseline"] = True
-        if getattr(args, "strict_init_boot", False):
-            params["allow_modified_init_boot"] = False
-        elif getattr(args, "allow_modified_init_boot", False):
-            params["allow_modified_init_boot"] = True
+        params["allow_modified_init_boot"] = not bool(getattr(args, "strict_init_boot", False))
     if args.action in ("install", "reinstall"):
         params.update(account_user=args.account_user, account_password=args.account_password,
                       auto_login=not args.no_auto_login)
@@ -2324,6 +2501,11 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
                       ipsw=args.ipsw, release_base=args.release_base)
         if getattr(args, "wifi_security", None):
             params["wifi_security"] = args.wifi_security
+    # 两端复用同一份已校验的 PEM，避免传输主机路径或在下载期间反复读取公钥。
+    signature = _bootstrap_signature_options(args)
+    plan["signature_options"] = signature
+    if args.mode in ("host-usb", "tablet-wifi") and args.action != "restore" and signature["require_signature"]:
+        params.update(signature)
     digest, uploads = _cache_inputs(args, plan)
     plan["image_digest"] = digest
     if args.mode == "host-usb" and args.action in ("install", "reinstall"):
@@ -2344,6 +2526,7 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
         if info["mode"] != "device" or args.action != "install" or (not plan["keep_android_data"] and not standalone):
             _log("[3/6] 当前模式无需执行 Android 在线预缩容，直接进入内存引导阶段。")
     plan.pop("extra_files", None)
+    plan.pop("signature_options", None)
     plan.pop("root_uploads", None)
     plan.pop("apple_paths", None)
     mode_arg = "pad.host_usb=1" if args.mode == "host-usb" else None
@@ -2398,7 +2581,8 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
         if "current_slot" in live and baseline.normalize_slot(live["current_slot"]) != slot:
             raise ValueError("平板活动槽位与预检不一致")
         if live.get("ota_snapshot_unknown") and not (
-                args.action == "restore" and live.get("ota_unknown_reason") == "metadata_blank"):
+                args.action in ("restore", "upgrade", "reinstall")
+                and live.get("ota_unknown_reason") == "metadata_blank"):
             raise ValueError(baseline.OTA_UNKNOWN_MESSAGE)
         if live.get("ota_snapshot_pending"):
             raise ValueError(baseline.OTA_SNAPSHOT_MESSAGE)
@@ -2539,7 +2723,10 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
                 and not post_info["reboot_blocked"]
             )
             if not safe_to_reboot:
-                _log("  -> 警告：平板当前处于紧急恢复保护态（回滚挂起 / 写盘未完结 / 磁盘只读未确认），已禁止自动重启；请保持供电与 USB 连接，切勿强制重启，先运行 export-undo 或核实分区表状态。")
+                if isinstance(post_info, dict) and post_info.get("fastboot_recovery_allowed") is True:
+                    _log("  -> 提示：安装中止于暂存区阶段（分区表未改动且内置闪存已锁定只读），已阻止直接进入 Android；可安全切回 Fastboot 或重新运行清空重装 / 恢复原厂。")
+                else:
+                    _log("  -> 警告：平板当前处于紧急恢复保护态（回滚挂起 / 写盘未完结 / 磁盘只读未确认），已禁止自动重启；请保持供电与 USB 连接，切勿强制重启，先运行 export-undo 或核实分区表状态。")
             else:
                 auto_rebooted = False
                 reboot_failed = False
@@ -2574,10 +2761,37 @@ def _execute_bootstrap_locked(args, plan, info, serial, slot, *, adb, fastboot, 
     return plan
 
 
+_SSH_COMMON_OPTS = (
+    "-o", "ConnectTimeout=10",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+)
+
+
 def _validate_ssh_target(host: str, user: str, port: int) -> tuple[str, str, int]:
     host_clean = (host or "").strip()
     user_clean = (user or "").strip()
-    if not host_clean or len(host_clean) > 253 or not re.fullmatch(r"[A-Za-z0-9._:\-]+", host_clean) or host_clean.startswith("-"):
+    if not host_clean or len(host_clean) > 253:
+        raise ValueError(f"无效的平板主机名或 IP: {host!r}")
+    if host_clean.startswith("[") or host_clean.endswith("]"):
+        if not (host_clean.startswith("[") and host_clean.endswith("]")):
+            raise ValueError(f"无效的平板主机名或 IP: {host!r}")
+        inner = host_clean[1:-1]
+        if not inner or not re.fullmatch(r"[0-9A-Fa-f:.]+(%[A-Za-z0-9._\-]+)?", inner):
+            raise ValueError(f"无效的平板主机名或 IP: {host!r}")
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ValueError(f"无效的平板主机名或 IP: {host!r}") from exc
+        host_clean = inner
+    elif ":" in host_clean:
+        if not re.fullmatch(r"[0-9A-Fa-f:.]+(%[A-Za-z0-9._\-]+)?", host_clean):
+            raise ValueError(f"无效的平板主机名或 IP: {host!r}")
+        try:
+            ipaddress.IPv6Address(host_clean)
+        except ValueError as exc:
+            raise ValueError(f"无效的平板主机名或 IP: {host!r}") from exc
+    elif not re.fullmatch(r"[A-Za-z0-9._\-]+", host_clean) or host_clean.startswith("-"):
         raise ValueError(f"无效的平板主机名或 IP: {host!r}")
     if not user_clean or len(user_clean) > 64 or not re.fullmatch(r"[A-Za-z0-9._\-]+", user_clean) or user_clean.startswith("-"):
         raise ValueError(f"无效的 SSH 用户名: {user!r}")
@@ -2586,22 +2800,134 @@ def _validate_ssh_target(host: str, user: str, port: int) -> tuple[str, str, int
     return host_clean, user_clean, port
 
 
+def _scp_remote_target(user: str, host: str) -> str:
+    return f"{user}@[{host}]" if ":" in host else f"{user}@{host}"
+
+
+def _cleanup_stale_installer_partials(rel_dir: Path) -> None:
+    """安全清理共享缓存目录中非活跃遗留的 installer.img 断点文件，避免阻断 push-macos 在线发布目录校验。"""
+    if not rel_dir.is_dir():
+        return
+    leftovers = (
+        prebuilt.INSTALLER_NAME + ".partial",
+        prebuilt.INSTALLER_NAME + ".chunks.partial",
+        prebuilt.INSTALLER_NAME + ".partial.chunks.json",
+    )
+    for name in leftovers:
+        cand = rel_dir / name
+        if not cand.exists() and not cand.is_symlink():
+            continue
+        if cand.is_dir() and not cand.is_symlink():
+            continue
+        try:
+            if os.name != "nt" and not cand.is_symlink():
+                import fcntl
+                with cand.open("r+b") as fh:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    cand.unlink(missing_ok=True)
+            else:
+                cand.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _prepare_online_release_dir(rel_dir: Path, stage: Path) -> Path:
+    """若共享缓存目录仍存在其他进程占用的 installer.img 临时文件，构造仅含在线升级资产的洁净硬链接视图。"""
+    _cleanup_stale_installer_partials(rel_dir)
+    leftovers = (
+        prebuilt.INSTALLER_NAME + ".partial",
+        prebuilt.INSTALLER_NAME + ".chunks.partial",
+        prebuilt.INSTALLER_NAME + ".partial.chunks.json",
+    )
+    if not any((rel_dir / name).exists() or (rel_dir / name).is_symlink() for name in leftovers):
+        return rel_dir
+    clean_dir = stage / "online-release"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    wanted = {
+        prebuilt.SUMS_NAME,
+        prebuilt.MANIFEST_NAME,
+        prebuilt.SIGNATURE_NAME,
+        *(prebuilt.ARCHIVE_NAMES[k] for k in ("boot", "kernel", "userland")),
+    }
+    for name in wanted:
+        src = rel_dir / name
+        if src.is_file() and not src.is_symlink():
+            dst = clean_dir / name
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
+    return clean_dir
+
+
 _REMOTE_MOUNT_UNIXNU_SH = r"""
 set -eu
+has_five_payloads() {
+  dir="$1"
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  for f in kernel.macho kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.adt kernel.macho.vroot; do
+    [ -f "$dir/$f" ] && [ ! -L "$dir/$f" ] && [ -s "$dir/$f" ] || return 1
+  done
+  return 0
+}
+
+resolve_slot_layout() {
+  slot="$1"
+  [ -d "$slot" ] && [ ! -L "$slot" ] || return 1
+  wants_flat=0
+  if [ -f "$slot/unixnu.toml" ] && [ ! -L "$slot/unixnu.toml" ]; then
+    if grep -Eq '^[[:space:]]*path[[:space:]]*=[[:space:]]*"(\./|/)*kernel\.macho"[[:space:]]*(#.*)?$' "$slot/unixnu.toml"; then
+      wants_flat=1
+    fi
+  fi
+  if [ "$wants_flat" = "1" ] && has_five_payloads "$slot"; then
+    printf '.\n'
+    return 0
+  fi
+  if has_five_payloads "$slot/Payloads"; then
+    printf 'Payloads\n'
+    return 0
+  fi
+  if has_five_payloads "$slot"; then
+    printf '.\n'
+    return 0
+  fi
+  return 1
+}
+
 find_boot_dev() {
-  for dev in $(/usr/sbin/diskutil list | awk '/DOS_FAT_32|UNIXNUPAD|unixnu-boot|EFI/ {print $NF}'); do
+  candidates=""
+  for dev in $(/usr/sbin/diskutil list | awk '/UNIXNUPAD|unixnu-boot|unixnu_boot|OPD2404 Boot/ {print $NF}'); do
+    case "$dev" in disk[0-9]*) candidates="$candidates $dev" ;; esac
+  done
+  for dev in $(/usr/sbin/diskutil list | awk '/DOS_FAT_32|Windows_FAT_32|MS-DOS|EFI/ {print $NF}'); do
+    case "$dev" in disk[0-9]*) candidates="$candidates $dev" ;; esac
+  done
+  for dev in $(/usr/sbin/diskutil list | awk '/^\/dev\/disk[0-9]+/ {sub(/^\/dev\//, "", $1); print $1}'); do
+    info_txt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null || true)
+    if printf '%s\n' "$info_txt" | grep -Eiq 'UNIXNUPAD|unixnu-boot|unixnu_boot|OPD2404 Boot|DOS_FAT_32|Windows_FAT_32|MS-DOS|FAT32|msdos|EFI'; then
+      candidates="$candidates $dev"
+    fi
+  done
+
+  seen=" "
+  for dev in $candidates; do
     case "$dev" in
-      disk*)
-        mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point:/ {print $2}')
+      disk[0-9]*)
+        case "$seen" in *" $dev "*) continue ;; esac
+        seen="$seen$dev "
+        mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | sed -n 's/^[[:space:]]*Mount Point:[[:space:]]*//p' | head -n 1)
         mounted_here=0
         if [ -z "$mnt" ]; then
           /usr/sbin/diskutil mount "$dev" >/dev/null 2>&1 || continue
           mounted_here=1
-          mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | awk -F': *' '/Mount Point:/ {print $2}')
+          mnt=$(/usr/sbin/diskutil info "$dev" 2>/dev/null | sed -n 's/^[[:space:]]*Mount Point:[[:space:]]*//p' | head -n 1)
         fi
-        if [ -n "$mnt" ] && [ -f "$mnt/EFI/UniXNU/Payloads/kernel.macho.adt" ]; then
-          printf '%s\t%s\t%s\n' "$dev" "$mnt" "$mounted_here"
-          return 0
+        if [ -n "$mnt" ] && [ ! -L "$mnt/EFI" ] && [ ! -L "$mnt/EFI/UniXNU" ]; then
+          if pl_rel=$(resolve_slot_layout "$mnt/EFI/UniXNU"); then
+            printf '%s\t%s\t%s\t%s\n' "$dev" "$mnt" "$mounted_here" "$pl_rel"
+            return 0
+          fi
         fi
         if [ "$mounted_here" = "1" ]; then
           /usr/sbin/diskutil unmount "$dev" >/dev/null 2>&1 || true
@@ -2614,7 +2940,7 @@ find_boot_dev() {
 """
 
 
-def execute_push_macos(args) -> dict:
+def execute_push_macos(args, *, confirm=input) -> dict:
     """电脑端直推运行中的平板 macOS 升级（通过 SSH/SCP，零平板 Python 依赖，免退回 Android）。"""
     import shlex
     from installer import macos_online_update
@@ -2622,21 +2948,39 @@ def execute_push_macos(args) -> dict:
     host_clean, user_clean, port = _validate_ssh_target(args.host, args.user, args.port)
     cache_root = Path(args.cache_dir).expanduser().resolve()
     payload_dir = Path(args.payload_dir).expanduser().resolve() if getattr(args, "payload_dir", None) else None
+    pub_keys = getattr(args, "public_keys", None) or None
+    req_sig = bool(getattr(args, "require_signature", False))
+    if req_sig or pub_keys:
+        _load_validated_public_key_pems(pub_keys, require_signature=req_sig)
+    if payload_dir is not None and req_sig:
+        raise prebuilt.ComplianceError(
+            "启用 --require-signature 强制验签时禁止使用未绑定已签名发布清单的裸 --payload-dir，"
+            "请改用带签名清单的 --release-dir 或远端版本下载"
+        )
 
     if payload_dir is not None:
         version = "local-payload"
         rel_dir = payload_dir
-    else:
-        version = (
-            prebuilt._version(args.version)
-            if args.version
-            else (
-                prebuilt.verify_release_dir(Path(args.release_dir), audit=False)["version"]
-                if args.release_dir
-                else prebuilt._version(None)
-            )
+    elif args.release_dir:
+        rel_dir = Path(args.release_dir).expanduser().resolve()
+        local_manifest = prebuilt.verify_release_dir(
+            rel_dir,
+            audit=False,
+            public_keys=pub_keys,
+            require_signature=req_sig,
+            online_update=True,
         )
-        rel_dir = Path(args.release_dir).expanduser().resolve() if args.release_dir else (cache_root / f"v{version}" / "release")
+        local_ver = local_manifest["version"]
+        if args.version:
+            want_ver = prebuilt._version(args.version)
+            if local_ver != want_ver:
+                raise ValueError(f"本地发布目录版本 ({local_ver}) 与指定的 --version ({want_ver}) 不一致")
+            version = want_ver
+        else:
+            version = local_ver
+    else:
+        version = prebuilt._version(args.version) if args.version else prebuilt._version(None)
+        rel_dir = cache_root / f"v{version}" / "release"
 
     plan = {
         "host": host_clean,
@@ -2648,15 +2992,27 @@ def execute_push_macos(args) -> dict:
         "reboot": bool(args.reboot),
         "dry_run": bool(args.dry_run),
     }
+    display_host = f"[{host_clean}]" if ":" in host_clean else host_clean
+    prefix = "[预览] " if args.dry_run else ""
+    _log(f"{prefix}将向运行中的 macOS（{user_clean}@{display_host}:{port}）直推升级 {version}")
+    if payload_dir is not None:
+        _log(f"  1. 校验本地已组装载荷目录 ({payload_dir})")
+    else:
+        _log("  1. 在电脑端校验或下载 boot / kernel / userland 发布包与明文 KernelCache")
+        _log("  2. 通过 SSH 从平板拉回本机旧 ADT / 固件 / TrustCache / vroot 并在电脑端完成预链接组装")
+    _log("  3. 通过 SCP 上传新版 EFI/UniXNU 载荷并由平板原生 diskutil/shasum 备份 EFI/PREV 后原子替换")
     if args.dry_run:
-        _log(f"[预览] 将向运行中的 macOS（{user_clean}@{host_clean}:{port}）直推升级 {version}")
-        if payload_dir is not None:
-            _log(f"  1. 校验本地已组装载荷目录 ({payload_dir})")
-        else:
-            _log("  1. 在电脑端校验或下载 boot / kernel / userland 发布包与明文 KernelCache")
-            _log("  2. 通过 SSH 从平板拉回本机旧 ADT / 固件 / TrustCache / vroot 并在电脑端完成预链接组装")
-        _log("  3. 通过 SCP 上传新版 EFI/UniXNU 载荷并由平板原生 diskutil/shasum 备份 EFI/PREV 后原子替换")
         return plan
+
+    if not getattr(args, "yes", False):
+        prompt = (
+            f"确认向 {user_clean}@{display_host}:{port} 推送升级 {version}"
+            + (" 并在完成后重启平板？[y/N] " if args.reboot else "？[y/N] ")
+        )
+        if confirm(prompt).strip().lower() not in ("y", "yes"):
+            _log("已取消")
+            plan["cancelled"] = True
+            return plan
 
     ssh_bin = shutil.which("ssh")
     scp_bin = shutil.which("scp")
@@ -2665,91 +3021,232 @@ def execute_push_macos(args) -> dict:
 
     remote_dir = f"/var/tmp/opd2404-push-{uuid4().hex[:12]}"
     remote_target = f"{user_clean}@{host_clean}"
-    ssh_base = [ssh_bin, "-p", str(port)]
-    scp_base = [scp_bin, "-P", str(port)]
+    scp_target = _scp_remote_target(user_clean, host_clean)
+    ssh_base = [ssh_bin, *_SSH_COMMON_OPTS, "-p", str(port)]
+    scp_base = [scp_bin, *_SSH_COMMON_OPTS, "-P", str(port)]
 
     with tempfile.TemporaryDirectory(prefix="opd2404-push-") as tmp_str:
         stage = Path(tmp_str)
         push_files: dict[str, Path] = {}
+        old_slot_hashes: dict[str, str] = {}
+        target_flat = False
 
         if payload_dir is not None:
             _log(f"[1/3] 正在校验本地已组装载荷目录 ({payload_dir})...")
-            required_names = (
-                "unixnu.toml",
+            cfg_path = payload_dir / "unixnu.toml"
+            if not cfg_path.is_file() or cfg_path.is_symlink():
+                raise ValueError("本地载荷目录缺少必需文件: unixnu.toml")
+            cfg_text = cfg_path.read_bytes().decode("utf-8")
+            prebuilt.audit_boot_config(cfg_text)
+            entry_paths = macos_online_update._resolve_xnu_entry_paths(
+                cfg_text,
+                payload_dir,
+                error_message="本地 --payload-dir 中 unixnu.toml 的 XNU 引导入口路径无效或不一致",
+            )
+            if entry_paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
+                raise ValueError("本地 --payload-dir 中 unixnu.toml 的 XNU 引导入口路径无效或不一致")
+            target_flat = (entry_paths == {"kernel.macho"})
+            push_files["unixnu.toml"] = cfg_path
+            if target_flat:
+                src_payload_dir = payload_dir
+            elif (payload_dir / "Payloads").is_dir() and not (payload_dir / "Payloads").is_symlink():
+                src_payload_dir = payload_dir / "Payloads"
+            else:
+                src_payload_dir = payload_dir
+            required_payloads = (
                 "kernel.macho",
                 "kernel.macho.gpuaddon",
                 "kernel.macho.trustcache",
                 "kernel.macho.adt",
             )
-            for name in required_names:
-                cand = payload_dir / name
-                if not cand.is_file():
-                    cand = payload_dir / "Payloads" / name
-                if not cand.is_file():
-                    raise ValueError(f"本地载荷目录缺少必需文件: {name}")
+            for name in required_payloads:
+                cand = src_payload_dir / name
+                if not cand.is_file() or cand.is_symlink() or not cand.stat().st_size:
+                    raise ValueError(f"本地载荷目录缺少与 unixnu.toml 布局匹配的必需文件: {name}")
                 push_files[name] = cand
-            vroot_cand = payload_dir / "kernel.macho.vroot"
-            if not vroot_cand.is_file():
-                vroot_cand = payload_dir / "Payloads" / "kernel.macho.vroot"
-            if vroot_cand.is_file():
+            vroot_cand = src_payload_dir / "kernel.macho.vroot"
+            if vroot_cand.is_file() and not vroot_cand.is_symlink() and vroot_cand.stat().st_size:
+                macos_online_update._verify_root_policy(vroot_cand, push_files["kernel.macho"])
                 push_files["kernel.macho.vroot"] = vroot_cand
+            else:
+                _log("  -> 本地载荷目录未提供 kernel.macho.vroot，正在拉取平板现有根策略并校验与待推送内核的锚点匹配...")
+                vroot_pull_dir = stage / "remote-vroot"
+                vroot_pull_dir.mkdir(parents=True)
+                vroot_pull_script = (
+                    _REMOTE_MOUNT_UNIXNU_SH
+                    + "\nDEV=\"\"\nDID_MNT=0\n"
+                    + "cleanup() {\n"
+                    + "  if [ \"$DID_MNT\" = \"1\" ] && [ -n \"$DEV\" ]; then\n"
+                    + "    /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true\n"
+                    + "  fi\n"
+                    + "}\n"
+                    + "trap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\ntrap cleanup EXIT\n"
+                    + f"mkdir -p {shlex.quote(remote_dir + '/pull')}\n"
+                    + "INFO=$(find_boot_dev)\n"
+                    + "DEV=$(printf '%s' \"$INFO\" | cut -f1)\n"
+                    + "MNT=$(printf '%s' \"$INFO\" | cut -f2)\n"
+                    + "DID_MNT=$(printf '%s' \"$INFO\" | cut -f3)\n"
+                    + "PL_REL=$(printf '%s' \"$INFO\" | cut -f4)\n"
+                    + "SRC_DIR=\"$MNT/EFI/UniXNU\"\n"
+                    + "if [ \"$PL_REL\" != \".\" ]; then SRC_DIR=\"$SRC_DIR/$PL_REL\"; fi\n"
+                    + f"cp \"$SRC_DIR/kernel.macho.vroot\" {shlex.quote(remote_dir + '/pull/kernel.macho.vroot')}\n"
+                )
+                try:
+                    subprocess.run(
+                        [*ssh_base, remote_target, "sh -s"],
+                        input=vroot_pull_script.encode("utf-8"),
+                        timeout=60,
+                        check=True,
+                    )
+                    remote_vroot = vroot_pull_dir / "kernel.macho.vroot"
+                    subprocess.run(
+                        [*scp_base, f"{scp_target}:{remote_dir}/pull/kernel.macho.vroot", str(remote_vroot)],
+                        timeout=60,
+                        check=True,
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        f"本地 --payload-dir 缺少 kernel.macho.vroot，且无法从平板获取现有根策略以校验内核锚点（{exc}），"
+                        "请补全与目标 kernel.macho 配套的 kernel.macho.vroot 后重试"
+                    ) from exc
+                finally:
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        subprocess.run(
+                            [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],
+                            timeout=15,
+                            check=False,
+                        )
+                try:
+                    macos_online_update._verify_root_policy(remote_vroot, push_files["kernel.macho"])
+                except Exception as exc:
+                    raise ValueError(
+                        f"本地 --payload-dir 缺少 kernel.macho.vroot，且平板现有根策略与待推送 kernel.macho 内核锚点不匹配（{exc}），"
+                        "请补全与目标内核配套的 kernel.macho.vroot 后重试"
+                    ) from exc
+                push_files["kernel.macho.vroot"] = remote_vroot
+                old_slot_hashes["kernel.macho.vroot"] = file_sha256(remote_vroot)
         else:
             if args.release_dir:
                 _log(f"[1/4] 正在校验本地发布目录 ({rel_dir})...")
-                prebuilt.verify_release_dir(rel_dir, audit=True)
+                verified_manifest = prebuilt.verify_release_dir(
+                    rel_dir,
+                    audit=True,
+                    public_keys=pub_keys,
+                    require_signature=req_sig,
+                    online_update=True,
+                )
+                if verified_manifest["version"] != version:
+                    raise ValueError(
+                        f"本地发布目录版本 ({verified_manifest['version']}) 与指定的 --version ({version}) 不一致"
+                    )
+                effective_rel_dir = rel_dir
             else:
                 _log(f"[1/4] 正在电脑端下载并校验 v{version} 发布包...")
+                _cleanup_stale_installer_partials(rel_dir)
                 prebuilt.download_release(
                     rel_dir,
                     version=version,
                     release_base=args.release_base,
                     assets=["boot", "kernel", "userland"],
                     proxy=args.proxy,
+                    public_keys=pub_keys,
+                    require_signature=req_sig,
                 )
-                prebuilt.verify_release_dir(rel_dir, audit=True)
+                effective_rel_dir = _prepare_online_release_dir(rel_dir, stage)
+                prebuilt.verify_release_dir(
+                    effective_rel_dir,
+                    audit=True,
+                    public_keys=pub_keys,
+                    require_signature=req_sig,
+                    online_update=True,
+                )
 
             _log("[2/4] 正在电脑端准备明文 KernelCache 并从平板拉取旧引导本机资产...")
-            kc_file = macos_online_update.ensure_decompressed_kernelcache(
-                cache_root / "apple",
-                explicit_path=args.kernelcache,
-                ipsw=args.ipsw,
-                proxy=args.proxy,
-            )
+            # 由 apple_inputs.decode_kernelcache 统一选择解码器（含纯 Python LZFSE/LZVN）并校验摘要。
+            try:
+                kc_file = macos_online_update.ensure_decompressed_kernelcache(
+                    cache_root / "apple",
+                    explicit_path=args.kernelcache,
+                    ipsw=args.ipsw,
+                    proxy=args.proxy,
+                )
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, struct.error, EOFError) as exc:
+                raise RuntimeError(
+                    f"准备 KernelCache 失败（{exc}）。若遇到不支持的 LZFSE/LZVN 变体，"
+                    "请先解压对应版本的 KernelCache，再用 --kernelcache <明文文件路径> "
+                    "（Windows 脚本用 -Kernelcache <明文文件路径>）重试。仍会校验板级 SHA-256。"
+                ) from exc
             pull_dir = stage / "prev-esp" / "EFI" / "UniXNU" / "Payloads"
             pull_dir.mkdir(parents=True)
             pull_script = (
                 _REMOTE_MOUNT_UNIXNU_SH
-                + f"\nmkdir -p {shlex.quote(remote_dir + '/pull')}\n"
-                + "IFS=$(printf '\\t') read -r DEV MNT DID_MNT <<EOF\n$(find_boot_dev)\nEOF\n"
+                + "\nDEV=\"\"\nDID_MNT=0\n"
+                + "cleanup() {\n"
+                + "  if [ \"$DID_MNT\" = \"1\" ] && [ -n \"$DEV\" ]; then\n"
+                + "    /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true\n"
+                + "  fi\n"
+                + "}\n"
+                + "trap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\ntrap cleanup EXIT\n"
+                + f"mkdir -p {shlex.quote(remote_dir + '/pull')}\n"
+                + "INFO=$(find_boot_dev)\n"
+                + "DEV=$(printf '%s' \"$INFO\" | cut -f1)\n"
+                + "MNT=$(printf '%s' \"$INFO\" | cut -f2)\n"
+                + "DID_MNT=$(printf '%s' \"$INFO\" | cut -f3)\n"
+                + "PL_REL=$(printf '%s' \"$INFO\" | cut -f4)\n"
+                + "SRC_DIR=\"$MNT/EFI/UniXNU\"\n"
+                + "if [ \"$PL_REL\" != \".\" ]; then SRC_DIR=\"$SRC_DIR/$PL_REL\"; fi\n"
                 + "for f in kernel.macho kernel.macho.adt kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.vroot; do\n"
-                + f"  cp \"$MNT/EFI/UniXNU/Payloads/$f\" {shlex.quote(remote_dir + '/pull')}/\"$f\"\n"
+                + f"  cp \"$SRC_DIR/$f\" {shlex.quote(remote_dir + '/pull')}/\"$f\"\n"
                 + "done\n"
-                + "if [ \"$DID_MNT\" = \"1\" ]; then /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true; fi\n"
             )
-            subprocess.run([*ssh_base, remote_target, "sh -s"], input=pull_script, text=True, check=True)
             try:
+                subprocess.run(
+                    [*ssh_base, remote_target, "sh -s"],
+                    input=pull_script.encode("utf-8"),
+                    timeout=90,
+                    check=True,
+                )
                 for fname in ("kernel.macho", "kernel.macho.adt", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
+                    dst_pull = pull_dir / fname
                     subprocess.run(
-                        [*scp_base, f"{remote_target}:{remote_dir}/pull/{fname}", str(pull_dir / fname)],
+                        [*scp_base, f"{scp_target}:{remote_dir}/pull/{fname}", str(dst_pull)],
+                        timeout=180,
                         check=True,
                     )
+                    old_slot_hashes[fname] = file_sha256(dst_pull)
             finally:
-                subprocess.run([*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"], check=False)
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    subprocess.run(
+                        [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],
+                        timeout=15,
+                        check=False,
+                    )
 
             _log("[3/4] 正在电脑端预链接新版内核并组装本机专属引导载荷...")
             macos_online_update.perform_online_update(
-                release_dir=rel_dir,
+                release_dir=effective_rel_dir,
                 esp_dir=stage / "prev-esp",
                 kernelcache_path=kc_file,
                 cache_dir=cache_root / "online-stage",
                 dry_run=False,
+                public_keys=pub_keys,
+                require_signature=req_sig,
             )
             built_root = stage / "prev-esp" / "EFI" / "UniXNU"
+            built_cfg = (built_root / "unixnu.toml").read_bytes().decode("utf-8")
+            prebuilt.audit_boot_config(built_cfg)
+            built_paths = macos_online_update._resolve_xnu_entry_paths(
+                built_cfg,
+                built_root,
+                error_message="新版 unixnu.toml 的 XNU 引导入口路径无效或不一致",
+            )
+            target_flat = (built_paths == {"kernel.macho"})
+            built_payload_dir = built_root if target_flat else (built_root / "Payloads")
             push_files["unixnu.toml"] = built_root / "unixnu.toml"
             for name in ("kernel.macho", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.adt", "kernel.macho.vroot"):
-                push_files[name] = built_root / "Payloads" / name
+                push_files[name] = built_payload_dir / name
 
-        # 生成校验清单与平板端零 Python 依赖的原子提交脚本
+        # 生成纯 LF 校验清单与平板端带共享锁、持锁旧槽复核、平铺兼容与统一逆向回滚的提交脚本
         upload_dir = stage / "upload"
         upload_dir.mkdir()
         sha_lines: list[str] = []
@@ -2757,44 +3254,360 @@ def execute_push_macos(args) -> dict:
             dst = upload_dir / name
             shutil.copyfile(src, dst)
             sha_lines.append(f"{file_sha256(dst)}  {name}")
-        (upload_dir / "SHA256SUMS").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+        (upload_dir / "SHA256SUMS").write_bytes(("\n".join(sha_lines) + "\n").encode("utf-8"))
+        has_old_slot_sums = bool(old_slot_hashes)
+        if has_old_slot_sums:
+            old_lines = [f"{digest}  {name}" for name, digest in sorted(old_slot_hashes.items())]
+            (upload_dir / "OLD_SLOT_SHA256SUMS").write_bytes(("\n".join(old_lines) + "\n").encode("utf-8"))
 
         apply_sh = (
             _REMOTE_MOUNT_UNIXNU_SH
-            + f"""
-UP={shlex.quote(remote_dir + '/upload')}
+            + f"\nUP={shlex.quote(remote_dir + '/upload')}\n"
+            + f"TARGET_FLAT={'1' if target_flat else '0'}\n"
+            + f"HAS_OLD_SLOT_SUMS={'1' if has_old_slot_sums else '0'}\n"
+            + r"""
+LOCK_DIR="/private/var/db/opd2404-update"
+LOCK_FILE="$LOCK_DIR/.install.lock"
+if [ "${1:-}" != "--locked" ]; then
+  PY_RUNTIME="$LOCK_DIR/pyruntime"
+  PY_FW_BIN="$PY_RUNTIME/Python.framework/Versions/Current/bin/python3"
+  PY_BIN=""
+  PY_USE_RUNTIME=0
+  if [ -x "$PY_FW_BIN" ] && DYLD_FRAMEWORK_PATH="$PY_RUNTIME" DYLD_LIBRARY_PATH="$PY_RUNTIME/Python.framework/Versions/Current/lib" "$PY_FW_BIN" -c 'import fcntl' >/dev/null 2>&1; then
+    PY_BIN="$PY_FW_BIN"
+    PY_USE_RUNTIME=1
+  else
+    for cand in $(command -v python3 2>/dev/null || true) \
+                /private/var/db/opd2404-update/python*/bin/python3 \
+                /Library/Frameworks/Python.framework/Versions/*/bin/python3 \
+                /usr/bin/python3; do
+      if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import fcntl' >/dev/null 2>&1; then
+        PY_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -n "$PY_BIN" ]; then
+    PY_LOCK_CODE='import errno, fcntl, os, sys
+lock_file = sys.argv[1]
+os.makedirs(os.path.dirname(lock_file), mode=0o700, exist_ok=True)
+fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as exc:
+    os.close(fd)
+    if exc.errno in (errno.EACCES, errno.EAGAIN):
+        sys.stderr.write("检测到其他在线更新事务正在进行（.install.lock 已占用），请稍后重试\n")
+        sys.exit(2)
+    raise
+os.set_inheritable(fd, True)
+child_env = dict(os.environ)
+child_env.pop("DYLD_FRAMEWORK_PATH", None)
+child_env.pop("DYLD_LIBRARY_PATH", None)
+os.execve(sys.argv[2], sys.argv[2:], child_env)
+'
+    if [ "$PY_USE_RUNTIME" = "1" ]; then
+      exec env DYLD_FRAMEWORK_PATH="$PY_RUNTIME" DYLD_LIBRARY_PATH="$PY_RUNTIME/Python.framework/Versions/Current/lib" "$PY_BIN" -c "$PY_LOCK_CODE" "$LOCK_FILE" /bin/sh "$0" --locked
+    fi
+    exec "$PY_BIN" -c "$PY_LOCK_CODE" "$LOCK_FILE" /bin/sh "$0" --locked
+  fi
+  if [ -x /usr/bin/perl ]; then
+    mkdir -p "$LOCK_DIR"
+    exec /usr/bin/perl -MFcntl=:flock,F_GETFD,F_SETFD,FD_CLOEXEC -e '
+my $lock_file = shift @ARGV;
+open(my $fh, ">>", $lock_file) or die "无法打开锁文件 $lock_file: $!\n";
+if (!flock($fh, LOCK_EX | LOCK_NB)) {
+    print STDERR "检测到其他在线更新事务正在进行（.install.lock 已占用），请稍后重试\n";
+    exit 2;
+}
+my $flags = fcntl($fh, F_GETFD, 0);
+if (defined $flags) {
+    fcntl($fh, F_SETFD, $flags & ~FD_CLOEXEC) or die "无法保留锁句柄: $!\n";
+}
+exec @ARGV or die "exec 失败: $!\n";
+' "$LOCK_FILE" /bin/sh "$0" --locked
+  fi
+  echo "警告：未检测到可用 Python 或 Perl flock 环境，已中止并发不安全的写盘" >&2
+  exit 1
+fi
+
 (cd "$UP" && /usr/bin/shasum -a 256 -c SHA256SUMS)
 INFO=$(find_boot_dev)
 DEV=$(printf '%s' "$INFO" | cut -f1)
 MNT=$(printf '%s' "$INFO" | cut -f2)
 DID_MNT=$(printf '%s' "$INFO" | cut -f3)
-cleanup() {{
-  if [ "$DID_MNT" = "1" ]; then
+
+COMMIT_OK=0
+IN_CLEANUP=0
+SWAPPING=0
+INSTALLING_FLAT_COMPAT=0
+HAD_PREV=0
+MOVED_CUR=0
+MOVED_NEW=0
+MOVED_ORPHAN_PL=0
+ADDED_FLAT_COMPAT=0
+NEW_DIR=""
+RETIRE_DIR=""
+COMPAT_STAGE=""
+ORPHAN_PREV_PL=""
+OLD_BACKUP_SUMS=""
+OLD_IS_FLAT=0
+OLD_SRC_DIR=""
+
+verify_dir_sums() {
+  base_dir="$1"
+  sums_file="$2"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    want_sha=$(printf '%s' "$line" | awk '{print $1}')
+    fname=$(printf '%s' "$line" | awk '{print $2}')
+    target="$base_dir/$fname"
+    if [ ! -f "$target" ] || [ -L "$target" ]; then
+      echo "回读校验缺少文件: $target" >&2
+      return 1
+    fi
+    got_sha=$(/usr/bin/shasum -a 256 "$target" | awk '{print $1}')
+    if [ "$got_sha" != "$want_sha" ]; then
+      echo "回读校验 SHA-256 不匹配: $target" >&2
+      return 1
+    fi
+  done < "$sums_file"
+  return 0
+}
+
+verify_tree_hashes() {
+  tree_root="$1"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    want_sha=$(printf '%s' "$line" | awk '{print $1}')
+    fname=$(printf '%s' "$line" | awk '{print $2}')
+    if [ "$fname" = "unixnu.toml" ] || [ "$TARGET_FLAT" = "1" ]; then
+      target="$tree_root/$fname"
+    else
+      target="$tree_root/Payloads/$fname"
+    fi
+    if [ ! -f "$target" ] || [ -L "$target" ]; then
+      echo "回读校验缺少文件: $fname" >&2
+      return 1
+    fi
+    got_sha=$(/usr/bin/shasum -a 256 "$target" | awk '{print $1}')
+    if [ "$got_sha" != "$want_sha" ]; then
+      echo "回读校验 SHA-256 不匹配: $fname" >&2
+      return 1
+    fi
+  done < "$UP/SHA256SUMS"
+  return 0
+}
+
+verify_old_slot_restored() {
+  [ -n "$OLD_BACKUP_SUMS" ] && [ -f "$OLD_BACKUP_SUMS" ] || return 0
+  if [ "$OLD_IS_FLAT" = "1" ]; then
+    restore_dir="$MNT/EFI/UniXNU"
+  else
+    restore_dir="$MNT/EFI/UniXNU/Payloads"
+  fi
+  verify_dir_sums "$restore_dir" "$OLD_BACKUP_SUMS"
+}
+
+sync_rollback_flags_from_disk() {
+  if [ "$SWAPPING" = "1" ]; then
+    if [ -n "$RETIRE_DIR" ] && [ -d "$RETIRE_DIR" ]; then
+      HAD_PREV=1
+    fi
+    if [ -n "$NEW_DIR" ] && [ ! -e "$NEW_DIR" ] && [ -d "$MNT/EFI/UniXNU" ] && [ -d "$MNT/EFI/PREV/UniXNU" ]; then
+      MOVED_NEW=1
+      MOVED_CUR=1
+    elif [ ! -d "$MNT/EFI/UniXNU" ] && [ ! -e "$MNT/EFI/UniXNU" ] && [ -d "$MNT/EFI/PREV/UniXNU" ]; then
+      MOVED_CUR=1
+    fi
+  fi
+  if [ -n "$ORPHAN_PREV_PL" ] && { [ -e "$ORPHAN_PREV_PL" ] || [ -L "$ORPHAN_PREV_PL" ]; }; then
+    MOVED_ORPHAN_PL=1
+  fi
+  if [ "$INSTALLING_FLAT_COMPAT" = "1" ] && [ -n "$COMPAT_STAGE" ] && [ ! -e "$COMPAT_STAGE" ]; then
+    if [ "$MOVED_CUR" = "0" ] && [ -d "$MNT/EFI/UniXNU/Payloads" ]; then
+      ADDED_FLAT_COMPAT=1
+    elif [ "$MOVED_CUR" = "1" ] && [ -d "$MNT/EFI/PREV/UniXNU/Payloads" ]; then
+      ADDED_FLAT_COMPAT=1
+    fi
+  fi
+}
+
+rollback_swap() {
+  rb_fail=0
+  if [ "$MOVED_NEW" = "1" ] && [ -d "$MNT/EFI/UniXNU" ] && [ -n "$NEW_DIR" ] && [ ! -e "$NEW_DIR" ]; then
+    if mv "$MNT/EFI/UniXNU" "$NEW_DIR"; then
+      MOVED_NEW=0
+    else
+      rb_fail=1
+    fi
+  fi
+  if [ "$MOVED_CUR" = "1" ] && [ -d "$MNT/EFI/PREV/UniXNU" ] && [ ! -e "$MNT/EFI/UniXNU" ]; then
+    if mv "$MNT/EFI/PREV/UniXNU" "$MNT/EFI/UniXNU"; then
+      MOVED_CUR=0
+    else
+      rb_fail=1
+    fi
+  fi
+  if [ "$HAD_PREV" = "1" ] && [ -n "$RETIRE_DIR" ] && [ -d "$RETIRE_DIR" ] && [ ! -e "$MNT/EFI/PREV/UniXNU" ]; then
+    if mv "$RETIRE_DIR" "$MNT/EFI/PREV/UniXNU"; then
+      HAD_PREV=0
+    else
+      rb_fail=1
+    fi
+  fi
+  if [ "$ADDED_FLAT_COMPAT" = "1" ] && [ "$MOVED_CUR" = "0" ] && { [ -e "$MNT/EFI/UniXNU/Payloads" ] || [ -L "$MNT/EFI/UniXNU/Payloads" ]; }; then
+    if rm -rf "$MNT/EFI/UniXNU/Payloads"; then
+      ADDED_FLAT_COMPAT=0
+    else
+      rb_fail=1
+    fi
+  fi
+  if [ "$MOVED_ORPHAN_PL" = "1" ] && [ "$MOVED_CUR" = "0" ] && [ -n "$ORPHAN_PREV_PL" ] && { [ -e "$ORPHAN_PREV_PL" ] || [ -L "$ORPHAN_PREV_PL" ]; } && [ ! -e "$MNT/EFI/UniXNU/Payloads" ] && [ ! -L "$MNT/EFI/UniXNU/Payloads" ]; then
+    if mv "$ORPHAN_PREV_PL" "$MNT/EFI/UniXNU/Payloads"; then
+      MOVED_ORPHAN_PL=0
+    else
+      rb_fail=1
+    fi
+  fi
+  /bin/sync || true
+  if ! verify_old_slot_restored; then
+    echo "警告：逆向回滚后旧槽 EFI/UniXNU 回读校验未通过，请勿重启并检查启动分区" >&2
+    rb_fail=1
+  fi
+  return $rb_fail
+}
+
+cleanup() {
+  rc=$?
+  if [ "$IN_CLEANUP" = "1" ]; then
+    return
+  fi
+  IN_CLEANUP=1
+  set +e
+  if [ "$COMMIT_OK" != "1" ]; then
+    sync_rollback_flags_from_disk
+    if [ "$MOVED_NEW" = "1" ] || [ "$MOVED_CUR" = "1" ] || [ "$HAD_PREV" = "1" ] || [ "$ADDED_FLAT_COMPAT" = "1" ] || [ "$MOVED_ORPHAN_PL" = "1" ]; then
+      if ! rollback_swap; then
+        [ "$rc" = "0" ] && rc=1
+      fi
+    fi
+    if [ -n "$NEW_DIR" ] && [ -e "$NEW_DIR" ]; then
+      rm -rf "$NEW_DIR"
+    fi
+    if [ -n "$COMPAT_STAGE" ] && [ -e "$COMPAT_STAGE" ]; then
+      rm -rf "$COMPAT_STAGE"
+    fi
+  fi
+  if [ "$DID_MNT" = "1" ] && [ -n "$DEV" ]; then
     /usr/sbin/diskutil unmount "$DEV" >/dev/null 2>&1 || true
   fi
-}}
+  exit $rc
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 trap cleanup EXIT
+
+if [ -L "$MNT/EFI" ] || [ -L "$MNT/EFI/UniXNU" ] || [ ! -d "$MNT/EFI/UniXNU" ]; then
+  echo "当前启动分区 EFI/UniXNU 缺失或为符号链接，已中止" >&2
+  exit 1
+fi
+
+if OLD_REL=$(resolve_slot_layout "$MNT/EFI/UniXNU"); then
+  if [ "$OLD_REL" = "." ]; then
+    OLD_SRC_DIR="$MNT/EFI/UniXNU"
+    OLD_IS_FLAT=1
+  else
+    OLD_SRC_DIR="$MNT/EFI/UniXNU/$OLD_REL"
+    OLD_IS_FLAT=0
+  fi
+else
+  echo "当前启动分区 EFI/UniXNU 缺少完整旧五载荷，已中止覆盖" >&2
+  exit 1
+fi
+
+if [ "$HAS_OLD_SLOT_SUMS" = "1" ]; then
+  if ! verify_dir_sums "$OLD_SRC_DIR" "$UP/OLD_SLOT_SHA256SUMS"; then
+    echo "持锁复核失败：旧槽位载荷在准备期间已发生变化，已中止覆盖" >&2
+    exit 1
+  fi
+fi
+
+OLD_BACKUP_SUMS="$UP/.old-live.sha256"
+: > "$OLD_BACKUP_SUMS"
+for f in kernel.macho kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.adt kernel.macho.vroot; do
+  old_sha=$(/usr/bin/shasum -a 256 "$OLD_SRC_DIR/$f" | awk '{print $1}')
+  printf '%s  %s\n' "$old_sha" "$f" >> "$OLD_BACKUP_SUMS"
+done
 
 NEW_DIR="$MNT/EFI/.UniXNU.new.$$"
 rm -rf "$NEW_DIR"
-mkdir -p "$NEW_DIR/Payloads"
-cp -p "$MNT/EFI/UniXNU/Payloads/kernel.macho.vroot" "$NEW_DIR/Payloads/kernel.macho.vroot"
+if [ "$TARGET_FLAT" = "1" ]; then
+  mkdir -p "$NEW_DIR"
+  DST_PL="$NEW_DIR"
+else
+  mkdir -p "$NEW_DIR/Payloads"
+  DST_PL="$NEW_DIR/Payloads"
+fi
 cp "$UP/unixnu.toml" "$NEW_DIR/unixnu.toml"
 for f in kernel.macho kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.adt kernel.macho.vroot; do
-  if [ -f "$UP/$f" ]; then
-    cp "$UP/$f" "$NEW_DIR/Payloads/$f"
+  if [ ! -f "$UP/$f" ]; then
+    echo "上传目录缺少必需载荷: $f" >&2
+    exit 1
   fi
+  cp "$UP/$f" "$DST_PL/$f"
 done
-if [ -d "$MNT/EFI/UniXNU/Resources" ]; then
+if [ -d "$MNT/EFI/UniXNU/Resources" ] && [ ! -L "$MNT/EFI/UniXNU/Resources" ]; then
   cp -R "$MNT/EFI/UniXNU/Resources" "$NEW_DIR/Resources"
 fi
-if [ -d "$MNT/EFI/BOOT" ]; then
-  :
+/bin/sync
+verify_tree_hashes "$NEW_DIR"
+
+if [ "$OLD_IS_FLAT" = "1" ]; then
+  COMPAT_STAGE="$MNT/EFI/.UniXNU.prevcompat.$$"
+  rm -rf "$COMPAT_STAGE"
+  mkdir -p "$COMPAT_STAGE"
+  for f in kernel.macho kernel.macho.gpuaddon kernel.macho.trustcache kernel.macho.adt kernel.macho.vroot; do
+    cp "$OLD_SRC_DIR/$f" "$COMPAT_STAGE/$f"
+  done
+  /bin/sync
+  verify_dir_sums "$COMPAT_STAGE" "$OLD_BACKUP_SUMS"
+  if [ -e "$MNT/EFI/UniXNU/Payloads" ] || [ -L "$MNT/EFI/UniXNU/Payloads" ]; then
+    ORPHAN_PREV_PL="$MNT/EFI/.UniXNU.orphanpl.$$"
+    rm -rf "$ORPHAN_PREV_PL"
+    mv "$MNT/EFI/UniXNU/Payloads" "$ORPHAN_PREV_PL"
+    MOVED_ORPHAN_PL=1
+  fi
+  INSTALLING_FLAT_COMPAT=1
+  mv "$COMPAT_STAGE" "$MNT/EFI/UniXNU/Payloads"
+  ADDED_FLAT_COMPAT=1
 fi
+
 mkdir -p "$MNT/EFI/PREV"
-rm -rf "$MNT/EFI/PREV/UniXNU"
+RETIRE_DIR="$MNT/EFI/PREV/.UniXNU.retire.$$"
+rm -rf "$RETIRE_DIR"
+SWAPPING=1
+if [ -d "$MNT/EFI/PREV/UniXNU" ]; then
+  mv "$MNT/EFI/PREV/UniXNU" "$RETIRE_DIR"
+  HAD_PREV=1
+fi
 mv "$MNT/EFI/UniXNU" "$MNT/EFI/PREV/UniXNU"
+MOVED_CUR=1
 mv "$NEW_DIR" "$MNT/EFI/UniXNU"
+MOVED_NEW=1
+/bin/sync
+
+verify_tree_hashes "$MNT/EFI/UniXNU"
+verify_dir_sums "$MNT/EFI/PREV/UniXNU/Payloads" "$OLD_BACKUP_SUMS"
+COMMIT_OK=1
+
+if [ "$HAD_PREV" = "1" ] && [ -d "$RETIRE_DIR" ]; then
+  rm -rf "$RETIRE_DIR"
+fi
+if [ "$MOVED_ORPHAN_PL" = "1" ] && [ -n "$ORPHAN_PREV_PL" ] && { [ -e "$ORPHAN_PREV_PL" ] || [ -L "$ORPHAN_PREV_PL" ]; }; then
+  rm -rf "$ORPHAN_PREV_PL"
+fi
 /bin/sync
 if [ -x /private/var/ngpu/bin/boot-switch ]; then
   /private/var/ngpu/bin/boot-switch clear-attempts >/dev/null 2>&1 || true
@@ -2803,53 +3616,77 @@ echo "OPD2404_PUSH_MACOS_OK"
 """
         )
         apply_path = stage / "apply.sh"
-        apply_path.write_text(apply_sh, encoding="utf-8", newline="\n")
+        apply_path.write_bytes(apply_sh.encode("utf-8"))
 
-        _log(f"正在通过 SCP 上传新版引导载荷至平板 {remote_target}:{remote_dir} ...")
-        subprocess.run([*ssh_base, remote_target, f"mkdir -p {shlex.quote(remote_dir)}"], check=True)
+        _log(f"正在通过 SCP 上传新版引导载荷至平板 {scp_target}:{remote_dir} ...")
+        subprocess.run([*ssh_base, remote_target, f"mkdir -p {shlex.quote(remote_dir)}"], timeout=30, check=True)
+        reboot_triggered = False
         try:
             subprocess.run(
-                [*scp_base, "-r", str(upload_dir), str(apply_path), f"{remote_target}:{remote_dir}/"],
+                [*scp_base, "-r", str(upload_dir), str(apply_path), f"{scp_target}:{remote_dir}/"],
+                timeout=300,
                 check=True,
             )
-            _log("正在平板端校验 SHA-256、备份 EFI/PREV 并原子替换 EFI/UniXNU（若分区不可写或需重启将请求管理员密码）...")
+            _log("正在平板端校验 SHA-256、备份 EFI/PREV 并原子替换 EFI/UniXNU（若分区或锁目录不可写或需重启将请求管理员密码）...")
             probe_writable_sh = (
                 _REMOTE_MOUNT_UNIXNU_SH
-                + "\nINFO=$(find_boot_dev)\n"
+                + "\nDEV=\"\"\nDID_MNT=0\n"
+                + "cleanup() {\n"
+                + "  if [ \"$DID_MNT\" = \"1\" ] && [ -n \"$DEV\" ]; then\n"
+                + "    /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true\n"
+                + "  fi\n"
+                + "}\n"
+                + "trap cleanup EXIT\n"
+                + "INFO=$(find_boot_dev)\n"
                 + "DEV=$(printf '%s' \"$INFO\" | cut -f1)\n"
                 + "MNT=$(printf '%s' \"$INFO\" | cut -f2)\n"
                 + "DID_MNT=$(printf '%s' \"$INFO\" | cut -f3)\n"
                 + "W=0\n"
-                + "if [ -w \"$MNT/EFI\" ] && [ -w \"$MNT/EFI/UniXNU\" ]; then W=1; fi\n"
-                + "if [ \"$DID_MNT\" = \"1\" ]; then /usr/sbin/diskutil unmount \"$DEV\" >/dev/null 2>&1 || true; fi\n"
+                + "LOCK_DIR=/private/var/db/opd2404-update\n"
+                + "LOCK_OK=0\n"
+                + "if [ -e \"$LOCK_DIR/.install.lock\" ]; then\n"
+                + "  if [ -w \"$LOCK_DIR/.install.lock\" ]; then LOCK_OK=1; fi\n"
+                + "elif [ -d \"$LOCK_DIR\" ] && [ -w \"$LOCK_DIR\" ]; then\n"
+                + "  LOCK_OK=1\n"
+                + "fi\n"
+                + "if [ \"$LOCK_OK\" = \"1\" ] && [ -w \"$MNT/EFI\" ] && [ -w \"$MNT/EFI/UniXNU\" ]; then W=1; fi\n"
                 + "echo \"WRITABLE=$W\"\n"
             )
             probe_res = subprocess.run(
                 [*ssh_base, remote_target, "sh -s"],
-                input=probe_writable_sh,
-                text=True,
+                input=probe_writable_sh.encode("utf-8"),
                 capture_output=True,
+                timeout=30,
                 check=False,
             )
-            direct_writable = (probe_res.returncode == 0 and "WRITABLE=1" in (probe_res.stdout or ""))
+            probe_stdout = (probe_res.stdout or b"").decode("utf-8", errors="replace")
+            direct_writable = (probe_res.returncode == 0 and "WRITABLE=1" in probe_stdout)
             apply_remote = shlex.quote(remote_dir + "/apply.sh")
+            cleanup_remote = f"rm -rf {shlex.quote(remote_dir)}"
             if direct_writable and not args.reboot:
-                subprocess.run([*ssh_base, remote_target, f"/bin/sh {apply_remote}"], check=True)
+                subprocess.run([*ssh_base, remote_target, f"/bin/sh {apply_remote}"], timeout=300, check=True)
             elif direct_writable and args.reboot:
                 subprocess.run(
-                    [*ssh_base, "-t", remote_target, f"/bin/sh {apply_remote} && sudo /sbin/shutdown -r now"],
+                    [*ssh_base, "-t", remote_target, f"/bin/sh {apply_remote} && {cleanup_remote} && sudo /sbin/shutdown -r now"],
+                    timeout=300,
                     check=True,
                 )
+                reboot_triggered = True
             else:
                 remote_cmd = f"sudo /bin/sh {apply_remote}"
                 if args.reboot:
-                    remote_cmd += " && sudo /sbin/shutdown -r now"
-                subprocess.run([*ssh_base, "-t", remote_target, remote_cmd], check=True)
+                    remote_cmd += f" && {cleanup_remote} && sudo /sbin/shutdown -r now"
+                subprocess.run([*ssh_base, "-t", remote_target, remote_cmd], timeout=300, check=True)
+                if args.reboot:
+                    reboot_triggered = True
         finally:
-            subprocess.run(
-                [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],
-                check=False,
-            )
+            if not reboot_triggered:
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    subprocess.run(
+                        [*ssh_base, remote_target, f"rm -rf {shlex.quote(remote_dir)}"],
+                        timeout=15,
+                        check=False,
+                    )
 
     _log("局域网直推 macOS 在线升级已完成！")
     return plan
@@ -2873,11 +3710,17 @@ def execute_logs_macos(args) -> dict:
     remote_parts = []
     if args.sysctl:
         remote_parts.append("sysctl -a 2>/dev/null | grep -E '^(hw\\.opd2404_|kern\\.osversion|hw\\.model)' || true")
-    remote_parts.append(
-        f"/usr/bin/log show --last {minutes}m --style compact --predicate {shlex.quote(predicate)} | tail -n {int(args.lines)}"
+    log_pipeline = (
+        f"/usr/bin/log show --last {minutes}m --style compact --predicate {shlex.quote(predicate)} "
+        f"| tail -n {int(args.lines)}"
     )
+    remote_parts.append(f"/bin/bash -o pipefail -c {shlex.quote(log_pipeline)}")
     remote_cmd = " ; echo '=== MACOS LOGS ===' ; ".join(remote_parts)
-    subprocess.run([ssh_bin, "-p", str(port), f"{user_clean}@{host_clean}", remote_cmd], check=True)
+    subprocess.run(
+        [ssh_bin, *_SSH_COMMON_OPTS, "-p", str(port), f"{user_clean}@{host_clean}", remote_cmd],
+        timeout=60,
+        check=True,
+    )
     return {"host": host_clean, "user": user_clean, "port": port, "minutes": minutes}
 
 
@@ -2901,13 +3744,17 @@ def parser():
     push_mac.add_argument("--release-dir", type=Path, help="使用已校验的本地发布目录")
     push_mac.add_argument("--payload-dir", type=Path, help="直接推送已组装的本地引导载荷目录（kernel.macho/gpuaddon/trustcache/adt/unixnu.toml）")
     push_mac.add_argument("--release-base", default=prebuilt.DEFAULT_RELEASE_BASE, help="发布包基址")
-    push_mac.add_argument("--kernelcache", type=Path, help="显式指定本地 KernelCache 文件")
+    push_mac.add_argument("--kernelcache", type=Path, help="指定本地 KernelCache，提供与板级摘要匹配的明文文件可跳过解压")
     push_mac.add_argument("--ipsw", default=layout.BOARD["ipsw"]["url"], help="IPSW URL 或本地文件路径")
     push_mac.add_argument("--proxy", help="电脑端下载代理")
     push_mac.add_argument("--cache-dir", type=Path, default=Path(".cache/pad-installer"), help="本地缓存目录")
     push_mac.add_argument("--reboot", action="store_true", help="升级完成后自动重启平板")
     push_mac.add_argument("--dry-run", action="store_true", help="仅校验参数并预览，不连接平板")
     push_mac.add_argument("--yes", action="store_true", help="跳过确认直接执行")
+    push_mac.add_argument("--public-key", action="append", type=Path, dest="public_keys",
+                          help="受信 Ed25519 公钥 PEM 路径（可重复指定）")
+    push_mac.add_argument("--require-signature", action="store_true",
+                          help="强制要求并校验发布清单 Ed25519 签名")
     logs_mac = command("logs-macos", "通过局域网 SSH 一键采集运行中平板 macOS 的实时日志与硬件状态")
     logs_mac.add_argument("--host", required=True, help="平板 macOS 的局域网 IP 或主机名")
     logs_mac.add_argument("--user", default="pad", help="平板 macOS SSH 登录用户名（默认 pad）")

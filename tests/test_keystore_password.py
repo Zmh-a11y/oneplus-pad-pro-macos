@@ -79,7 +79,10 @@ class KeyStorePasswordTests(unittest.TestCase):
         record = plistlib.loads(raw)
         self.assertEqual(record["uid"], ["501"])
         self.assertEqual(record["_writers_passwd"], ["testuser"])
-        self.assertEqual(record["authentication_authority"], [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"])
+        self.assertEqual(
+            record["authentication_authority"],
+            [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>", ";DisabledTags;SecureToken"],
+        )
         self.assertIn(record["generateduid"][0], plistlib.loads(entries[macos_seed.ADMIN][0])["groupmembers"])
         shadow = plistlib.loads(record["ShadowHashData"][0])["SALTED-SHA512-PBKDF2"]
         self.assertEqual((len(shadow["salt"]), shadow["iterations"]), (32, 100000))

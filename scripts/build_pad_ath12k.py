@@ -167,10 +167,32 @@ mac_source = replace_once(mac_source, "\tenable_ps = arvif->ahvif->ps;",
     enable_ps = arvif->ahvif->ps && !READ_ONCE(opd2404_awdl_awake);""")
 mac_source = replace_once(mac_source, "\t\ttimeout = conf->dynamic_ps_timeout;",
                           "\t\tconf->dynamic_ps_timeout = 200;\n\t\ttimeout = conf->dynamic_ps_timeout;")
+# A failed command cannot confirm either mode. Keep live errors for the
+# worker's bounded retries, but never carry a result across station lifetimes.
+ps_disassoc = "static void ath12k_bss_disassoc(struct ath12k *ar,"
+mac_source = replace_once(mac_source, ps_disassoc, """static void opd2404_record_ps(bool up, bool enable_ps, int ret)
+{
+    extern int opd2404_ps_programmed, opd2404_ps_last_err, opd2404_ps_valid;
+    WRITE_ONCE(opd2404_ps_programmed, up && !ret && enable_ps);
+    WRITE_ONCE(opd2404_ps_last_err, up ? ret : 0);
+    WRITE_ONCE(opd2404_ps_valid, up && !ret);
+}
+
+""" + ps_disassoc)
+ps_down = "\n\tarvif->is_up = false;\n"
+mac_source = replace_once(mac_source, ps_down, ps_down +
+                          "\tif (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA)\n"
+                          "\t\topd2404_record_ps(false, false, 0);\n")
+ps_param_err = (
+    '\t\t\tath12k_warn(ar->ab, "failed to set inactivity time for vdev %d: %i\\n",\n'
+    "\t\t\t\t    arvif->vdev_id, ret);\n"
+    "\t\t\treturn;"
+)
+mac_source = replace_once(mac_source, ps_param_err,
+                          "\t\t\topd2404_record_ps(arvif->is_up, enable_ps, ret);\n" + ps_param_err)
 ps_send = "\tret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);"
-mac_source = replace_once(mac_source, ps_send, ps_send + """
-    extern int opd2404_ps_programmed;
-    if (!ret) WRITE_ONCE(opd2404_ps_programmed, enable_ps);""")
+mac_source = replace_once(mac_source, ps_send, ps_send +
+                          "\n\topd2404_record_ps(arvif->is_up, enable_ps, ret);")
 # Restrict the survey to 1..13, 36..64, 100..144, 149..165. The original
 # flags are also propagated when cfg80211 recomputes regulatory permissions.
 for channel in (*range(52, 65, 4), *range(100, 145, 4)):
@@ -227,6 +249,24 @@ board_peer.write_text(without_table((module / peer_path).read_text(), "ab->rhead
     ("\tret = rhashtable_remove_fast(ab->rhead_sta_addr,", "0"),
 )))
 
+dp_h_path = Path("out/ath12k-src/dp.h")
+dp_h_source = (module / dp_h_path).read_text()
+dp_h_source = replace_once(
+    dp_h_source,
+    "#define DP_RXDMA_BUF_RING_SIZE\t\t512",
+    "#ifndef DP_RXDMA_BUF_RING_SIZE\n#define DP_RXDMA_BUF_RING_SIZE\t\t4096\n#endif",
+)
+dp_h_source = replace_once(
+    dp_h_source,
+    "#define DP_RX_MAC_BUF_RING_SIZE\t\t128",
+    "#ifndef DP_RX_MAC_BUF_RING_SIZE\n#define DP_RX_MAC_BUF_RING_SIZE\t\t2048\n#endif",
+)
+(output / "opd2404" / dp_h_path.name).write_text(dp_h_source)
+staged_dp_h = module / dp_h_path
+if staged_dp_h.is_symlink():
+    staged_dp_h.unlink()
+staged_dp_h.write_text(dp_h_source)
+
 dp_rx_path = Path("out/ath12k-src/dp_rx.c")
 dp_rx_source = (module / dp_rx_path).read_text()
 old_dp_rx_find = """\tif (rxcb->peer_id)
@@ -235,6 +275,25 @@ new_dp_rx_find = """\tif (rxcb->peer_id < ATH12K_DP_PEER_ID_INVALID)
 \t\tpeer = ath12k_dp_link_peer_find_by_peerid(dp_pdev, rxcb->peer_id);"""
 if dp_rx_source.count(old_dp_rx_find) != 1:
     raise SystemExit("Review ath12k dp_rx.c peer_id == 0 lookup check")
+# OPD2404 / WCN7850: 恢复主线 Linux RXDMA 环尺寸（4096/2048），避免 160 MHz 2x2 高吞吐突发触发固件 RDDM。
+old_refill_ring = """\tret = ath12k_dp_srng_setup(ab,
+\t\t\t\t   &dp->rx_refill_buf_ring.refill_buf_ring,
+\t\t\t\t   HAL_RXDMA_BUF, 0, 0,
+\t\t\t\t   DP_RXDMA_BUF_RING_SIZE);"""
+new_refill_ring = """\tret = ath12k_dp_srng_setup(ab,
+\t\t\t\t   &dp->rx_refill_buf_ring.refill_buf_ring,
+\t\t\t\t   HAL_RXDMA_BUF, 0, 0,
+\t\t\t\t   4096);"""
+old_mac_ring = """\t\t\tret = ath12k_dp_srng_setup(ab,
+\t\t\t\t\t\t   &dp->rx_mac_buf_ring[i],
+\t\t\t\t\t\t   HAL_RXDMA_BUF, 1,
+\t\t\t\t\t\t   i, DP_RX_MAC_BUF_RING_SIZE);"""
+new_mac_ring = """\t\t\tret = ath12k_dp_srng_setup(ab,
+\t\t\t\t\t\t   &dp->rx_mac_buf_ring[i],
+\t\t\t\t\t\t   HAL_RXDMA_BUF, 1,
+\t\t\t\t\t\t   i, 2048);"""
+if dp_rx_source.count(old_refill_ring) != 1 or dp_rx_source.count(old_mac_ring) != 1:
+    raise SystemExit("Review ath12k dp_rx.c RXDMA ring setup sizes")
 board_dp_rx = output / "opd2404" / dp_rx_path.name
 # Keep AWDL-only traffic on the existing bounded WMI skb/IDR path.
 # No new PCIe mappings, MHI callbacks or firmware payloads are needed.
@@ -246,8 +305,31 @@ board_awdl.write_text(r"""/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #define PAD_AWDL_VDEV 1u
 extern struct ieee80211_hw *opd2404_ath12k_hw(void);
 extern int opd2404_wifi_set_ps_policy(int awake);
-extern int opd2404_awdl_awake;
+extern int opd2404_awdl_awake, opd2404_ps_programmed, opd2404_ps_last_err;
 extern void opd2404_awdl_request_tsf(struct ath12k *ar);
+
+int opd2404_ath12k_sync_ps(struct wireless_dev *wdev, int want)
+{
+    struct ieee80211_vif *vif;
+    struct ath12k_vif *ahvif;
+    struct ath12k_link_vif *arvif;
+
+    if (!wdev)
+        return -ENODEV;
+    vif = wdev_to_ieee80211_vif(wdev);
+    if (!vif || vif->type != NL80211_IFTYPE_STATION)
+        return -EOPNOTSUPP;
+    ahvif = ath12k_vif_to_ahvif(vif);
+    arvif = &ahvif->deflink;
+    if (!arvif->ar || !arvif->is_created || !arvif->is_up) {
+        opd2404_record_ps(false, false, 0);
+        return 0;
+    }
+    ahvif->ps = want != 0;
+    WRITE_ONCE(opd2404_ps_last_err, 0);
+    ath12k_mac_vif_setup_ps(arvif);
+    return READ_ONCE(opd2404_ps_last_err);
+}
 
 static const u8 pad_awdl_bssid[] = { 0, 0x25, 0, 0xff, 0x94, 0x73 };
 static struct {
@@ -494,9 +576,11 @@ int opd2404_ath12k_awdl_start(const u8 mac[6], u32 freq)
     struct ath12k_wmi_vdev_up_params up = {};
     int err;
     if (!ar || !is_valid_ether_addr(mac) || ar->ah->state != ATH12K_HW_STATE_ON) return -ENETDOWN;
+    if (!test_bit(ATH12K_FLAG_RAW_MODE, &ar->ab->dev_flags)) return -EOPNOTSUPP;
     struct ieee80211_channel *ch = ieee80211_get_channel(hw->wiphy, freq);
     if (!pad_awdl_allowed(ar, ch)) return -EINVAL;
     err = opd2404_wifi_set_ps_policy(1);
+    if (!err && READ_ONCE(opd2404_ps_programmed)) err = -EAGAIN;
     if (err) goto restore;
     wiphy_lock(hw->wiphy);
     if (!pad_awdl_allowed(ar, ch)) { err = -EINVAL; goto out; }
@@ -592,11 +676,25 @@ dp_rx_source = replace_once(dp_rx_source, rx_mark, rx_mark + """
         dev_kfree_skb(msdu);
         return;
     }""")
-board_dp_rx.write_text(dp_rx_source.replace(old_dp_rx_find, new_dp_rx_find, 1))
+board_dp_rx.write_text(
+    dp_rx_source.replace(old_dp_rx_find, new_dp_rx_find, 1)
+                .replace(old_refill_ring, new_refill_ring, 1)
+                .replace(old_mac_ring, new_mac_ring, 1)
+)
 
 wmi_path = Path("out/ath12k-src/wmi.c")
 board_wmi = output / "opd2404" / wmi_path.name
 wmi = (module / wmi_path).read_text()
+wmi = replace_once(
+    wmi,
+    '\tif (ret == -EAGAIN)\n\t\tath12k_warn(wmi_ab->ab, "wmi command %d timeout\\n", cmd_id);',
+    '\tif (ret == -EAGAIN) {\n'
+    '\t\tath12k_warn(wmi_ab->ab, "wmi command %d timeout\\n", cmd_id);\n'
+    '\t} else if (!ret) {\n'
+    '\t\textern void opd2404_wmi_note_send_ok(void);\n'
+    '\t\topd2404_wmi_note_send_ok();\n'
+    '\t}',
+)
 wmi = replace_once(wmi, "memcpy(&cmd->new_alpha2, &arg->alpha2, sizeof(arg->alpha2));",
                    """cmd->new_alpha2 = cpu_to_le32((u32)arg->alpha2[0] | ((u32)arg->alpha2[1] << 8));""")
 if "ath12k_wmi_cmd_send(wmi, skb, WMI_SET_CURRENT_COUNTRY_CMDID)" not in wmi:
@@ -853,7 +951,7 @@ new_link_state_head = r"""
 #include "nw_cfg80211_control.h"
 static u32 opd2404_country_pending, opd2404_country_requested;
 static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs, opd2404_phy_gi;
-int opd2404_awdl_awake, opd2404_ps_programmed;
+int opd2404_awdl_awake, opd2404_ps_programmed, opd2404_ps_last_err, opd2404_ps_valid;
 int opd2404_wifi_set_ps_policy(int awake);
 struct ieee80211_hw *opd2404_ath12k_hw(void) { return g_hw; }
 
@@ -909,8 +1007,28 @@ wifi_c_source = replace_once(wifi_c_source, rate_calc,
                              "  opd2404_initial_he_rate(state.bssid, &info.txrate);\n" + rate_calc)
 wifi_c_source = replace_once(wifi_c_source, "  static u64 next_signal;", """
   opd2404_country_work();
-  opd2404_wifi_set_ps_policy(READ_ONCE(opd2404_awdl_awake));
   static u64 next_signal;""")
+# Extend 40-restart's in-place recovery without replacing its PS invalidation.
+ps_recovery = "    opd2404_wifi_ps_reset();"
+wifi_c_source = replace_once(
+    wifi_c_source, ps_recovery,
+    ps_recovery + "\n"
+    "    __atomic_store_n(&opd2404_wmi_stuck_streak, 0u, __ATOMIC_RELEASE);\n"
+    "    WRITE_ONCE(opd2404_wmi_stuck_last_ms, 0ULL);",
+)
+wifi_c_source = replace_once(
+    wifi_c_source,
+    "static int g_wmi_stuck;",
+    "static int g_wmi_stuck;\n"
+    "static unsigned opd2404_wmi_stuck_streak;\n"
+    "static u64 opd2404_wmi_stuck_last_ms;\n"
+    "void opd2404_wmi_note_send_ok(void);\n"
+    "void opd2404_wmi_note_send_ok(void) {\n"
+    "  __atomic_store_n(&opd2404_wmi_stuck_streak, 0u, __ATOMIC_RELEASE);\n"
+    "  WRITE_ONCE(opd2404_wmi_stuck_last_ms, 0ULL);\n"
+    "  __atomic_store_n(&g_wmi_stuck, 0, __ATOMIC_RELEASE);\n"
+    "}",
+)
 wifi_c_source = replace_once(wifi_c_source, "  g_hw = NULL; nw_wifi_buffer_pool_configure(0);", """
   extern void opd2404_awdl_after_remove(void);
   opd2404_awdl_after_remove();
@@ -918,14 +1036,50 @@ wifi_c_source = replace_once(wifi_c_source, "  g_hw = NULL; nw_wifi_buffer_pool_
   __atomic_store_n(&opd2404_country_pending,
                    __atomic_load_n(&opd2404_country_requested, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
   WRITE_ONCE(opd2404_ps_programmed, 0);
+  WRITE_ONCE(opd2404_ps_last_err, 0);
+  WRITE_ONCE(opd2404_ps_valid, 0);
   WRITE_ONCE(opd2404_awdl_awake, 0);
+  __atomic_store_n(&g_wmi_stuck, 0, __ATOMIC_RELEASE);
+  WRITE_ONCE(wmi_stuck_cooldown, false);
+  wmi_stuck_rearm_at = 0;
+  __atomic_store_n(&opd2404_wmi_stuck_streak, 0u, __ATOMIC_RELEASE);
+  WRITE_ONCE(opd2404_wmi_stuck_last_ms, 0ULL);
   g_hw = NULL; nw_wifi_buffer_pool_configure(0);""")
 if wifi_c_source.count(old_link_state_head) != 1 or wifi_c_source.count(old_link_state_tail) != 1:
     raise SystemExit("Review nw_wifi.c link_state block")
+old_pool_cfg = "  nw_wifi_buffer_pool_configure(1024 * 1024);"
+new_pool_cfg = "  nw_wifi_buffer_pool_configure(16 * 1024 * 1024);"
+old_wmi_rddm = (
+    "  ddr_check(ab);\n"
+    "  int rddm_rc = mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl);\n"
+    '  lx_log(3, "stuck: asking for the RAM dump: %d", rddm_rc);\n'
+    "  wmi_stuck_rearm_at = lx_now_ms() + (rddm_rc ? 10000ULL : 15000ULL);"
+)
+new_wmi_rddm = """  u64 now_stuck = lx_now_ms();
+  u64 last_stuck = READ_ONCE(opd2404_wmi_stuck_last_ms);
+  if (last_stuck && now_stuck - last_stuck > 30000ULL)
+    __atomic_store_n(&opd2404_wmi_stuck_streak, 0u, __ATOMIC_RELEASE);
+  WRITE_ONCE(opd2404_wmi_stuck_last_ms, now_stuck);
+  unsigned streak = __atomic_add_fetch(&opd2404_wmi_stuck_streak, (unsigned)events, __ATOMIC_ACQ_REL);
+  if (streak < 3u) {
+    lx_log(3, "stuck: wmi timeout observed (%u/3, skipping forced RDDM)", streak);
+    WRITE_ONCE(wmi_stuck_cooldown, false);
+    wmi_stuck_rearm_at = 0;
+  } else {
+    __atomic_store_n(&opd2404_wmi_stuck_streak, 0u, __ATOMIC_RELEASE);
+    ddr_check(ab);
+    int rddm_rc = mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl);
+    lx_log(3, "stuck: asking for the RAM dump after 3 consecutive timeouts: %d", rddm_rc);
+    wmi_stuck_rearm_at = lx_now_ms() + (rddm_rc ? 10000ULL : 15000ULL);
+  }"""
+if wifi_c_source.count(old_pool_cfg) != 1 or wifi_c_source.count(old_wmi_rddm) != 1:
+    raise SystemExit("Review nw_wifi.c buffer pool or wmi_stuck block")
 board_wifi_c = output / "opd2404" / wifi_c_path.name
 board_wifi_c.write_text(
     wifi_c_source.replace(old_link_state_head, new_link_state_head, 1)
                  .replace(old_link_state_tail, new_link_state_tail, 1)
+                 .replace(old_pool_cfg, new_pool_cfg, 1)
+                 .replace(old_wmi_rddm, new_wmi_rddm, 1)
 )
 # Capture the actual AKM after the supplicant has selected the AP, while the
 # cfg80211 BSS reference still belongs to the association request.
@@ -936,32 +1090,6 @@ control_source = replace_once(control_source, assoc, assoc + """
     extern void opd2404_wifi_record_assoc(const struct cfg80211_bss *, u32);
     opd2404_wifi_record_assoc(assoc_request.bss, akm);""")
 board_control.write_text(control_source)
-# Apply policy through mac80211 so its dynamic_ps_forced_timeout is also
-# set. Only the wireless worker calls this, including the AWDL transitions.
-with board_control.open("a") as out:
-    out.write(r"""
-extern int opd2404_awdl_awake, opd2404_ps_programmed;
-int opd2404_wifi_set_ps_policy(int awake) {
-  WRITE_ONCE(opd2404_awdl_awake, !!awake);
-  if (!primary || !primary->ieee80211_ptr || !netif_running(primary)) {
-    WRITE_ONCE(opd2404_ps_programmed, 0);
-    return -ENETDOWN;
-  }
-  struct wireless_dev *wdev = primary->ieee80211_ptr;
-  if (wdev->ps == !awake && wdev->ps_timeout == 200) return 0;
-  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
-  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
-  wiphy_lock(wdev->wiphy);
-  int err = rdev->ops->set_power_mgmt(wdev->wiphy, primary, !awake, 200);
-  if (!err) {
-    wdev->ps = !awake;
-    wdev->ps_timeout = 200;
-  }
-  wiphy_unlock(wdev->wiphy);
-  return err;
-}
-""")
-source = recipe.read_text()
 replacements = {
     "subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()": repr(str(compiler)),
     "Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'": repr(llvm.as_posix()),
@@ -1000,7 +1128,21 @@ overrides = (
     f"        src = Path({str(board_wifi_c)!r})\n"
 )
 source = source.replace(job, overrides + job)
-source = replace_once(source, "jobs = []", f"flags += ['-I', {str(root / 'package')!r}]\njobs = []")
+source = replace_once(
+    source,
+    "'-I', str(module / 'shim/include')",
+    f"'-I', {str(output / 'opd2404')!r}, '-I', str(module / 'shim/include')",
+)
+source = replace_once(
+    source,
+    "command = [clang, '-c', *extra, *flags,",
+    f"command = [clang, '-c', '-I', {str(output / 'opd2404')!r}, *extra, *flags,",
+)
+source = replace_once(
+    source,
+    "jobs = []",
+    f"flags += ['-I', {str(root / 'package')!r}, '-DDP_RXDMA_BUF_RING_SIZE=4096', '-DDP_RX_MAC_BUF_RING_SIZE=2048']\njobs = []",
+)
 board_symbols = (
     '_nw_wifi_set_platform', '_nw_wifi_restarts', '_nw_wifi_power_save', '_nw_wifi_power_save_state',
     '_opd2404_ath12k_awdl_start', '_opd2404_ath12k_awdl_stop',

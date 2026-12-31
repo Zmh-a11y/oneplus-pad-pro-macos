@@ -292,6 +292,22 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     assert((hw.wlan_en[1] & OPD2404_WIFI_GPIO_OUT_HIGH) == 0u);
     assert((hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u) == 1u);
 
+    /* Link-Down safety: when endpoint_reachable=true but live DBI LTSSM != L0, NEVER touch kOpdWifiMmioCfg */
+    memset(&hw, 0, sizeof(hw));
+    hw.cfg[0] = 0x110717cbu;
+    hw.dbi[OPD2404_WIFI_DBI_PORT_DEBUG0_OFF / 4u] = 0x00u;
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = (1u << 31);
+    hw.wlan_en[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
+    hw.perst[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
+    assert(!opd2404_wifi_pci_suspend_sequence(&ops, &hw, true));
+    assert((hw.perst[1] & OPD2404_WIFI_GPIO_OUT_HIGH) == 0u);
+    assert((hw.wlan_en[1] & OPD2404_WIFI_GPIO_OUT_HIGH) == 0u);
+    assert((hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u) == 1u);
+    for (unsigned i = 0; i < hw.log_count; ++i) {
+        assert(hw.log[i].space != kOpdWifiMmioCfg);
+    }
+
     /* Pending vs verified session semantics: A -> B fails => A stays preserved! */
     struct opd2404_wifi_saved_session verified, pending;
     memset(&verified, 0, sizeof(verified));

@@ -1,19 +1,36 @@
 --- a/nw_cfg80211_control.c
 +++ b/nw_cfg80211_control.c
-@@ -434,6 +434,19 @@
+@@ -496,6 +496,36 @@
    if (enabled) radio_enabled = result == 0;
    rtnl_unlock(); return result;
  }
 +/* Lets the radio sleep between the beacons while nothing is sent, as nl80211_set_power_save does. cfg80211 applies wdev->ps again
 + * each time the interface is opened, so it holds for later joins too. */
++extern int opd2404_ps_programmed, opd2404_ps_last_err, opd2404_ps_valid;
++extern int opd2404_ath12k_sync_ps(struct wireless_dev *wdev, int want);
 +int nw_cfg80211_set_power_save(int enabled) {
 +  if (!primary) return -ENODEV;
 +  struct wireless_dev *wdev = primary->ieee80211_ptr;
 +  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
 +  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
++  int timeout = wdev->ps_timeout > 0 ? wdev->ps_timeout : 200;
++  bool want = enabled != 0;
 +  rtnl_lock(); wiphy_lock(wdev->wiphy);
-+  int result = rdev->ops->set_power_mgmt(wdev->wiphy, primary, enabled != 0, wdev->ps_timeout);
-+  if (!result) wdev->ps = enabled != 0;
++  WRITE_ONCE(opd2404_ps_last_err, 0);
++  int result = rdev->ops->set_power_mgmt(wdev->wiphy, primary, want, timeout);
++  if (!result) {
++    int hw_err = READ_ONCE(opd2404_ps_last_err);
++    if (hw_err) {
++      result = hw_err;
++    } else if (!READ_ONCE(opd2404_ps_valid) || READ_ONCE(opd2404_ps_programmed) != (want ? 1 : 0)) {
++      /* mac80211 can return success without sending WMI for an unchanged policy. */
++      result = opd2404_ath12k_sync_ps(wdev, want ? 1 : 0);
++    }
++    if (!result) {
++      wdev->ps = want;
++      wdev->ps_timeout = timeout;
++    }
++  }
 +  wiphy_unlock(wdev->wiphy); rtnl_unlock();
 +  return result;
 +}
@@ -22,27 +39,49 @@
    if (primary && observer.ready) observer.ready(primary);
 --- a/nw_mainline.c
 +++ b/nw_mainline.c
-@@ -166,6 +166,49 @@
-   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
-   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+@@ -214,12 +214,122 @@
+   nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
+   nw_wifi_stats.stage = 4;
  }
 +/* Power saving of the radio. Three links lost within ten minutes of use turn it off until the next start: an access point that
 + * cannot serve a sleeping station must not cost the connection. A link lost right after a wake is the sleep's doing and not counted. */
 +#define SAVING_LOST_MAX 3
 +#define SAVING_LOST_MS 600000
 +#define SAVING_WAKE_MS 15000
-+static struct { bool wanted, applied, given_up; unsigned lost; int result; u64 since, retry_at; } saving;
++#define SAVING_RETRY_MAX 5
++static struct { bool wanted, applied, given_up, synced, force_off; unsigned lost, retries; int result; u64 since, retry_at; } saving;
++extern int opd2404_awdl_awake, opd2404_ps_programmed, opd2404_ps_last_err, opd2404_ps_valid;
++/* Invalidate the old station's hardware state without changing policy or loss history. */
++static void saving_reset_locked(void) {
++  WRITE_ONCE(opd2404_ps_valid, 0);
++  WRITE_ONCE(opd2404_ps_programmed, 0);
++  WRITE_ONCE(opd2404_ps_last_err, 0);
++  saving.synced = false; saving.retries = 0; saving.retry_at = 0; saving.result = 0;
++}
++void opd2404_wifi_ps_reset(void) {
++  lx_shared_spin_lock(&boundary_lock);
++  saving_reset_locked();
++  lx_shared_spin_unlock(&boundary_lock);
++}
+ static void clear_connection(unsigned state) {
++  saving_reset_locked();
+   memset(&association, 0, sizeof(association));
+   status.tx_rate_100kbps = 0;
+   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
+   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+ }
 +int nw_cfg80211_set_power_save(int enabled);
 +static void saving_link_lost(void) { /* boundary_lock held */
 +  u64 now = lx_now_ms();
 +  if (!saving.applied || saving.given_up) return;
 +  if (wake_count && now - wakes[wake_count - 1].since < SAVING_WAKE_MS) return;
 +  if (!saving.lost || now - saving.since > SAVING_LOST_MS) { saving.lost = 0; saving.since = now; }
-+  if (++saving.lost >= SAVING_LOST_MAX) saving.given_up = true;
++  if (++saving.lost >= SAVING_LOST_MAX) { saving.given_up = true; saving.retries = 0; saving.retry_at = 0; }
 +}
 +void nw_wifi_power_save(int enabled) {
 +  lx_shared_spin_lock(&boundary_lock);
-+  saving.wanted = enabled != 0; saving.given_up = false; saving.lost = 0; saving.result = 0; saving.retry_at = 0;
++  saving.wanted = enabled != 0; saving.given_up = false; saving.lost = 0; saving.retries = 0;
++  saving.result = 0; saving.retry_at = 0; saving.synced = false; saving.force_off = false;
 +  lx_shared_spin_unlock(&boundary_lock);
 +}
 +/* 0 off, 1 on, 2 given up; lost: links lost in the present ten minutes; result: what the driver answered last. */
@@ -53,26 +92,77 @@
 +  if (result) *result = saving.result;
 +  lx_shared_spin_unlock(&boundary_lock); return state;
 +}
-+static void saving_apply(void) { /* wireless worker */
++static bool saving_hw_matches(bool want) { /* boundary_lock held */
++  /* An idle station can defer programming. Once up, even OFF needs a successful WMI command. */
++  if (READ_ONCE(opd2404_ps_last_err) || (status.state == NW_STA_UP && !READ_ONCE(opd2404_ps_valid))) return false;
++  return (READ_ONCE(opd2404_ps_programmed) != 0) == want;
++}
++static int saving_apply(void) { /* wireless worker */
 +  lx_shared_spin_lock(&boundary_lock);
-+  bool want = saving.wanted && !saving.given_up, change = want != saving.applied && !stopping && radio.enabled && !radio.pending;
++  bool want = saving.wanted && !saving.given_up && !READ_ONCE(opd2404_awdl_awake);
++  bool hw_match = saving_hw_matches(want);
++  bool need_hw = !want || status.state == NW_STA_UP;
++  if (saving.synced && need_hw && !hw_match) saving.synced = false;
++  bool already_applied = (want == saving.applied);
++  bool force_off = saving.force_off && !want;
++  bool change = (!already_applied || force_off || (!saving.synced && need_hw)) && !stopping && radio.enabled && !radio.pending;
 +  bool lost = saving.given_up;
 +  if (saving.retry_at && lx_now_ms() < saving.retry_at) change = false;
++  if (saving.retries >= SAVING_RETRY_MAX) change = false;
 +  lx_shared_spin_unlock(&boundary_lock);
-+  if (!change || !nw_cfg80211_primary()) return;
++  if (!change) return 0;
++  if (!nw_cfg80211_primary()) return -ENETDOWN;
++  if (already_applied && !force_off && need_hw && hw_match) {
++    lx_shared_spin_lock(&boundary_lock);
++    saving.synced = true; saving.retries = 0; saving.retry_at = 0; saving.result = 0;
++    lx_shared_spin_unlock(&boundary_lock);
++    return 0;
++  }
 +  int result = nw_cfg80211_set_power_save(want);
 +  lx_shared_spin_lock(&boundary_lock);
-+  saving.result = result;
-+  saving.retry_at = !want && result ? lx_now_ms() + 5000 : 0;
-+  if (!result) saving.applied = want;
-+  if (want && result) saving.given_up = true; /* not asked again by itself */
++  bool confirmed = !result && saving_hw_matches(want);
++  saving.result = result ? result : (need_hw && !confirmed ? -EAGAIN : 0);
++  if (confirmed) {
++    saving.applied = want; saving.synced = true; saving.force_off = false; saving.retries = 0; saving.retry_at = 0;
++  } else if (!result && !need_hw) {
++    saving.applied = want; saving.synced = false; saving.force_off = false; saving.retries = 0; saving.retry_at = 0;
++  } else {
++    saving.synced = false;
++    if (saving.retries < SAVING_RETRY_MAX) ++saving.retries;
++    if (want && saving.retries >= SAVING_RETRY_MAX) {
++      saving.given_up = true; saving.retries = 0; saving.retry_at = 0; saving.force_off = true;
++    } else if (saving.retries < SAVING_RETRY_MAX) {
++      saving.retry_at = lx_now_ms() + 5000;
++    } else {
++      saving.retry_at = 0;
++    }
++  }
++  int out = saving.result;
 +  lx_shared_spin_unlock(&boundary_lock);
-+  lx_log(result ? 4 : 6, "wifi: power saving %s%s: %d", want ? "on" : "off", lost ? " after lost links" : "", result);
++  lx_log(out ? 4 : 6, "wifi: power saving %s%s: %d", want ? "on" : "off", lost ? " after lost links" : "", out);
++  return out;
++}
++int opd2404_wifi_set_ps_policy(int awake) {
++  WRITE_ONCE(opd2404_awdl_awake, !!awake);
++  lx_shared_spin_lock(&boundary_lock);
++  saving.retry_at = 0;
++  saving.retries = 0;
++  saving.synced = false;
++  bool online = !stopping && radio.enabled && !radio.pending;
++  lx_shared_spin_unlock(&boundary_lock);
++  struct net_device *dev = nw_cfg80211_primary();
++  if (!online || !dev || !dev->ieee80211_ptr || !netif_running(dev)) {
++    opd2404_wifi_ps_reset();
++    return -ENETDOWN;
++  }
++  int err = saving_apply();
++  if (awake && !err && READ_ONCE(opd2404_ps_programmed)) return -EAGAIN;
++  return err;
 +}
  /* Flush the previous owner before the next process can dequeue a command. */
  static void change_control(bool online) {
    lx_shared_spin_lock(&boundary_lock);
-@@ -275,7 +318,7 @@
+@@ -341,7 +451,7 @@
        lx_shared_spin_unlock(&boundary_lock); complete_join(operation_id, NW_RES_OK); return;
      }
      if (!result && status.state == NW_STA_UP) {
@@ -81,7 +171,7 @@
        lx_shared_spin_unlock(&boundary_lock);
        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_UNSPECIFIED);
        return;
-@@ -283,7 +326,7 @@
+@@ -349,7 +459,7 @@
      break;
    case NW_CONTROL_SET_OPERSTATE:
      if (!result && status.state == NW_STA_UP) {
@@ -90,7 +180,7 @@
        lx_shared_spin_unlock(&boundary_lock);
        if (nw_events.link_lost) nw_events.link_lost(WLAN_REASON_UNSPECIFIED);
        return;
-@@ -291,6 +334,7 @@
+@@ -357,6 +467,7 @@
      break;
    case NW_CONTROL_DISCONNECTED: {
      bool notify = status.state == NW_STA_UP;
@@ -98,15 +188,15 @@
      bool failed_join = join_waiting; join_waiting = false;
      clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
      lx_shared_spin_unlock(&boundary_lock);
-@@ -327,6 +371,7 @@
-   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
-   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack = scan_id = scan_on_air = join_id = 0;
-   adopted = scan_started = false; cache_floor = 0; page_count = 0; tx_accepted = NULL;
+@@ -394,6 +505,7 @@
+   memzero_explicit(&ui, sizeof(ui)); ui_seq = 0; ui_wake = false; bss_count = rx_drops = 0; scan_ack = scan_id = scan_on_air = join_id = 0;
+   adopted = scan_started = false; scan_abort_pending = false; scan_abort_deadline = 0;
+   cache_floor = 0; page_count = 0; tx_accepted = NULL;
 +  memset(&saving, 0, sizeof(saving));
    memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
    join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
    INIT_WORK(&transmit_work, transmit_run);
-@@ -536,6 +581,7 @@
+@@ -621,6 +733,7 @@
        lx_log(4, "wifi: radio request failed: %d", result);
      }
    }

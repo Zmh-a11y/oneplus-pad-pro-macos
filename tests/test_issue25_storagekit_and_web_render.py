@@ -28,6 +28,10 @@ EXCLUDED_VOLGROUP_DAEMONS = (
     "fsck_apfs",
     "mount_apfs",
     "newfs_apfs",
+    "opendirectoryd",
+    "sysadminctl",
+    "fdesetup",
+    "odutil",
 )
 
 EXCLUDED_SIBLING_DAEMONS = (

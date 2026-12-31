@@ -87,6 +87,18 @@ class AssemblyResult:
     outputs: dict = field(default_factory=dict)
 
 
+def wifi_mac_from_ecid(ecid: bytes) -> bytes:
+    """与板级 WifiProbe/ShengEthernet 驱动完全一致的 FNV-1a 派生 Wi-Fi/en0 MAC。"""
+    if len(ecid) != 8 or not any(ecid):
+        raise ValueError("需要有效的 8 字节 unique-chip-id")
+    value = 0xCBF29CE484222325
+    for byte in ecid:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    address = bytearray(value.to_bytes(8, "little")[:6])
+    address[0] = (address[0] & 0xFE) | 2
+    return bytes(address)
+
+
 def apple_identity_from_ecid(ecid: bytes) -> dict[str, str]:
     """安装、离线暂存和 OTA 都能取得原始 8 字节 ECID，无需另外持久化随机身份。"""
     if len(ecid) != 8 or not any(ecid):
@@ -119,7 +131,7 @@ def derive_device_identity(tablet_serial):
     # 固定偏移完成写入前，保留 12 字节序列号槽和原有可选 NUL。
     if tablet_serial == "template":
         codes["board_serial"] = codes["board_serial"].ljust(12, "\0")
-    return dict(wifi_mac=mac(b"wifi"), bt_mac=mac(b"bluetooth"),
+    return dict(wifi_mac=wifi_mac_from_ecid(bytes(ecid)).hex(":"), bt_mac=mac(b"bluetooth"),
                 unique_chip_id=ecid.hex().upper(),
                 **codes,
                 system_uuid=str(uuid.uuid5(uuid.NAMESPACE_URL, "org.unixnu.caihong:" + seed.hex())).upper())
@@ -363,6 +375,8 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
             raise ValueError("根窗口超出板级分区容量")
         steps += INSTALL_STEPS
     sources = {path.resolve() for path in inputs.values()}
+    if firmware_dir is not None:
+        sources.add((Path(firmware_dir) / f"boot_{slot}.img").resolve())
     for target in (root, data, boot, boot_image):
         if target is None:
             continue
@@ -476,7 +490,6 @@ BOARD_PRELINK_EXTRA_ROOTS = (
     "com.apple.driver.AppleActuatorDriver",
     "com.apple.filesystems.webdav",
     "com.apple.filesystems.autofs",
-    "com.apple.filesystems.smbfs",
     "com.apple.nke.l2tp",
     "com.apple.nke.pppoe",
 )
@@ -658,7 +671,12 @@ def _compose_components(inputs, stage, *, install_id=None):
             out.write(bytes(-length % 8))
             end = out.tell()
             out.seek(start)
-            executable = "/Contents/MacOS/" in name or source.stat().st_mode & 0o111
+            executable = (
+                "/Contents/MacOS/" in name
+                or name.startswith("bin/")
+                or (name.startswith("lib/") and name.endswith(".dylib"))
+                or source.stat().st_mode & 0o111
+            )
             mode = modes.get(name, 0o755 if executable else 0o644)
             out.write(struct.pack("<IIQQ", len(raw), mode, source.stat().st_size, length))
             out.seek(end)
@@ -819,16 +837,9 @@ def apply_board_identity(adt: bytearray) -> dict[str, str]:
     off, length = chosen.get("unique-chip-id", (0, 0))
     ecid = bytes(adt[off:off + length])
     codes = apple_identity_from_ecid(ecid)
-    off, length = chosen.get("mac-address-wifi0", (0, 0))
-    rom = bytes(adt[off:off + length])
-    if not any(rom):
-        # 早期直启 ADT 没有显式 Wi-Fi 地址，采用板级驱动同样的 FNV-1a 映射。
-        value = 0xCBF29CE484222325
-        for byte in ecid:
-            value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-        address = bytearray(value.to_bytes(8, "little")[:6])
-        address[0] = (address[0] & 0xFE) | 2
-        rom = bytes(address)
+    # 始终与板级 WifiProbe/ShengEthernet 驱动保持同一 FNV-1a(unique-chip-id) 派生规则，
+    # 避免历史 SHA256 mac-address-wifi0 导致 NVRAM ROM 与 en0 硬件 MAC 不一致。
+    rom = wifi_mac_from_ecid(ecid)
     bank = v3_nvram_bank(codes["mlb"], rom)
     mlb = codes["mlb"].encode("ascii") + b"\0"
     _set_adt_property(adt, (), "serial-number", codes["board_serial"].encode("ascii") + b"\0")
@@ -1007,7 +1018,11 @@ def _stamp(plan, stage, *, verified_fw=None):
     shutil.copyfile(policy, stage / "root.vroot")
     if valid_adt and existing_ecid:
         # 仅在成功生成匹配的 ADT 和根策略后，让组装结果反映实际继承的身份。
-        plan.identity.update(unique_chip_id=existing_ecid, **codes)
+        plan.identity.update(
+            unique_chip_id=existing_ecid,
+            wifi_mac=wifi_mac_from_ecid(bytes.fromhex(existing_ecid)).hex(":"),
+            **codes,
+        )
 
 
 def _seed_data(plan, target):

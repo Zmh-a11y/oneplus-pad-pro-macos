@@ -16,7 +16,8 @@ struct Timing {
 
 // Programs MDSS_TOP UBWC, LM0..3, PP0..3, DSC_CMN + DSC0..3, VIG0..3, INTF1/2
 // (timing engines left disabled so caller can finish LP11 panel DCS init first),
-// and CTL0 + initial flush.
+// and CTL0 + initial flush. The caller masks shared MDP interrupts under
+// the vblank lock before programming the core.
 template <class Write>
 inline void programCore(Write wr, const dsc::Lane (&dscLanes)[4], const Timing &m,
                         uint32_t splashPa, uint32_t ubwcStatic, uint32_t fmt, uint32_t pat,
@@ -26,11 +27,7 @@ inline void programCore(Write wr, const dsc::Lane (&dscLanes)[4], const Timing &
     wr(0x150u, 3u);
     wr(0x154u, 1u);
 
-    // 2. Mask all MDP interrupts cleanly; vblank/underrun will be re-armed by caller.
-    wr(0x1010u, 0u);
-    wr(0x1018u, 0xffffffffu);
-
-    // 3. Layer Mixers LM0..3 (four 750x2120 mixers, split-left/right on odd indices).
+    // 2. Layer Mixers LM0..3 (four 750x2120 mixers, split-left/right on odd indices).
     const uint32_t sliceW = m.width / 4u;
     const uint32_t sliceSz = (m.height << 16) | sliceW;
     for (unsigned i = 0; i < 4u; ++i) {
@@ -53,15 +50,15 @@ inline void programCore(Write wr, const dsc::Lane (&dscLanes)[4], const Timing &
         wr(pp + 0xe0u, 1u);
     }
 
-    // 4. MERGE_3D_0..1 (bypass; DSC dual-core multiplex merges inside wrapper).
+    // 3. MERGE_3D_0..1 (bypass; DSC dual-core multiplex merges inside wrapper).
     wr(0x4f000u, 0u); wr(0x4f004u, 0u);
     wr(0x50000u, 0u); wr(0x50004u, 0u);
 
-    // 5. DSC 1.2 common & four encoder lanes (750x20 slices, 8 bpc, 8 bpp).
+    // 4. DSC 1.2 common & four encoder lanes (750x20 slices, 8 bpc, 8 bpp).
     for (unsigned i = 0; i < 4u; ++i)
         dsc::program(wr, i, dscLanes[i]);
 
-    // 6. VIG0..3 initial scanout pointing at the boot splash/blank buffer (750px slices).
+    // 5. VIG0..3 initial scanout pointing at the boot splash/blank buffer (750px slices).
     for (unsigned i = 0; i < 4u; ++i) {
         const uint32_t p = 0x5000u + i * 0x2000u;
         wr(p + 0x00u, sliceSz);
@@ -87,7 +84,7 @@ inline void programCore(Write wr, const dsc::Lane (&dscLanes)[4], const Timing &
         wr(p + 0x1a00u, 0u); // CSC10 off
     }
 
-    // 7. INTF1 (left DSI0) & INTF2 (right DSI1) video timing engines (keep EN=0 for now).
+    // 6. INTF1 (left DSI0) & INTF2 (right DSI1) video timing engines (keep EN=0 for now).
     // Match sde_hw_setup_split_pipe (sde_hw_top.c:138-179, SDE_MDP_PERIPH_TOP_0_REMOVED):
     // enable dual-DSI split display so master INTF1 gates INTF2 cleanly.
     wr(0x1028u, 0u); // SSPP_SPARE
@@ -123,7 +120,7 @@ inline void programCore(Write wr, const dsc::Lane (&dscLanes)[4], const Timing &
         wr(itf + 0x294u, 0u);
     }
 
-    // 8. CTL0 active-CTL topology (VIG0..3 -> LM0..3 -> DSC0..3 -> INTF1/2).
+    // 7. CTL0 active-CTL topology (VIG0..3 -> LM0..3 -> DSC0..3 -> INTF1/2).
     wr(0x16014u, 0xf0000000u); // CTL_TOP: ACTIVE_CTL
     wr(0x160e0u, 0x00000001u);
     wr(0x160e4u, 0u);          // CTL_MERGE_3D_ACTIVE

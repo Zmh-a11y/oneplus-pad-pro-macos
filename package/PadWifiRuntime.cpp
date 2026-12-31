@@ -61,8 +61,10 @@ volatile uint32_t *gMsiDbi;
 volatile uint32_t *bootRegs;
 unsigned bhiOffset;
 volatile uint32_t gMsiCount, gMsiBits;
-bool gMsiLineAttached, gMsiStorm;
+bool gMsiLineAttached;
 int gMsiAttachRc = -1;
+uint32_t gMsiResumeCount = 0;
+uint32_t gLastObservedEe = 2u;
 unsigned runtimeStage, logGeneration, dpSnapGen;
 nw_wifi_status reportStation{};
 nw_control_stats reportControl{};
@@ -105,7 +107,7 @@ unsigned reconnectTimeouts;
 // Allow all four scan slots (22 s), three joins (30 s), worker polling
 // and a final lease observation. Never extend this on a busy poll.
 constexpr uint64_t kReconnectWindowMs = 4 * 22000ULL + 3 * 30000ULL + 30000ULL;
-constexpr unsigned kBootMsgCap = 64;
+constexpr unsigned kBootMsgCap = 256;
 struct BootMessage { unsigned seq; char line[128]; };
 BootMessage bootMessages[kBootMsgCap]{};
 unsigned bootCount, nextMessage = 1;
@@ -135,8 +137,12 @@ void pLog(int level, const char *line) {
         strlcpy(startupMessage, line, sizeof(startupMessage));
         __atomic_add_fetch(&logGeneration, 1u, __ATOMIC_RELEASE);
     }
-    if (runtimeEvent || (startup && (joinProgress || !strncmp(line, "wifi: Data firmware", 19) ||
-        !strncmp(line, "chip_id", 7) || !strncmp(line, "qmi ", 4) || !strncmp(line, "firmware", 8)))) {
+    const bool srngDumpSpam = !strncmp(line, "dst srng id ", 12) ||
+        !strncmp(line, "src srng id ", 12) ||
+        !strncmp(line, "CE_id ", 6) ||
+        !strncmp(line, "group_id ", 9);
+    if (!srngDumpSpam && (runtimeEvent || (startup && (joinProgress || !strncmp(line, "wifi: Data firmware", 19) ||
+        !strncmp(line, "chip_id", 7) || !strncmp(line, "qmi ", 4) || !strncmp(line, "firmware", 8))))) {
         const unsigned seq = __atomic_add_fetch(&bootCount, 1u, __ATOMIC_RELAXED);
         auto &record = bootMessages[(seq - 1) % kBootMsgCap];
         __atomic_store_n(&record.seq, 0u, __ATOMIC_RELEASE);
@@ -205,8 +211,7 @@ void msiIrq(void *) {
     if (status == 0xffffffffu) {
         // Link/DBI read fault: mask SPI 141 permanently and fall back to polling.
         if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
-        gMsiAttached = false;
-        gMsiStorm = true;
+        __atomic_store_n(&gMsiState, kMsiStormMuted, __ATOMIC_RELEASE);
         sheng_wifi_wake();
         return;
     }
@@ -223,8 +228,7 @@ void msiIrq(void *) {
         gMsiDbi[kMsiEnable0 / 4] = 0u;
         __asm__ volatile("dsb sy" ::: "memory");
         if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
-        gMsiAttached = false;
-        gMsiStorm = true;
+        __atomic_store_n(&gMsiState, kMsiStormMuted, __ATOMIC_RELEASE);
     }
     sheng_wifi_wake();
 }
@@ -232,7 +236,7 @@ void msiIrq(void *) {
 void msiProgramAndAttach() {
     uint32_t enableMsi = 1u;
     PE_parse_boot_argn("wifi-msi", &enableMsi, sizeof(enableMsi));
-    if (!enableMsi || !gMsiDbi || gMsiStorm) return;
+    if (!enableMsi || !gMsiDbi || __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiStormMuted) return;
     gMsiDbi[kMsiAddrLo / 4] = static_cast<uint32_t>(gArena.iova);
     gMsiDbi[kMsiAddrHi / 4] = static_cast<uint32_t>(gArena.iova >> 32);
     gMsiDbi[kMsiMask0 / 4] = 0u;
@@ -259,18 +263,36 @@ void msiSuspendAndMask() {
     if (gMsiLineAttached && armcpu_spi_mask) {
         (void)armcpu_spi_mask(32u + kMsiSpi, true);
     }
-    gMsiAttached = false;
+    uint32_t attached = kMsiAttached;
+    __atomic_compare_exchange_n(&gMsiState, &attached, kMsiIdle, false,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 void maybeActivateMsiMode() {
-    if (!gMsiAttached && gMsiLineAttached && !gMsiStorm &&
-        __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE) >= 4u) {
-        gMsiAttached = true;
-        nw_wifi_irq_mode(1);
-        native_wifi_logf(6, "wifi: DWC iMSI SPI %u active (count=%u bits=0x%x)",
-                         kMsiSpi, __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED),
-                         __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED));
+    if (!gMsiLineAttached || __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) != kMsiIdle) return;
+    if (__atomic_load_n(&reportEe, __ATOMIC_ACQUIRE) != 2u) return;
+    const uint32_t msiNow = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+    if (msiNow - gMsiResumeCount < 4u) return;
+    // 仅在准备切换至 iMSI 模式的瞬间先核验本地 Root Port LTSSM 仍处于 L0，再确认 MHI 执行环境，避免掉线后访问 BAR0 触发 NOC 挂死。
+    if (gMsiDbi) {
+        const uint32_t dbg = gMsiDbi[0x728 / 4];
+        if (dbg == 0xffffffffu || (dbg & 0x3fu) != 0x11u) return;
     }
+    if (bootRegs && bootRegs[(bhiOffset + 0x28) / 4] != 2u) return;
+    // 仅允许从 kMsiIdle(0) 原子跃迁至 kMsiAttached(1)；若 msiIrq() 已置 kMsiStormMuted(2) 则拒绝覆盖。
+    uint32_t expected = kMsiIdle;
+    if (!__atomic_compare_exchange_n(&gMsiState, &expected, kMsiAttached, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    nw_wifi_irq_mode(1);
+    if (__atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) != kMsiAttached) {
+        nw_wifi_irq_mode(0);
+        return;
+    }
+    native_wifi_logf(6, "wifi: DWC iMSI SPI %u active (count=%u bits=0x%x)",
+                     kMsiSpi, msiNow,
+                     __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED));
 }
 }
 extern "C" void opd2404_wifi_link_transition(bool up, uint32_t operation) {
@@ -504,10 +526,12 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         __atomic_load_n(&inputStalls, __ATOMIC_RELAXED),
         __atomic_load_n(&stallRecoveries, __ATOMIC_RELAXED),
         __atomic_load_n(&bootRetries, __ATOMIC_RELAXED),
-        gMsiLineAttached ? 1u : 0u, gMsiAttached ? 1u : 0u,
+        gMsiLineAttached ? 1u : 0u,
+        __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiAttached ? 1u : 0u,
         __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED),
         __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED),
-        gMsiAttachRc, gMsiStorm ? 1u : 0u,
+        gMsiAttachRc,
+        __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiStormMuted ? 1u : 0u,
         __atomic_load_n(&sleepCycles, __ATOMIC_RELAXED),
         __atomic_load_n(&suspendFailures, __ATOMIC_RELAXED),
         __atomic_load_n(&wakeRecoveries, __ATOMIC_RELAXED),
@@ -622,6 +646,11 @@ extern "C" void opd2404_wifi_start(bool trained) {
     bool pciReady = trained;
     bool teardownPending = false;
     bool resetWindow = true, physicalWake = false;
+    auto pcieLinkInL0 = [&]() -> bool {
+        if (!gMsiDbi) return true;
+        const uint32_t dbg = gMsiDbi[0x728 / 4];
+        return dbg != 0xffffffffu && (dbg & 0x3fu) == 0x11u;
+    };
     auto suspendPci = [&]() {
         teardownPending = !opd2404_wifi_suspend_pci || !opd2404_wifi_suspend_pci();
         if (teardownPending) __atomic_add_fetch(&suspendFailures, 1u, __ATOMIC_RELAXED);
@@ -664,7 +693,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (isResume || attempt > 1) {
                 if (attempt > 1) __atomic_add_fetch(&bootRetries, 1u, __ATOMIC_RELAXED);
                 setStage(2); // Keep sysctl off BAR0 while PCIe0 resets/retrains.
-                if (pciReady) {
+                if (pciReady && pcieLinkInL0()) {
                     const uint32_t ep = gCfg[0];
                     if (ep == 0x110717cbu) {
                         gCfg[1] = (gCfg[1] & 0xffffu) & ~4u;
@@ -700,8 +729,9 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 continue;
             }
             board.msi_cap = gMsiCap;
-            gMsiAttached = false;
-            gMsiStorm = false;
+            __atomic_store_n(&gMsiState, kMsiIdle, __ATOMIC_RELEASE);
+            gMsiResumeCount = 0u;
+            gLastObservedEe = 2u;
             __atomic_store_n(&gMsiCount, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gMsiBits, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&gMsiPending, 0u, __ATOMIC_RELEASE);
@@ -729,6 +759,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             setStage(4);
             nw_wifi_irq_mode(0);
             const uint64_t bootStartMs = pNow();
+            uint64_t nextBootEeCheck = bootStartMs + 5000;
             while (!ready) {
                 if (sleepRequested()) {
                     nw_wifi_stop();
@@ -743,6 +774,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
                     nw_wifi_status st{}; nw_wifi_status_get(&st);
                     memcpy(radioMac, st.mac, sizeof(radioMac));
                     msiProgramAndAttach();
+                    gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                    gLastObservedEe = 2u;
                     controlSession = controlReady();
                     if (!controlSession) {
                         // launchd may still be restarting the old process.
@@ -761,15 +794,23 @@ extern "C" void opd2404_wifi_start(bool trained) {
                           netAttached ? 1 : 0);
                     break;
                 }
-                const uint64_t elapsed = pNow() - bootStartMs;
-                const uint32_t curEe = bootRegs[(bhiOffset + 0x28) / 4];
-                // MHI EE 4 = RDDM (crash dump), EE >= 8 = dead/unmapped link (0xffffffff).
-                const bool fwDead = elapsed >= 5000 && (curEe == 4 || curEe >= 8);
+                const uint64_t nowMs = pNow();
+                const uint64_t elapsed = nowMs - bootStartMs;
+                uint32_t curEe = 2u;
+                bool fwDead = false;
+                if (elapsed >= 5000 && nowMs >= nextBootEeCheck) {
+                    nextBootEeCheck = nowMs + 100;
+                    curEe = bootRegs[(bhiOffset + 0x28) / 4];
+                    // MHI EE 3 = RDDM (crash dump), EE >= 8 = dead/unmapped link (0xffffffff).
+                    fwDead = (curEe == 3u || curEe >= 8u);
+                }
                 if (elapsed >= kBootTimeoutMs || fwDead) {
+                    if (!fwDead) curEe = bootRegs[(bhiOffset + 0x28) / 4];
+                    const uint32_t curBhi = curEe < 8u ? bootRegs[(bhiOffset + 0x2c) / 4] : 0xffffffffu;
                     IOLog("OPD2404 ath12k: %s attempt %u bringup %s after %llu ms (driver=%u err=%d ee=%x bhi=%x)\n",
                           isResume ? "resume" : "boot", attempt, fwDead ? "firmware fault" : "timed out",
                           (unsigned long long)elapsed, nw_wifi_stats.stage, nw_wifi_stats.last_err,
-                          curEe, bootRegs[(bhiOffset + 0x2c) / 4]);
+                          curEe, curBhi);
                     nw_wifi_stop();
                     controlKickClient();
                     gCfg[1] = (gCfg[1] & 0xffff) & ~4u;
@@ -800,9 +841,24 @@ extern "C" void opd2404_wifi_start(bool trained) {
         nextRetryAt = pNow() + 10000;
     }
 
+    constexpr uint64_t kNetAttachFastMs = 25;
+    constexpr unsigned kNetAttachFastLimit = 40;
+    constexpr uint64_t kNetAttachSlowMs = 500;
+    unsigned netAttachFastTries = 0;
+    auto scheduleNetAttach = [&](bool resetTries) -> uint64_t {
+        if (netAttached) {
+            netAttachFastTries = 0;
+            return 0;
+        }
+        if (resetTries) netAttachFastTries = 0;
+        const uint64_t delayMs = netAttachFastTries < kNetAttachFastLimit ? kNetAttachFastMs : kNetAttachSlowMs;
+        if (netAttachFastTries < kNetAttachFastLimit) ++netAttachFastTries;
+        return pNow() + delayMs;
+    };
+
     uint64_t quietSince = 0;
     uint64_t nextDpSnap = 0;
-    uint64_t nextNetAttachAt = published && !netAttached ? pNow() + 2000 : 0;
+    uint64_t nextNetAttachAt = published ? scheduleNetAttach(true) : 0;
     uint32_t quietState = UINT32_MAX;
     unsigned lastWake = 0;
     unsigned stallBudgetUsed = 0, lastAck = 0;
@@ -890,7 +946,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             published = bringUpRadio(true);
             if (published) {
                 nextRetryAt = 0;
-                nextNetAttachAt = netAttached ? 0 : (pNow() + 2000);
+                nextNetAttachAt = scheduleNetAttach(true);
                 armWakeTracking();
             } else {
                 if (opd2404_wifi_net_set_online) opd2404_wifi_net_set_online(false);
@@ -911,7 +967,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 if (published) {
                     nextRetryAt = 0;
                     retryBackoffTries = 0;
-                    nextNetAttachAt = netAttached ? 0 : (pNow() + 2000);
+                    nextNetAttachAt = scheduleNetAttach(true);
                     armWakeTracking();
                 } else {
                     if (opd2404_wifi_net_set_online) opd2404_wifi_net_set_online(false);
@@ -923,7 +979,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
             continue;
         }
 
-        maybeActivateMsiMode();
+        if (!restartSince) maybeActivateMsiMode();
         const int requested = __atomic_exchange_n(&powerSaveRequest, -1, __ATOMIC_ACQ_REL);
         if (requested >= 0) {
             powerSave = requested;
@@ -952,7 +1008,14 @@ extern "C" void opd2404_wifi_start(bool trained) {
             // Let ath12k pump its own recovery before probing peer tables or
             // touching the network. A wedged restart uses the existing PCIe backoff.
             if (restarting && nowSnap - restartSince < kBootTimeoutMs) {
-                waitForRadio(10);
+                uint32_t attached = kMsiAttached;
+                if (__atomic_compare_exchange_n(&gMsiState, &attached, kMsiIdle, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                }
+                nw_wifi_irq_mode(0);
+                if (busy) thread_yield_to_preemption();
+                else waitForRadio(1);
                 continue;
             }
             if (resetAwdl) {
@@ -962,6 +1025,9 @@ extern "C" void opd2404_wifi_start(bool trained) {
             } else if (restartSince && !restarting) {
                 restartSince = 0;
                 nextControlCheck = 0;
+                nextDpSnap = 0;
+                msiProgramAndAttach();
+                gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
             }
             if (!restarting && nowSnap >= nextControlCheck) {
                 nextControlCheck = nowSnap + 500;
@@ -983,7 +1049,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
                     }
                     if (session) {
                         if (netAttached) adoptNetwork();
-                        else nextNetAttachAt = nowSnap;
+                        else {
+                            netAttachFastTries = 0;
+                            nextNetAttachAt = nowSnap;
+                        }
                     }
                 }
                 if (!session) controlKickClient();
@@ -992,8 +1061,9 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (!restarting && controlSession && !netAttached && nextNetAttachAt && nowSnap >= nextNetAttachAt) {
                 if (tryAttachNetwork()) {
                     nextNetAttachAt = 0;
+                    netAttachFastTries = 0;
                 } else {
-                    nextNetAttachAt = pNow() + 2000;
+                    nextNetAttachAt = scheduleNetAttach(false);
                 }
             }
             if (postWakeReconnectAt && nowSnap >= postWakeDeadlineMs) {
@@ -1025,14 +1095,42 @@ extern "C" void opd2404_wifi_start(bool trained) {
             }
             if (nowSnap >= nextDpSnap) {
                 nextDpSnap = nowSnap + 500;
-                const uint32_t liveEe = bootRegs[(bhiOffset + 0x28) / 4];
+                const bool l0Now = pcieLinkInL0();
+                const uint32_t liveEe = l0Now ? bootRegs[(bhiOffset + 0x28) / 4] : 0xffffffffu;
                 __atomic_store_n(&reportEe, liveEe, __ATOMIC_RELEASE);
-                if (liveEe < 8u && liveEe != 4u)
+                if (liveEe < 8u && liveEe != 3u)
                     __atomic_store_n(&reportBhi, bootRegs[(bhiOffset + 0x2c) / 4], __ATOMIC_RELEASE);
-                if (restarting || liveEe == 4u || liveEe >= 8u) {
+                if (liveEe != 2u) {
+                    uint32_t attached = kMsiAttached;
+                    if (__atomic_compare_exchange_n(&gMsiState, &attached, kMsiIdle, false,
+                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        nw_wifi_irq_mode(0);
+                        gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                        if (liveEe < 8u) msiProgramAndAttach();
+                    }
+                    if (liveEe != gLastObservedEe) {
+                        const bool linkMapped = liveEe < 8u;
+                        const uint32_t bhiVal = linkMapped ? bootRegs[(bhiOffset + 0x2c) / 4] : 0xffffffffu;
+                        const uint32_t errVal = linkMapped ? bootRegs[(bhiOffset + 0x30) / 4] : 0xffffffffu;
+                        const uint32_t dbg1   = linkMapped ? bootRegs[(bhiOffset + 0x34) / 4] : 0xffffffffu;
+                        const uint32_t dbg2   = linkMapped ? bootRegs[(bhiOffset + 0x38) / 4] : 0xffffffffu;
+                        const uint32_t dbg3   = linkMapped ? bootRegs[(bhiOffset + 0x3c) / 4] : 0xffffffffu;
+                        IOLog("OPD2404 ath12k: runtime ee transition %x -> %x (bhi=%08x err=%08x dbg=%08x %08x %08x arena=%zuK/%u/%u)\n",
+                              gLastObservedEe, liveEe, bhiVal, errVal, dbg1, dbg2, dbg3,
+                              gArena.used / 1024, gArena.count, gArena.failures);
+                        gLastObservedEe = liveEe;
+                    }
+                } else if (gLastObservedEe != 2u) {
+                    gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                    IOLog("OPD2404 ath12k: runtime ee recovered %x -> 2 (msi=%u/%u)\n",
+                          gLastObservedEe, __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED), gMsiResumeCount);
+                    gLastObservedEe = 2u;
+                }
+                if (restarting || liveEe == 3u || liveEe >= 8u) {
                     if (++consecutiveDeadEe >= 2u) {
                         IOLog("OPD2404 ath12k: runtime firmware/link fault (ee=0x%x), self-healing\n", liveEe);
                         consecutiveDeadEe = 0;
+                        gLastObservedEe = 2u;
                         setStage(2);
                         // Preserve the deadline and pending retry across firmware
                         // resets, but never count downtime as stable carrier.
@@ -1059,7 +1157,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         if (published) {
                             nextRetryAt = 0;
                             retryBackoffTries = 0;
-                            nextNetAttachAt = netAttached ? 0 : (pNow() + 2000);
+                            nextNetAttachAt = scheduleNetAttach(true);
                             armWakeTracking();
                         } else {
                             if (opd2404_wifi_net_set_online) opd2404_wifi_net_set_online(false);
@@ -1168,8 +1266,9 @@ extern "C" void opd2404_wifi_start(bool trained) {
             if (published) nw_wifi_status_get(&station);
             const bool idle = published && (station.state == NW_STA_IDLE || station.state == NW_STA_OFF);
             const bool linked = published && station.state == NW_STA_UP && leaseSnapshot().up;
-            unsigned maxMs = gMsiAttached ? 250u : (idle ? 4u : 1u);
-            if (!gMsiAttached && (linked || idle)) {
+            const bool msiAttached = __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiAttached;
+            unsigned maxMs = msiAttached ? 250u : (idle ? 4u : 1u);
+            if (!msiAttached && (linked || idle)) {
                 const unsigned wake = __atomic_load_n(&wakeSignals, __ATOMIC_RELAXED);
                 const uint64_t now = pNow();
                 if (!quietSince || wake != lastWake || quietState != station.state) quietSince = now;
@@ -1184,6 +1283,8 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 quietSince = 0;
             }
             __atomic_add_fetch(idle ? &idlePolls : &activePolls, 1u, __ATOMIC_RELAXED);
+            if (published && controlSession && !netAttached && nextNetAttachAt && maxMs > kNetAttachFastMs)
+                maxMs = static_cast<unsigned>(kNetAttachFastMs);
             if (awdlActive && maxMs > 5u) maxMs = 5u;
             const unsigned timedOut = waitForRadio(maxMs);
             if (linked && timedOut)

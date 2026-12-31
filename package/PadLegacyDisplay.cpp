@@ -400,6 +400,25 @@ extern "C" void opd2404_internal_panel_sleep_request(bool sleep)
     if (lock) IOLockUnlock(lock);
 }
 
+extern "C" void opd2404_external_dp_sleep_request(bool sleep)
+{
+    IOLock *lock = ensureSleepReqLock();
+    if (lock) IOLockLock(lock);
+    auto *display = activeLegacyDisplay;
+    const bool dpOk = opd2404_dp_set_sink_power ? opd2404_dp_set_sink_power(!sleep) : false;
+    if (lock) IOLockUnlock(lock);
+    if (!sleep) {
+        if (dpOk && opd2404_wake_key_send) {
+            (void)opd2404_wake_key_send(true);
+            IOSleep(20);
+            (void)opd2404_wake_key_send(false);
+        }
+        if (auto *root = IOService::getPMRootDomain()) {
+            root->requestUserActive(display ? static_cast<IOService *>(display) : IOService::getPlatform(), "Opd2404Wake");
+        }
+    }
+}
+
 extern "C" void opd2404_display_sleep_request(bool sleep)
 {
     IOLock *lock = ensureSleepReqLock();
@@ -407,13 +426,11 @@ extern "C" void opd2404_display_sleep_request(bool sleep)
     auto *display = activeLegacyDisplay;
     auto *fn = __atomic_load_n(&gopPowerFn, __ATOMIC_ACQUIRE);
     const bool alreadyMatches = (sleep == opd2404_gop_asleep());
-    if (!alreadyMatches) {
-        if (display && fn) {
-            (void)fn(display, sleep ? 0UL : 1UL);
-        }
-        if (opd2404_dp_set_sink_power) {
-            (void)opd2404_dp_set_sink_power(!sleep);
-        }
+    if (!alreadyMatches && display && fn) {
+        (void)fn(display, sleep ? 0UL : 1UL);
+    }
+    if (opd2404_dp_set_sink_power && (sleep || !alreadyMatches)) {
+        (void)opd2404_dp_set_sink_power(!sleep);
     }
     if (lock) IOLockUnlock(lock);
     if (!sleep) {

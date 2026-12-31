@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PadA750DcvsSource.h"
+#include "PadA750DcvsPolicy.h"
 
 // The OnePlus Gen7 driver selects countable 0x20 for XO counter 0. It ticks
 // at 19.2 MHz while the GPU is busy, independently of its current GX clock.
@@ -7,6 +8,19 @@ static constexpr uint32_t padBusyMask = 0x23b0e, padCounterSelect = 0x1f841;
 static constexpr uint32_t padCounterEnable = 0x1f840, padBusyLow = 0x1f844;
 static constexpr unsigned padTopLevel = sizeof(padGpuMHz) / sizeof(padGpuMHz[0]) - 1;
 static uint32_t padDcvsState, padDcvsPeakMHz, padDcvsBusy;
+static uint32_t padDcvsExitReason, padDcvsRestarts, padDcvsVoteFails;
+static uint32_t padDcvsDynamicCap;
+static uint32_t padDcvsRanStably;
+static uint32_t padDcvsLastFailStage, padDcvsLastFailLevel, padDcvsLastFailBusVote;
+static uint32_t padDcvsLastFailStatus, padDcvsLastFailError;
+static uint64_t padDcvsHfiTotalSent;
+static uint64_t padDcvsLastSampleAbs;
+static uint64_t padTotalObservedNs, padTotalGpuBusyNs;
+static uint64_t padPendingInputWake;
+static uint32_t padGpuInputBoosts;
+static pad_a750::GpuInputBoostWindow gGpuInputBoost{};
+extern "C" volatile int opd2404_lpm_mode __attribute__((weak_import));
+extern "C" volatile int opd2404_perf_profile __attribute__((weak_import));
 extern "C" volatile uint32_t opd2404_gpu_busy_pct;
 volatile uint32_t opd2404_gpu_busy_pct;
 static uint64_t padGpuObservedBusyMs;
@@ -50,9 +64,16 @@ static uint32_t padGpuParked, padGpuParks, padGpuSleepRequest, padGpuProxyErrors
 extern "C" bool opd2404_gpu_sleep_ready()
 {
     if (!padA750GraphicsLive) return true;
-    return __atomic_load_n(&padGpuParked, __ATOMIC_SEQ_CST) &&
+    const uint32_t state = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
+    const bool govInactive = (state != 1u && state != 2u && state != 3u);
+    if (govInactive) {
+        return padA750IdleSnapshot(true);
+    }
+    const bool govParked = __atomic_load_n(&padGpuParked, __ATOMIC_SEQ_CST) != 0u;
+    return govParked &&
            !__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) &&
-           !__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) && padA750IdleSnapshot();
+           !__atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) && padA750IdleSnapshot(true);
 }
 
 extern "C" bool opd2404_gpu_system_sleep(bool sleep)
@@ -60,38 +81,88 @@ extern "C" bool opd2404_gpu_system_sleep(bool sleep)
     if (!padA750GraphicsLive) return true;
     __atomic_store_n(&padGpuSleepRequest, sleep ? 1u : 0u, __ATOMIC_SEQ_CST);
     if (!sleep) {
-        // Wake a parked worker even if the display did not need a flip.
-        __atomic_store_n(&padPendingDisplayWait, mach_absolute_time(), __ATOMIC_SEQ_CST);
+        const uint32_t st = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
+        if (st == 1u || st == 2u || st == 3u) {
+            // Wake a parked worker even if the display did not need a flip.
+            __atomic_store_n(&padPendingDisplayWait, mach_absolute_time(), __ATOMIC_SEQ_CST);
+        }
         thread_wakeup(event_t(&padGovernorArmed));
+        // If post-reset OOB_GPU was released for deep sleep, wait briefly for the
+        // governor thread to re-acquire OOB_GPU before display/GPU resumes submits.
+        for (unsigned i = 0; i < 200u && __atomic_load_n(&padA750ResetOobSleeping, __ATOMIC_ACQUIRE) != 0u; ++i) {
+            IOSleep(1);
+        }
         return true;
     }
     // This runs on the PM workloop with interrupts enabled. Leave HFI to
     // its single owner. The boot CPU will check both rings again at freeze.
+    const uint32_t initSt = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
+    if (initSt != 1u && initSt != 2u && initSt != 3u) {
+        __atomic_store_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&padPendingInputWake, uint64_t(0), __ATOMIC_SEQ_CST);
+    }
     if (opd2404_gpu_sleep_ready()) return true;
     thread_wakeup(event_t(&padGovernorArmed));
     for (unsigned i = 0; i < 100; ++i) {
-        if (__atomic_load_n(&padDcvsState, __ATOMIC_ACQUIRE) != 3u) break;
-        IOSleep(5);
         if (opd2404_gpu_sleep_ready()) return true;
+        const uint32_t st = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
+        if (st != 1u && st != 2u && st != 3u) {
+            __atomic_store_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&padPendingInputWake, uint64_t(0), __ATOMIC_SEQ_CST);
+        }
+        // The last frame can still be draining into IFPC during governor backoff.
+        IOSleep(5);
     }
-    return false;
+    return opd2404_gpu_sleep_ready();
 }
 
-static bool padParkGpuGovernor()
+static bool padParkGpuGovernor(bool forSystemSleep)
 {
-    if (!padA750IdleSnapshot()) return false;
+    if (!padA750IdleSnapshot(forSystemSleep)) return false;
+    const bool releaseResetOob = forSystemSleep &&
+        !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&padA750ResetOobHeld, __ATOMIC_ACQUIRE) != 0u;
+    bool oobCleared = false;
+    if (releaseResetOob) {
+        __atomic_store_n(&padA750ResetOobSleeping, 1u, __ATOMIC_RELEASE);
+        padA750OobGpuClear();
+        __atomic_store_n(&padA750ResetOobHeld, 0u, __ATOMIC_RELEASE);
+        oobCleared = true;
+    }
+    auto restoreResetOob = [&]() {
+        if (!oobCleared) return;
+        if (padA750HfiHealthy() && padA750OobGpuSet()) {
+            __atomic_store_n(&padA750ResetOobHeld, 1u, __ATOMIC_RELEASE);
+        } else {
+            IOLog("OPD2404 A750: failed to re-acquire post-reset OOB_GPU after sleep\n");
+        }
+        __atomic_store_n(&padA750ResetOobSleeping, 0u, __ATOMIC_RELEASE);
+        oobCleared = false;
+    };
     if (!opd2404_rpmh_gpu_vote(0x40u)) {
         __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
+        restoreResetOob();
         return false;
     }
     // Register first, then publish and recheck pending work. This pairs
     // with both producers' CAS-before-armed check, including a raced wake.
     bool slept = false;
     if (assert_wait(event_t(&padGovernorArmed), THREAD_UNINT) == THREAD_WAITING) {
+        const bool sleepReq = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u;
+        if (sleepReq) {
+            __atomic_store_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&padPendingInputWake, uint64_t(0), __ATOMIC_SEQ_CST);
+        }
         __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&padGpuParked, 1u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) ||
-            __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) || !padA750IdleSnapshot()) {
+        const bool hasWakeWork = sleepReq
+            ? (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) != 0u || !padA750IdleSnapshot(true))
+            : (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) != 0u ||
+               __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) != 0u ||
+               __atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST) != 0u || !padA750IdleSnapshot(false));
+        if (hasWakeWork) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
             __atomic_add_fetch(&padGpuParks, 1u, __ATOMIC_RELAXED);
@@ -103,6 +174,7 @@ static bool padParkGpuGovernor()
     }
     if (!opd2404_rpmh_gpu_vote(0x80u))
         __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
+    restoreResetOob();
     return slept;
 }
 
@@ -132,6 +204,26 @@ static void padNotifyGpuSubmit()
         thread_wakeup(event_t(&padGovernorArmed));
 }
 
+// Human-input (touch/pen/keyboard/trackpad) GPU pre-boost matching 144 Hz frame budgets.
+// Strictly ignores bit 2 (GPU submit wakeup) and stays quiet in Low Power Mode.
+extern "C" void opd2404_gpu_input_activity(uint32_t sourceMask)
+{
+    if ((sourceMask & pad_a750::kGpuInputHumanMask) == 0u) return;
+    if (&opd2404_lpm_mode && __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_RELAXED) != 0) return;
+    if (&opd2404_perf_profile && __atomic_load_n(&opd2404_perf_profile, __ATOMIC_RELAXED) == 0) return;
+    const uint64_t now = mach_absolute_time();
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(now, &nowNs);
+    if (!gGpuInputBoost.onActivity(sourceMask, nowNs)) return;
+    __atomic_add_fetch(&padGpuInputBoosts, 1u, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&padA750GraphicsReady, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&native_gpu_dcvs[1], __ATOMIC_RELAXED) >= 8u) return;
+    uint64_t empty = 0;
+    if (__atomic_compare_exchange_n(&padPendingInputWake, &empty, now, false,
+            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) && __atomic_load_n(&padGovernorArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&padGovernorArmed));
+}
+
 static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t previousTime)
 {
     if (!eligible || !__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED)) {
@@ -145,35 +237,72 @@ static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t
     __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
     bool early = true;
     if (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) ||
-        __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST))
+        __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST))
         clear_wait(current_thread(), THREAD_AWAKENED);
     else
         early = thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
     __atomic_store_n(&padGovernorArmed, 0u, __ATOMIC_RELEASE);
     if (!early || mach_absolute_time() >= deadline) return false;
-    // Cold-start submit wakeup needs immediate HFI boost (skip the 2 ms counter integration delay).
-    if (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_ACQUIRE)) {
+    // Cold-start submit or human-input wakeup needs immediate HFI boost (skip the 2 ms integration delay).
+    if (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&padPendingInputWake, __ATOMIC_ACQUIRE)) {
         __atomic_add_fetch(&padGovernorSubmitWakes, 1u, __ATOMIC_RELAXED);
         return true;
     }
-    // Preserve a useful integration interval for the 19.2 MHz busy counter.
+    // Preserve a useful integration interval for the 19.2 MHz busy counter,
+    // waking immediately if a submit or human input arrives during that short hold.
     uint64_t minimum;
     nanoseconds_to_absolutetime(2000000, &minimum);
     if (mach_absolute_time() - previousTime < minimum &&
-        assert_wait_deadline(event_t(&padPendingDisplayWait), THREAD_UNINT, previousTime + minimum) == THREAD_WAITING)
-        thread_block(THREAD_CONTINUE_NULL);
+        assert_wait_deadline(event_t(&padGovernorArmed), THREAD_UNINT, previousTime + minimum) == THREAD_WAITING) {
+        __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) ||
+            __atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST))
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        else
+            thread_block(THREAD_CONTINUE_NULL);
+        __atomic_store_n(&padGovernorArmed, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&padPendingInputWake, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&padGovernorSubmitWakes, 1u, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
     __atomic_add_fetch(&padGovernorEarlyWakes, 1u, __ATOMIC_RELAXED);
     return true;
 }
 
 static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
 {
-    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(64), OSNoRetain);
+    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(80), OSNoRetain);
     if (!sample) return false;
     uint32_t pst[26]{};
     const bool pstValid = native_adreno_preempt_stats(pst);
     const struct { const char *name; uint64_t value; } fields[] = {
         {"DisplayWakeEnabled", uint64_t(__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED))},
+        {"DcvsState", __atomic_load_n(&padDcvsState, __ATOMIC_RELAXED)},
+        {"DcvsRestarts", __atomic_load_n(&padDcvsRestarts, __ATOMIC_RELAXED)},
+        {"DcvsExitReason", __atomic_load_n(&padDcvsExitReason, __ATOMIC_RELAXED)},
+        {"DcvsVoteFails", __atomic_load_n(&padDcvsVoteFails, __ATOMIC_RELAXED)},
+        {"DcvsLastHfiStatus", __atomic_load_n(&padA750HfiLastStatus, __ATOMIC_RELAXED)},
+        {"DcvsLastHfiError", __atomic_load_n(&padA750HfiLastError, __ATOMIC_RELAXED)},
+        {"DcvsHfiTimeouts", __atomic_load_n(&padA750HfiTimeouts, __ATOMIC_RELAXED)},
+        {"DcvsHfiSeq", uint64_t(padA750GmuDevice.hfi.sequence)},
+        {"DcvsHfiTotalSent", __atomic_load_n(&padDcvsHfiTotalSent, __ATOMIC_RELAXED)},
+        {"DcvsDynamicCap", __atomic_load_n(&padDcvsDynamicCap, __ATOMIC_RELAXED)},
+        {"DcvsLastUnhealthy", __atomic_load_n(&padA750HfiUnhealthyMask, __ATOMIC_RELAXED)},
+        {"DcvsLastAo", __atomic_load_n(&padA750HfiLastAo, __ATOMIC_RELAXED)},
+        {"DcvsLastCm3", __atomic_load_n(&padA750HfiLastCm3, __ATOMIC_RELAXED)},
+        {"DcvsLastReady", __atomic_load_n(&padA750HfiLastReady, __ATOMIC_RELAXED)},
+        {"DcvsLastFailStage", __atomic_load_n(&padDcvsLastFailStage, __ATOMIC_RELAXED)},
+        {"DcvsLastFailLevel", __atomic_load_n(&padDcvsLastFailLevel, __ATOMIC_RELAXED)},
+        {"DcvsLastFailBusVote", __atomic_load_n(&padDcvsLastFailBusVote, __ATOMIC_RELAXED)},
+        {"DcvsLastFailStatus", __atomic_load_n(&padDcvsLastFailStatus, __ATOMIC_RELAXED)},
+        {"DcvsLastFailError", __atomic_load_n(&padDcvsLastFailError, __ATOMIC_RELAXED)},
+        {"SubmitWakes", __atomic_load_n(&padGovernorSubmitWakes, __ATOMIC_RELAXED)},
+        {"InputBoosts", __atomic_load_n(&padGpuInputBoosts, __ATOMIC_RELAXED)},
+        {"IrqFenceClosed", __atomic_load_n(&padA750GpuIrqFenceClosed, __ATOMIC_RELAXED)},
         {"GovernorParked", __atomic_load_n(&padGpuParked, __ATOMIC_RELAXED)},
         {"GovernorParks", __atomic_load_n(&padGpuParks, __ATOMIC_RELAXED)},
         {"ProxyErrors", __atomic_load_n(&padGpuProxyErrors, __ATOMIC_RELAXED)},
@@ -295,9 +424,18 @@ static bool padSerializeGpuTiming(void *, void *, OSSerialize *serializer)
     const int tempDeciC = __atomic_load_n(&padDcvsTemperature, __ATOMIC_RELAXED);
     uint32_t jobs[5];
     for (unsigned i = 0; i < 5; ++i) jobs[i] = native_adreno_job_time[i];
-    uint64_t uptime = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &uptime);
+    uint64_t uptime = 0, lastSampleAgeMs = 0;
+    const uint64_t nowAbs = mach_absolute_time();
+    absolutetime_to_nanoseconds(nowAbs, &uptime);
+    const uint64_t lastSampleAbs = __atomic_load_n(&padDcvsLastSampleAbs, __ATOMIC_RELAXED);
+    if (lastSampleAbs && nowAbs >= lastSampleAbs) {
+        uint64_t ageNs = 0;
+        absolutetime_to_nanoseconds(nowAbs - lastSampleAbs, &ageNs);
+        lastSampleAgeMs = ageNs / 1000000ull;
+    }
     const bool ok = setNumber("UptimeNS", uptime, 64) &&
+        setNumber("DcvsState", __atomic_load_n(&padDcvsState, __ATOMIC_RELAXED), 32) &&
+        setNumber("LastSampleAgeMS", lastSampleAgeMs, 64) &&
         setNumber("ObservedMS", uint32_t(activity >> 32), 32) &&
         setNumber("BusyMS", uint32_t(activity), 32) &&
         setNumber("TimedJobs", jobs[0], 32) &&
@@ -376,16 +514,56 @@ static bool padGpuTemperature(uintptr_t base, int &hottest)
 static constexpr unsigned padDdrLevels = sizeof(padGpuDdrKbps) / sizeof(padGpuDdrKbps[0]);
 static constexpr uint64_t padFullDdrKbps = uint64_t(padGpuDdrKbps[padDdrLevels - 1]) * 4;
 
+// Unified GX MMIO domain & reset barrier guard shared by RBBM sampling and PadGpuBusMeter.
+// Publishes padA750DcvsInGx=1 (SEQ_CST) before verifying !padA750ResetInProgress (SEQ_CST)
+// and live GX power/AHB-fence state so GPU recovery waits for in-flight GX reads/writes and
+// IFPC power collapses never incur FENCE_ERR / 0xdeadbeef bus faults.
+struct PadA750GxMmioScope {
+    bool ok = false;
+    explicit PadA750GxMmioScope(bool ifpcSteadyAwake) {
+        if (!ifpcSteadyAwake ||
+            __atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) ||
+            !padA750Accelerator) {
+            return;
+        }
+        __atomic_store_n(&padA750DcvsInGx, 1u, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+            padA750GxAwakeRaw()) {
+            ok = true;
+        } else {
+            __atomic_store_n(&padA750DcvsInGx, 0u, __ATOMIC_SEQ_CST);
+        }
+    }
+    ~PadA750GxMmioScope() {
+        if (ok) {
+            __atomic_store_n(&padA750DcvsInGx, 0u, __ATOMIC_SEQ_CST);
+        }
+    }
+    PadA750GxMmioScope(const PadA750GxMmioScope &) = delete;
+    PadA750GxMmioScope &operator=(const PadA750GxMmioScope &) = delete;
+    explicit operator bool() const { return ok; }
+};
+
+enum class PadBusMeterStatus : uint8_t {
+    Ok = 0,
+    GxUnavailable = 1,
+    HardwareError = 2,
+};
+
 // Gen7.9.1 GBIF PERF slots on this tablet count AXI1/0 writes and AXI1/0
 // reads. The separate GBIF power counters share the enable register.
 struct PadGpuBusMeter {
     static constexpr unsigned enableReg = 0x3cc0, selectReg = 0x3cc2, low0 = 0x3cc4;
     static constexpr unsigned beatSelectors = 47 | (46u << 8) | (35u << 16) | (34u << 24);
     uint32_t savedSelect = 0, previous[4]{};
-    uint64_t start = 0;
+    uint64_t start = 0, blockEpoch = 0;
     bool owned = false, valid = false;
     uint32_t mbps = 0;
 
+    static bool isGxPoison(uint32_t value) {
+        return value == UINT32_MAX || value == 0xdeadbeefu;
+    }
     bool read(unsigned reg, uint32_t &value) {
         auto &io = padA750GmuDevice.io;
         return !io.read32(io.cookie, ShengGmuGpu, reg * 4, &value);
@@ -394,37 +572,113 @@ struct PadGpuBusMeter {
         auto &io = padA750GmuDevice.io;
         return !io.write32(io.cookie, ShengGmuGpu, reg * 4, value) && !io.barrier(io.cookie);
     }
-    void release() {
-        uint32_t enabled, selection;
-        if (owned && read(selectReg, selection) && selection == beatSelectors &&
-            read(enableReg, enabled) && enabled != UINT32_MAX && write(enableReg, enabled & ~15u))
-            (void)write(selectReg, savedSelect);
-        owned = valid = false;
+    void abandonSoftwareState() {
+        owned = false;
+        valid = false;
+        start = 0;
     }
-    bool prepare() {
-        uint32_t enabled;
-        if (!read(enableReg, enabled) || enabled == UINT32_MAX || !read(selectReg, savedSelect))
-            return false;
-        if (enabled & 15u)
-            return (enabled & 15u) == 15u && savedSelect == beatSelectors;
+    void release(bool ifpcSteadyAwake) {
+        if (owned) {
+            PadA750GxMmioScope gxScope(ifpcSteadyAwake);
+            if (gxScope) {
+                uint32_t enabled = 0, selection = 0;
+                if (read(selectReg, selection) && selection == beatSelectors &&
+                    read(enableReg, enabled) && !isGxPoison(enabled) &&
+                    write(enableReg, enabled & ~15u)) {
+                    (void)write(selectReg, savedSelect);
+                }
+            }
+        }
+        abandonSoftwareState();
+    }
+    PadBusMeterStatus prepare(bool ifpcSteadyAwake) {
+        PadA750GxMmioScope gxScope(ifpcSteadyAwake);
+        if (!gxScope) {
+            abandonSoftwareState();
+            return PadBusMeterStatus::GxUnavailable;
+        }
+        uint32_t enabled = 0, selection = 0;
+        if (!read(enableReg, enabled) || isGxPoison(enabled) ||
+            !read(selectReg, selection) || isGxPoison(selection)) {
+            abandonSoftwareState();
+            const bool gxStillAwake = !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+                                      padA750GxAwakeRaw();
+            return (gxStillAwake && enabled != 0xdeadbeefu && selection != 0xdeadbeefu)
+                ? PadBusMeterStatus::HardwareError : PadBusMeterStatus::GxUnavailable;
+        }
+        const bool reuse = (enabled & 15u) == 15u && selection == beatSelectors;
+        if ((enabled & 15u) && !reuse) {
+            abandonSoftwareState();
+            return PadBusMeterStatus::HardwareError;
+        }
+        // A software abandon can leave our selectors live. Preserve the original for release().
+        if (!owned && selection != beatSelectors) savedSelect = selection;
         owned = true;
+        blockEpoch = __atomic_load_n(&padBlockEpoch, __ATOMIC_ACQUIRE);
+        valid = false;
+        start = 0;
+        if (reuse) return PadBusMeterStatus::Ok;
         // Use deltas from a fresh baseline. No counter reset is needed.
-        return write(selectReg, beatSelectors) && write(enableReg, enabled | 15u);
+        if (!write(selectReg, beatSelectors) || !write(enableReg, enabled | 15u)) {
+            const bool gxStillAwake = !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+                                      padA750GxAwakeRaw();
+            if (gxStillAwake) {
+                uint32_t curEn = 0;
+                if (read(enableReg, curEn) && !isGxPoison(curEn))
+                    (void)write(enableReg, curEn & ~15u);
+                (void)write(selectReg, savedSelect);
+            }
+            abandonSoftwareState();
+            return gxStillAwake ? PadBusMeterStatus::HardwareError : PadBusMeterStatus::GxUnavailable;
+        }
+        return PadBusMeterStatus::Ok;
     }
-    bool sample(uint64_t now) {
+    PadBusMeterStatus sample(uint64_t now, bool ifpcSteadyAwake) {
         uint64_t ns = 0;
         if (start) absolutetime_to_nanoseconds(now - start, &ns);
-        if (start && ns < 50000000) return true;
-        uint32_t enabled, selection;
-        if (!read(enableReg, enabled) || enabled == UINT32_MAX || (enabled & 15u) != 15u ||
-            !read(selectReg, selection) || selection != beatSelectors) return false;
-        uint64_t beats = 0;
-        for (unsigned i = 0; i < 4; ++i) {
-            uint32_t current;
-            if (!read(low0 + i, current)) return false;
-            beats += uint32_t(current - previous[i]);
-            previous[i] = current;
+        if (start && ns < 50000000 && blockEpoch == __atomic_load_n(&padBlockEpoch, __ATOMIC_ACQUIRE))
+            return PadBusMeterStatus::Ok;
+        PadA750GxMmioScope gxScope(ifpcSteadyAwake);
+        // A soft reset invalidates the baseline even when GX is already awake again.
+        if (!gxScope || blockEpoch != __atomic_load_n(&padBlockEpoch, __ATOMIC_ACQUIRE)) {
+            abandonSoftwareState();
+            return PadBusMeterStatus::GxUnavailable;
         }
+        uint32_t enabled = 0, selection = 0;
+        if (!read(enableReg, enabled) || isGxPoison(enabled) ||
+            !read(selectReg, selection) || isGxPoison(selection)) {
+            abandonSoftwareState();
+            const bool gxStillAwake = !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+                                      padA750GxAwakeRaw();
+            return (gxStillAwake && enabled != 0xdeadbeefu && selection != 0xdeadbeefu)
+                ? PadBusMeterStatus::HardwareError : PadBusMeterStatus::GxUnavailable;
+        }
+        if ((enabled & 15u) != 15u || selection != beatSelectors) {
+            const bool ifpcResetZero = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0u &&
+                                       (enabled & 15u) == 0u && selection == 0u;
+            const bool gxStillAwake = !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+                                      padA750GxAwakeRaw();
+            if (gxStillAwake && !ifpcResetZero) {
+                return PadBusMeterStatus::HardwareError;
+            }
+            abandonSoftwareState();
+            return PadBusMeterStatus::GxUnavailable;
+        }
+        uint64_t beats = 0;
+        uint32_t nextPrev[4]{};
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t current = 0;
+            if (!read(low0 + i, current) || current == 0xdeadbeefu) {
+                abandonSoftwareState();
+                const bool gxStillAwake = !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) &&
+                                          padA750GxAwakeRaw();
+                return (gxStillAwake && current != 0xdeadbeefu)
+                    ? PadBusMeterStatus::HardwareError : PadBusMeterStatus::GxUnavailable;
+            }
+            beats += uint32_t(current - previous[i]);
+            nextPrev[i] = current;
+        }
+        for (unsigned i = 0; i < 4; ++i) previous[i] = nextPrev[i];
         start = now;
         // At 66 GB/s even one channel cannot wrap its low word in 200 ms.
         // A domain reset or scheduling gap invalidates the affected window.
@@ -436,14 +690,29 @@ struct PadGpuBusMeter {
             __atomic_store_n(&padBusMeasuredMBps, mbps, __ATOMIC_RELAXED);
             __atomic_add_fetch(&padBusWindows, 1u, __ATOMIC_RELAXED);
         } else if (ns) __atomic_add_fetch(&padBusRejected, 1u, __ATOMIC_RELAXED);
-        return true;
+        return PadBusMeterStatus::Ok;
     }
 };
 
-static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb = false)
+static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb = false,
+                       uint32_t *outFailStage = nullptr, uint32_t *outHfiError = nullptr)
 {
+    if (outFailStage) *outFailStage = 0u;
+    if (outHfiError) *outHfiError = 0u;
+    auto recordFail = [&](uint32_t stage, uint32_t busVote, uint32_t st, uint32_t err) {
+        __atomic_store_n(&padDcvsLastFailStage, stage, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsLastFailLevel, level, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsLastFailBusVote, busVote, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsLastFailStatus, st, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsLastFailError, err, __ATOMIC_RELAXED);
+        if (outFailStage) *outFailStage = stage;
+        if (outHfiError) *outHfiError = err;
+    };
     unsigned bandwidth = 0;
-    if (ShengGmuPerfVote(level, &bandwidth) != level || !bandwidth) return false;
+    if (ShengGmuPerfVote(level, &bandwidth) != level || !bandwidth) {
+        recordFail(1u, bandwidth, 0u, 0u);
+        return false;
+    }
     // Stock SM8650 FDT (qcom,gpu-pwrlevels-0) allows qcom,bus-max = 9 (66.0 GB/s + ACV)
     // across OPPs 8..12 (680..903 MHz). Escalate IB to bus-max when thermally/yield capped
     // or under heavy memory traffic so dropping 903 -> 834/770/680 MHz does not starve LPDDR5X.
@@ -452,7 +721,10 @@ static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb =
     }
     uint32_t busVote = bandwidth;
     if (padGpuAverageBwState == 2) {
-        if (bandwidth >= padDdrLevels) return false;
+        if (bandwidth >= padDdrLevels) {
+            recordFail(2u, bandwidth, 0u, 0u);
+            return false;
+        }
         // kgsl_bus uses 25% of IB for a zero/default measurement.
         if (!measuredMBps) measuredMBps = uint32_t(uint64_t(padGpuDdrKbps[bandwidth]) * 25 / 100000);
         const uint32_t quantized = measuredMBps >= padFullDdrKbps / 1000 ? 0xfffe :
@@ -461,7 +733,13 @@ static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb =
     }
     const uint32_t vote[] = {1, level, busVote};
     uint32_t header = 0, error = 0;
-    if (padA750HfiExchange(30, vote, 3, header, error) != AdrenoHfiSuccess || error) return false;
+    __atomic_add_fetch(&padDcvsHfiTotalSent, 1ull, __ATOMIC_RELAXED);
+    const auto rc = padA750HfiExchange(30, vote, 3, header, error);
+    if (rc != AdrenoHfiSuccess || error) {
+        recordFail(3u, busVote, uint32_t(rc), error);
+        return false;
+    }
+    __atomic_store_n(&padA750HfiVoteResyncPending, 0u, __ATOMIC_RELEASE);
     if (padGpuAverageBwState == 2) {
         ++padGpuAverageBwVotes;
         __atomic_store_n(&padBusAppliedMBps, measuredMBps, __ATOMIC_RELAXED);
@@ -478,29 +756,62 @@ static void padGovernA750()
     auto thermal = padMapA750Mmio(padGpuThermalBase, 0x100);
     int temperature = 0;
     if (!thermal) {
-        __atomic_store_n(&padDcvsState, 5u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsState, 5u, __ATOMIC_SEQ_CST);
         return;
     }
     // TSENS may start converting after GX becomes available. Keep the boot
     // vote until all eight stock zones have supplied valid temperatures.
-    for (unsigned delayMs = 32; !padGpuTemperature(thermal->getVirtualAddress(), temperature);) {
-        IOSleep(delayMs);
-        if (delayMs < 1024) delayMs *= 2;
+    // Slice sleeps to <= 25 ms so a system sleep handshake (500 ms budget)
+    // or shutdown stops the governor promptly even during exponential backoff.
+    for (unsigned delayMs = 32u; !padGpuTemperature(thermal->getVirtualAddress(), temperature);) {
+        for (unsigned sleptMs = 0u; sleptMs < delayMs; ) {
+            if (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u ||
+                !padA750GraphicsLive || padA750GmuDevice.hfi.poisoned) {
+                __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+                return;
+            }
+            const unsigned stepMs = (delayMs - sleptMs < 25u) ? (delayMs - sleptMs) : 25u;
+            IOSleep(stepMs);
+            sleptMs += stepMs;
+        }
+        if (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u ||
+            !padA750GraphicsLive || padA750GmuDevice.hfi.poisoned) {
+            __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+            return;
+        }
+        if (delayMs < 1024u) delayMs *= 2u;
     }
-    __atomic_store_n(&padDcvsState, 2u, __ATOMIC_RELAXED);
+    __atomic_store_n(&padDcvsState, 2u, __ATOMIC_SEQ_CST);
     uint32_t selected = 0, enabled = 0, mask = 0, previous = 0;
     if (!padA750HfiHealthy() || padReadA750HfiCore(padCounterSelect, selected) ||
         padReadA750HfiCore(padCounterEnable, enabled) || padReadA750HfiCore(padBusyMask, mask) ||
-        enabled == UINT32_MAX || selected == UINT32_MAX || mask == UINT32_MAX) return;
-    if ((enabled & 1) && ((selected & 0xff) != 0x20 || mask != 0xff000000)) return;
+        enabled == UINT32_MAX || selected == UINT32_MAX || mask == UINT32_MAX) {
+        __atomic_store_n(&padDcvsExitReason, 6u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+        return;
+    }
+    if ((enabled & 1) && ((selected & 0xff) != 0x20 || mask != 0xff000000)) {
+        __atomic_store_n(&padDcvsExitReason, 6u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+        return;
+    }
     if (!(enabled & 1) && (padWriteA750HfiCore(padBusyMask, 0xff000000) ||
         padWriteA750HfiCore(padCounterSelect, (selected & ~0xffu) | 0x20) ||
-        padWriteA750HfiCore(padCounterEnable, enabled | 1))) return;
-    if (padReadA750HfiCore(padBusyLow, previous)) return;
+        padWriteA750HfiCore(padCounterEnable, enabled | 1))) {
+        __atomic_store_n(&padDcvsExitReason, 6u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+        return;
+    }
+    if (padReadA750HfiCore(padBusyLow, previous)) {
+        __atomic_store_n(&padDcvsExitReason, 6u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+        return;
+    }
     uint32_t prevIfpc = 0;
     (void)padReadA750HfiCore(kPadGmuRegPwrCntXo4Low, prevIfpc);
     uint64_t previousTime = mach_absolute_time(), quiet = 0, window = 0, busyWindow = 0;
-    uint64_t observedNs = 0, gpuBusyNs = 0, stepCooldownNs = 0;
+    uint64_t stepCooldownNs = 0;
+    uint64_t lastRbbmSampleNs = 0;
     constexpr unsigned kRingCap = 32u;
     uint64_t ringBusy[kRingCap] = {}, ringNs[kRingCap] = {};
     uint32_t ringOver8[kRingCap] = {};
@@ -522,35 +833,61 @@ static void padGovernA750()
     unsigned previousLevel = 0;
     bool haveCycles = false;
     bool cooling = false;
-    unsigned thermalCap = padTopLevel;
+    const unsigned hwTop = ShengGmuPerfVote(padTopLevel, nullptr);
+    const unsigned hfiMaxLevel = __atomic_load_n(&padA750HfiMaxGpuLevel, __ATOMIC_ACQUIRE);
+    unsigned effTopLevel = (hwTop >= 1u && hwTop < padTopLevel) ? hwTop : padTopLevel;
+    if (hfiMaxLevel >= 1u && hfiMaxLevel < effTopLevel) effTopLevel = hfiMaxLevel;
+    const unsigned tableTop = effTopLevel;
+    unsigned thermalCap = effTopLevel;
     uint64_t thermalHotNs = 0;
     uint64_t thermalCoolNs = 0;
     uint64_t thermalTrendNs = 0;
     int thermalRefTemp = 0;
-    unsigned cpuYieldCap = padTopLevel;
+    unsigned cpuYieldCap = effTopLevel;
     uint64_t cpuYieldHotNs = 0;
     uint64_t cpuYieldCoolNs = 0;
-    unsigned level = 1;
-    unsigned ceiling = 4, extended = 0, average = 0;
+    unsigned level = native_gpu_dcvs[1];
+    if (level < 1u || level > effTopLevel) level = 1u;
+    unsigned ceiling = effTopLevel < 4u ? effTopLevel : 4u, extended = 0, average = 0;
     PE_get_default("opd2404-gpu-stock-dvfs", &extended, sizeof(extended));
     PE_get_default("opd2404-gpu-average-bw", &average, sizeof(average));
     __atomic_store_n(&native_gpu_dcvs[0], 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&padDcvsState, 3u, __ATOMIC_RELAXED);
-    __atomic_store_n(&padDcvsPeakMHz, padGpuMHz[level], __ATOMIC_RELAXED);
+    __atomic_store_n(&padDcvsState, 3u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&padDcvsExitReason, 0u, __ATOMIC_RELAXED);
+    if (padGpuMHz[level] > __atomic_load_n(&padDcvsPeakMHz, __ATOMIC_RELAXED))
+        __atomic_store_n(&padDcvsPeakMHz, padGpuMHz[level], __ATOMIC_RELAXED);
     bool eligible = false;
     bool ifpcPaused = false;
     bool autoIfpcPause = false;
     uint64_t ifpcIdleNs = 0;
     unsigned ifpcSteadyTicks = 0;
     PadGpuBusMeter meter{};
+    pad_a750::BusMeterBackoff busBackoff{};
+    pad_a750::GovernorVoteBackoff voteBackoff{};
+    __atomic_store_n(&padDcvsDynamicCap, 0u, __ATOMIC_RELAXED);
     uint32_t lastMeasured = 0;
-    unsigned consecutiveVoteFails = 0;
+    bool lastBoostIb = false;
+    bool forceVoteResync = (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u);
     uint64_t fullBusyNs = 0, noWorkNs = 0;
     for (;;) {
+        const bool suspend = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0;
+        if (suspend) {
+            autoIfpcPause = false;
+            ifpcIdleNs = 0;
+            __atomic_store_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&padPendingInputWake, uint64_t(0), __ATOMIC_SEQ_CST);
+        }
         const bool manualPause = __atomic_load_n(&opd2404_gpu_ifpc_pause, __ATOMIC_RELAXED) != 0;
-        const bool wantPause = manualPause || autoIfpcPause;
+        const bool wantPause = !suspend && (manualPause || autoIfpcPause);
         if (wantPause != ifpcPaused) {
             if (!wantPause) {
+                if (padBusMeterState == 1u) {
+                    const bool gxAwakeForRelease = !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
+                        (__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE) && padA750GxAwake());
+                    meter.release(gxAwakeForRelease);
+                    __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+                }
                 __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
                 ifpcSteadyTicks = 0;
             }
@@ -558,30 +895,64 @@ static void padGovernA750()
             ifpcPaused = wantPause;
             if (wantPause) ifpcSteadyTicks = 0;
         }
-        const bool suspend = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_ACQUIRE) != 0;
-        bool parked = false;
-        if (level == 1 && !ifpcPaused && (suspend || noWorkNs >= 3000000000ull) &&
-            padA750IdleSnapshot()) {
-            if (padBusMeterState == 1) {
-                meter.release();
+        if (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u) {
+            forceVoteResync = true;
+        }
+        if (suspend && (forceVoteResync || level != 1u || lastMeasured != 0u || lastBoostIb) && padA750HfiHealthy()) {
+            if (padBusMeterState == 1u) {
+                meter.abandonSoftwareState();
                 __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
             }
-            parked = padParkGpuGovernor();
+            if (padGpuVote(1u, 0u, false)) {
+                level = 1u;
+                lastMeasured = 0u;
+                lastBoostIb = false;
+                forceVoteResync = false;
+            } else if (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u) {
+                forceVoteResync = true;
+            }
+        }
+        bool parked = false;
+        if (level == 1 && !ifpcPaused && (suspend || noWorkNs >= 3000000000ull) &&
+            padA750IdleSnapshot(suspend)) {
+            if (padBusMeterState == 1u) {
+                meter.abandonSoftwareState();
+                __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+            }
+            parked = padParkGpuGovernor(suspend);
             noWorkNs = 0;
             if (parked) {
                 // Rebase counters after an unbounded wait (possibly a CNTVCT
                 // discontinuity). Keep the pending submit for the boost below.
-                if (padReadA750HfiCore(padBusyLow, previous)) break;
+                if (padReadA750HfiCore(padBusyLow, previous)) {
+                    __atomic_store_n(&padDcvsExitReason, 1u, __ATOMIC_RELAXED);
+                    break;
+                }
                 previousTime = mach_absolute_time();
                 haveCycles = false;
             }
         }
         const bool early = parked || padWaitForDisplayDemand(eligible, extended ? 12 : 32, previousTime);
         uint32_t ticks = 0;
-        if (!padA750HfiHealthy() || padReadA750HfiCore(padBusyLow, ticks)) break;
+        if (!padA750HfiHealthy()) {
+            __atomic_store_n(&padDcvsExitReason, 2u, __ATOMIC_RELAXED);
+            break;
+        }
+        if (padReadA750HfiCore(padBusyLow, ticks)) {
+            __atomic_store_n(&padDcvsExitReason, 3u, __ATOMIC_RELAXED);
+            break;
+        }
         const uint64_t firstHint = __atomic_exchange_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
         const uint64_t submitWake = __atomic_exchange_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_ACQ_REL);
+        const uint64_t inputWake = __atomic_exchange_n(&padPendingInputWake, uint64_t(0), __ATOMIC_ACQ_REL);
         const uint64_t now = mach_absolute_time();
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(now, &nowNs);
+        const bool lpmActive = &opd2404_lpm_mode && __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_RELAXED) != 0;
+        const int perfProfile = (&opd2404_perf_profile != nullptr)
+            ? __atomic_load_n(&opd2404_perf_profile, __ATOMIC_RELAXED) : 1;
+        const bool ecoOrLpm = lpmActive || (perfProfile == 0);
+        const bool gpuInputActive = !ecoOrLpm && gGpuInputBoost.isActive(nowNs);
         if (firstHint) {
             uint64_t delay;
             absolutetime_to_nanoseconds(now - firstHint, &delay);
@@ -765,7 +1136,7 @@ static void padGovernA750()
         // AHB fence stalls (200-400 us each), releasing back to full IFPC after 200 ms of low
         // load so loading screens (15-22% busy, <60 Hz) and idle desktop stay cool like Android.
         const bool ifpcWantPause = observed &&
-            (avgPct >= 35u || percent >= 50u ||
+            (avgPct >= 35u || percent >= 50u || gpuInputActive ||
              (highRefreshPanel && sumLatches >= 4u && (avgPct >= 6u || percent >= 12u)) ||
              (highRefreshPanel && now < uiAnimHoldUntil && (sumLatches >= 1u || latchDelta >= 1u)) ||
              (submitWake != 0 && (level <= 2u || avgPct >= 25u || (highRefreshPanel && sumLatches >= 2u))));
@@ -803,24 +1174,26 @@ static void padGovernA750()
         // steadily held keepalive across >= 2 DCVS ticks with zero collapse and GX awake.
         const bool ifpcSteadyAwake = !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
             (__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE) && ifpcDelta == 0 && padA750GxAwake());
-        if (extended && percent >= 80 && ifpcSteadyAwake &&
-            !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) &&
-            __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) && padA750Accelerator) {
-            __atomic_add_fetch(&padA750DcvsInGx, 1u, __ATOMIC_SEQ_CST);
-            if (!__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) && padA750GxAwakeRaw()) {
+        const bool rbbmPeriodicDue = observed && busyNs > 0 && nowNs >= lastRbbmSampleNs &&
+            (nowNs - lastRbbmSampleNs) >= 250000000ull;
+        if (extended && (percent >= 50 || rbbmPeriodicDue)) {
+            PadA750GxMmioScope gxScope(ifpcSteadyAwake);
+            if (gxScope) {
                 counted = !io.read32(io.cookie, ShengGmuGpu, 0x507 * 4, &selector) &&
                     !selector && !io.read32(io.cookie, ShengGmuGpu, 0x31c * 4, &cycles);
             }
-            __atomic_sub_fetch(&padA750DcvsInGx, 1u, __ATOMIC_RELEASE);
         }
-        if (counted && haveCycles && ifpcDelta == 0 && previousLevel == level && observed && percent >= 85) {
-            const unsigned mhz = uint64_t(uint32_t(cycles - previousCycles)) * 1000 / ns;
+        if (counted && haveCycles && ifpcDelta == 0 && previousLevel == level && observed &&
+            (percent >= 85 || (busyNs >= 1000000ull && rbbmPeriodicDue))) {
+            const uint64_t denomNs = (percent >= 85) ? ns : busyNs;
+            const unsigned mhz = denomNs ? unsigned(uint64_t(uint32_t(cycles - previousCycles)) * 1000 / denomNs) : 0u;
             if (mhz && mhz <= 1000) {
                 __atomic_store_n(&padRbbmCyclesMHz, mhz, __ATOMIC_RELAXED);
                 __atomic_store_n(&padRbbmLastLevel, level, __ATOMIC_RELAXED);
                 __atomic_store_n(&padRbbmLastBusyPct, percent, __ATOMIC_RELAXED);
                 if (mhz > padRbbmPeakMHz) __atomic_store_n(&padRbbmPeakMHz, mhz, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&padRbbmActiveSamples, 1u, __ATOMIC_RELAXED);
+                lastRbbmSampleNs = nowNs;
             }
         }
         previousCycles = cycles;
@@ -828,7 +1201,7 @@ static void padGovernA750()
         haveCycles = counted;
         if (extended && __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) &&
             padA750Accelerator && !cooling && observed) {
-            if (ceiling < padTopLevel) ceiling = padTopLevel;
+            if (ceiling < effTopLevel) ceiling = effTopLevel;
             const bool wantBcl = __atomic_load_n(&opd2404_gpu_bcl, __ATOMIC_RELAXED) != 0;
             const uint32_t curBcl = __atomic_load_n(&padDcvsBcl, __ATOMIC_RELAXED);
             if (wantBcl && curBcl != 1u && curBcl != 2u) {
@@ -867,7 +1240,7 @@ static void padGovernA750()
         const unsigned instantPct = percent > avgPct ? percent : avgPct;
         const bool activeDisplaySwaps = (swapAgeNs <= 300000000ull) && (sumLatches >= 2u || latchDelta >= 1u);
         const bool highRateAnim = highRefreshPanel && activeDisplaySwaps && (sumLatches >= 4u);
-        const bool displayBound = extended && ceiling == padTopLevel && observed &&
+        const bool displayBound = extended && ceiling == effTopLevel && observed &&
             (avgPct >= 3 || percent >= 12 || fenceMissDelta >= 1u || beforeMissDelta >= 1u) &&
             (ageNs <= 300000000ull || activeDisplaySwaps);
         const bool gpuLoadedForBoost = (avgPct >= 42u);
@@ -880,7 +1253,7 @@ static void padGovernA750()
         }
         const bool uiAnimBoostActive = displayBound && (now < uiAnimHoldUntil) &&
             (avgPct >= 38u || activeDisplaySwaps);
-        const unsigned lightFloor = (extended && ceiling == padTopLevel) ? 2u : 1u;
+        const unsigned lightFloor = (extended && ceiling == effTopLevel) ? 2u : 1u;
         unsigned target = level;
         if (cooling) {
             target = 1;
@@ -957,15 +1330,18 @@ static void padGovernA750()
             target = beforeTarget;
             stepCooldownNs = 0;
             quiet = 0;
-        } else if (submitWake != 0 && extended && observed && level < 6u && ceiling >= 6u &&
-                   (gpuLoadedForBoost || (highRateAnim && avgPct >= 8u) ||
+        } else if ((submitWake != 0 || inputWake != 0) && extended && observed && ceiling >= 6u &&
+                   (level < ((gpuInputActive && activePanelHz >= 120 && temperature < 750 && ceiling >= 8u) ? 8u : 6u)) &&
+                   (gpuLoadedForBoost || gpuInputActive || (highRateAnim && avgPct >= 8u) ||
                     (level <= 2u && temperature < 750))) {
             // Cold-start interactive burst waking from 231..299 MHz idle (level <= 2) or active
             // 120 Hz UI animation: lift directly to 578 MHz (lvl 6) within 50 us of CP_RB_WPTR
             // so Frame 1 of green-button fullscreen / Mission Control / Genie never stalls at
             // 231 MHz (eliminating >16/33 ms cold-wake spikes), while 3D loading screens sitting
             // at level 3 (366 MHz) remain untouched and idle cursor blinks drop back in 200-400 ms.
-            const unsigned wakeLvl = (avgPct >= 38u || highRateAnim || level <= 2u) ? 6u : 3u;
+            const unsigned desiredWake = (activePanelHz >= 120 && temperature < 750 && (highRateAnim || gpuInputActive))
+                ? (ceiling >= 8u ? 8u : ceiling) : 6u;
+            const unsigned wakeLvl = (avgPct >= 38u || highRateAnim || gpuInputActive || level <= 2u) ? desiredWake : 3u;
             if (level < wakeLvl) {
                 __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = wakeLvl;
@@ -1132,23 +1508,40 @@ static void padGovernA750()
                 __atomic_fetch_add(&padWarmLimitSamples, 1u, __ATOMIC_RELAXED);
             }
         }
+        if (!cooling && observed && gpuInputActive && !ecoOrLpm) {
+            const unsigned ibFloor = pad_a750::gpuInputBoostFloorLevel(activePanelHz, temperature, activeCap);
+            if (target < ibFloor) target = ibFloor;
+        }
         if (!cooling && observed) {
             const int minLvl = __atomic_load_n(&opd2404_gpu_min_level, __ATOMIC_RELAXED);
             const int maxLvl = __atomic_load_n(&opd2404_gpu_max_level, __ATOMIC_RELAXED);
             if (maxLvl >= 1 && unsigned(maxLvl) < activeCap) activeCap = unsigned(maxLvl);
-            if (minLvl >= 1 && unsigned(minLvl) <= ceiling && target < unsigned(minLvl)) target = unsigned(minLvl);
-            // 温控硬上限始终优先于 minLvl 下限。
+            const unsigned wantMin = (minLvl >= 1) ? (unsigned(minLvl) > ceiling ? ceiling : unsigned(minLvl)) : 0u;
+            if (target < wantMin) target = wantMin;
+            // 温控硬上限始终优先于 minLvl 与人工输入提频下限。
             if (target > activeCap) target = activeCap;
+        }
+        const unsigned unclampedTarget = target;
+        target = voteBackoff.clampTarget(target);
+        const bool clampedByDynamicCap = (voteBackoff.dynamicMaxLevel > 0u && unclampedTarget > voteBackoff.dynamicMaxLevel);
+        const bool sleepNow = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0;
+        if (sleepNow) {
+            target = 1u;
+            quiet = 0;
         }
         if (observed) {
             window += ns;
+            if (window >= 1000000000ull) {
+                __atomic_store_n(&padDcvsRanStably, 1u, __ATOMIC_RELAXED);
+            }
             residency[level] += ns;
             busyWindow += busy;
-            observedNs += ns;
-            gpuBusyNs += busy;
-            // Publish both millisecond counters in one snapshot. Each wraps after 49 days.
-            const uint64_t pair = (observedNs / 1000000 << 32) | uint32_t(gpuBusyNs / 1000000);
+            padTotalObservedNs += ns;
+            padTotalGpuBusyNs += busy;
+            // Publish both millisecond counters in one snapshot across restarts (never regresses).
+            const uint64_t pair = (padTotalObservedNs / 1000000 << 32) | uint32_t(padTotalGpuBusyNs / 1000000);
             __atomic_store_n(&padGpuObservedBusyMs, pair, __ATOMIC_RELAXED);
+            __atomic_store_n(&padDcvsLastSampleAbs, now, __ATOMIC_RELAXED);
         }
         if (window >= 10000000000ull) {
             native_gpu_dcvs[4] = uint32_t(100 * busyWindow / window);
@@ -1159,36 +1552,100 @@ static void padGovernA750()
             }
             window = busyWindow = 0;
         }
-        if (padGpuAverageBwState == 2 && !padBusMeterState) {
-            const bool ready = meter.prepare();
-            if (!ready) meter.release();
-            __atomic_store_n(&padBusMeterState, ready ? 1u : 2u, __ATOMIC_RELAXED);
+        if (padBusMeterState == 1u && !ifpcSteadyAwake) {
+            meter.abandonSoftwareState();
+            __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
         }
-        if (padBusMeterState == 1 && !meter.sample(now)) {
-            meter.release();
-            __atomic_store_n(&padBusMeterState, 2u, __ATOMIC_RELAXED);
+        bool sampleHwError = false;
+        if (padGpuAverageBwState == 2 && ifpcSteadyAwake &&
+            (!padBusMeterState || (padBusMeterState == 2u && busBackoff.canRetry(nowNs)))) {
+            const auto prepRc = meter.prepare(ifpcSteadyAwake);
+            if (prepRc == PadBusMeterStatus::Ok) {
+                __atomic_store_n(&padBusMeterState, 1u, __ATOMIC_RELAXED);
+            } else if (prepRc == PadBusMeterStatus::HardwareError) {
+                sampleHwError = true;
+                meter.release(ifpcSteadyAwake);
+                __atomic_store_n(&padBusMeterState, busBackoff.onFailure(nowNs) ? 2u : 3u, __ATOMIC_RELAXED);
+            } else {
+                meter.abandonSoftwareState();
+                __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+            }
+        }
+        if (padBusMeterState == 1u) {
+            const uint32_t prevWindows = __atomic_load_n(&padBusWindows, __ATOMIC_RELAXED);
+            const auto sampleRc = meter.sample(now, ifpcSteadyAwake);
+            if (sampleRc == PadBusMeterStatus::HardwareError) {
+                sampleHwError = true;
+                meter.release(ifpcSteadyAwake);
+                __atomic_store_n(&padBusMeterState, busBackoff.onFailure(nowNs) ? 2u : 3u, __ATOMIC_RELAXED);
+            } else if (sampleRc == PadBusMeterStatus::GxUnavailable) {
+                meter.abandonSoftwareState();
+                __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+            } else if (meter.valid && __atomic_load_n(&padBusWindows, __ATOMIC_RELAXED) != prevWindows) {
+                busBackoff.onSampleSuccess();
+            }
         }
         // Keep GBIF measured average-BW voting active throughout the non-cooling warm band;
         // zeroing it above resumeTemperature starved GMU AB down to 534-1518 MB/s against 16 GB/s load.
-        uint32_t measured = meter.valid && observed && !cooling &&
-            __atomic_load_n(&opd2404_gpu_measured_bw, __ATOMIC_RELAXED) ? meter.mbps : 0;
-        const bool boostIb = !cooling && observed && target >= 8u && target < padTopLevel &&
-            avgPct >= 85u && thermalCap < ceiling && cpuYieldCap == ceiling;
-        static bool lastBoostIb = false;
-        if (level != target || measured != lastMeasured || boostIb != lastBoostIb) {
-            bool accepted = padGpuVote(target, measured, boostIb);
+        uint32_t measured = (!sleepNow && meter.valid && observed && !cooling &&
+            __atomic_load_n(&opd2404_gpu_measured_bw, __ATOMIC_RELAXED)) ? meter.mbps : 0;
+        const bool perfBoostGpu = (!ecoOrLpm && perfProfile == 2);
+        const unsigned boostIbPct = perfBoostGpu ? 75u : 85u;
+        bool boostIb = !sleepNow && !cooling && observed && target >= 8u && target < effTopLevel &&
+            avgPct >= boostIbPct && thermalCap < ceiling && cpuYieldCap == ceiling;
+        if (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u) {
+            forceVoteResync = true;
+        }
+        if (!forceVoteResync && level == target && measured == lastMeasured && boostIb == lastBoostIb) {
+            if (!sleepNow && !cooling && observed && !sampleHwError && padA750HfiHealthy() &&
+                voteBackoff.onStableCycle(level, effTopLevel, clampedByDynamicCap)) {
+                __atomic_store_n(&padDcvsDynamicCap, voteBackoff.dynamicMaxLevel, __ATOMIC_RELAXED);
+                target = voteBackoff.clampTarget(unclampedTarget);
+                boostIb = !sleepNow && !cooling && observed && target >= 8u && target < effTopLevel &&
+                    avgPct >= boostIbPct && thermalCap < ceiling && cpuYieldCap == ceiling;
+            }
+        }
+        if (forceVoteResync || level != target || measured != lastMeasured || boostIb != lastBoostIb) {
+            uint32_t failStage = 0u, hfiErr = 0u;
+            bool accepted = padGpuVote(target, measured, boostIb, &failStage, &hfiErr);
             if (!accepted && measured) {
                 __atomic_add_fetch(&padBusVoteFailures, 1u, __ATOMIC_RELAXED);
-                meter.release();
-                __atomic_store_n(&padBusMeterState, 3u, __ATOMIC_RELAXED);
+                meter.release(ifpcSteadyAwake);
+                __atomic_store_n(&padBusMeterState, busBackoff.onFailure(nowNs, true) ? 2u : 3u, __ATOMIC_RELAXED);
                 measured = 0;
-                if (padA750HfiHealthy()) accepted = padGpuVote(target, 0, boostIb);
+                if (padA750HfiHealthy()) accepted = padGpuVote(target, 0, boostIb, &failStage, &hfiErr);
             }
             if (!accepted) {
+                if (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u) {
+                    forceVoteResync = true;
+                }
                 native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
-                if (!padA750HfiHealthy() || ++consecutiveVoteFails >= 8u) break;
+                __atomic_add_fetch(&padDcvsVoteFails, 1u, __ATOMIC_RELAXED);
+                const bool healthy = padA750HfiHealthy();
+                // 仅频表硬越界（stage 1）触发单次降档；瞬态 HFI/带宽错误须同档连续失败达阈值才降档。
+                const bool hardReject = (failStage == 1u);
+                const auto act = voteBackoff.onFailure(healthy, target, hardReject);
+                __atomic_store_n(&padDcvsDynamicCap, voteBackoff.dynamicMaxLevel, __ATOMIC_RELAXED);
+                if (act.shouldExit) {
+                    __atomic_store_n(&padDcvsExitReason, healthy ? 4u : 5u, __ATOMIC_RELAXED);
+                    break;
+                }
+                if (act.triggerResync) {
+                    forceVoteResync = true;
+                    lastMeasured = 0;
+                    lastBoostIb = false;
+                    if (padBusMeterState == 1u) {
+                        meter.release(ifpcSteadyAwake);
+                        __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+                    }
+                }
+                IOSleep(act.sleepMs);
             } else {
-                consecutiveVoteFails = 0;
+                forceVoteResync = false;
+                const bool capProbeEligible = !sleepNow && !cooling && !sampleHwError && clampedByDynamicCap;
+                voteBackoff.onSuccess(capProbeEligible ? target : 0u, effTopLevel);
+                __atomic_store_n(&padDcvsDynamicCap, voteBackoff.dynamicMaxLevel, __ATOMIC_RELAXED);
+                if (measured) busBackoff.onSuccess();
                 if (level == target) __atomic_add_fetch(&padBusOnlyVotes, 1u, __ATOMIC_RELAXED);
                 lastMeasured = measured;
                 lastBoostIb = boostIb;
@@ -1199,14 +1656,14 @@ static void padGovernA750()
                 level = target;
             }
         }
-        if (observed && !busyNs && !submitWake && !firstHint && !ifpcPaused && level == 1)
+        if (observed && !busyNs && !submitWake && !inputWake && !firstHint && !ifpcPaused && !gpuInputActive && level == 1)
             noWorkNs += ns;
         else noWorkNs = 0;
         // Arm early display-fence wakeup from idle/desktop clocks (<= 422 MHz, level <= 4)
         // OR whenever a recent VSync fence miss or >8 ms job occurred below ceiling so 120 Hz
         // animations wake immediately without causing an early-wake storm during steady 60 FPS gaming.
         eligible = extended && observed && !cooling && temperature < resumeTemperature &&
-                   ceiling == padTopLevel && level < activeCap &&
+                   ceiling == effTopLevel && level < activeCap &&
                    (level <= 6u ||
                     fenceMissDelta >= 1u || sumFenceMiss >= 1u || over8Delta >= 1u ||
                     highRateAnim || uiAnimBoostActive ||
@@ -1214,19 +1671,90 @@ static void padGovernA750()
                      (avgPct >= 10u || percent >= 18u)));
     }
     // Stop advertising the last busy sample before issuing the final idle vote.
+    // Release GBIF perf counters BEFORE dropping GMU keepalive while GX is still awake;
+    // once keepalive is dropped, only touch software state (zero GX MMIO).
     __atomic_store_n(&native_gpu_dcvs[0], 0u, __ATOMIC_RELEASE);
+    if (padBusMeterState == 1u) {
+        const bool gxSteadyBeforeDrop = !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
+            (__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE) && padA750GxAwake());
+        if (gxSteadyBeforeDrop && padA750HfiHealthy()) {
+            meter.release(true);
+        } else {
+            meter.abandonSoftwareState();
+        }
+        __atomic_store_n(&padBusMeterState, 0u, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
     if (ifpcPaused) padA750KeepaliveSet(false);
+    meter.abandonSoftwareState();
     if (padA750HfiHealthy()) {
-        meter.release();
-        if (level > 1 || lastMeasured) (void)padGpuVote(1);
+        const bool sleeping = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0;
+        const int maxLvl = __atomic_load_n(&opd2404_gpu_max_level, __ATOMIC_RELAXED);
+        const unsigned safeExitLvl = pad_a750::GovernorVoteBackoff::clampSafeExitLevel(
+            cooling, sleeping, ceiling, tableTop, voteBackoff.dynamicMaxLevel, maxLvl);
+        if (forceVoteResync || level != safeExitLvl || lastMeasured) (void)padGpuVote(safeExitLvl);
     }
-    __atomic_store_n(&padDcvsState, 4u, __ATOMIC_RELAXED);
+    __atomic_store_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&padPendingInputWake, uint64_t(0), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
 }
 
 static void padA750DcvsWorker(void *, wait_result_t)
 {
-    padGovernA750();
+    static constexpr unsigned kBackoffsMs[] = { 200u, 500u, 1000u, 2000u };
+    unsigned backoffIdx = 0;
+    for (;;) {
+        // 入场前与系统休眠建立单向互斥握手：避免重启期间并发访问 GMU/TSENS/HFI。
+        while (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u) {
+            if (!padA750GraphicsLive || padA750GmuDevice.hfi.poisoned) {
+                thread_terminate(current_thread());
+                return;
+            }
+            IOSleep(50);
+        }
+        __atomic_store_n(&padDcvsState, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u) {
+            __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        __atomic_store_n(&padDcvsRanStably, 0u, __ATOMIC_RELAXED);
+        padGovernA750();
+        if (!padA750GraphicsLive || padA750GmuDevice.hfi.poisoned) break;
+        if (__atomic_load_n(&padDcvsRanStably, __ATOMIC_RELAXED) != 0u) {
+            backoffIdx = 0u;
+        }
+        bool aborted = false;
+        for (;;) {
+            const unsigned waitMs = kBackoffsMs[backoffIdx < 4u ? backoffIdx : 3u];
+            if (backoffIdx < 4u) ++backoffIdx;
+            for (unsigned waited = 0u; waited < waitMs; waited += 50u) {
+                IOSleep(waitMs - waited < 50u ? waitMs - waited : 50u);
+                if (!padA750GraphicsLive || padA750GmuDevice.hfi.poisoned) {
+                    aborted = true;
+                    break;
+                }
+            }
+            if (aborted) break;
+            if (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u) {
+                continue;
+            }
+            // 进入活跃保护区（padDcvsState = 1, SEQ_CST）并二次确认无休眠请求后，才访问 GMU CX。
+            __atomic_store_n(&padDcvsState, 1u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0u) {
+                __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+                continue;
+            }
+            const bool healthy = padA750HfiHealthy();
+            __atomic_store_n(&padDcvsState, 4u, __ATOMIC_SEQ_CST);
+            if (!healthy) {
+                continue;
+            }
+            break;
+        }
+        if (aborted) break;
+        __atomic_add_fetch(&padDcvsRestarts, 1u, __ATOMIC_RELAXED);
+    }
     thread_terminate(current_thread());
 }
 
@@ -1235,8 +1763,8 @@ static void padStartA750Dcvs()
     unsigned enabled = 1;
     PE_parse_boot_argn("gpu-dcvs", &enabled, sizeof(enabled));
     if (!enabled) return;
-    __atomic_store_n(&padDcvsState, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&padDcvsState, 1u, __ATOMIC_SEQ_CST);
     thread_t thread = THREAD_NULL;
     if (kernel_thread_start(padA750DcvsWorker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    else __atomic_store_n(&padDcvsState, 6u, __ATOMIC_RELAXED);
+    else __atomic_store_n(&padDcvsState, 6u, __ATOMIC_SEQ_CST);
 }

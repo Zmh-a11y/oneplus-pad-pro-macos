@@ -343,8 +343,9 @@ class OtaResilientDownloadAndUITests(unittest.TestCase):
             rel_files, version="0.6.65-beta.2", fail_503_count=1, support_range=True
         )
         try:
+            py_flags = ["-B", "-u"] if (os.name == "nt" and not Path("/usr/bin/openssl").is_file()) else ["-I", "-S", "-B", "-u"]
             proc = subprocess.run(
-                [sys.executable, "-I", "-S", "-B", "-u", str(binary), "--yes",
+                [sys.executable, *py_flags, str(binary), "--yes",
                  "--esp-dir", str(esp), "--cache-dir", str(cache),
                  "--release-base", f"http://127.0.0.1:{server.server_port}",
                  "--version", "v0.6.65-beta.2"],
@@ -497,10 +498,15 @@ int main(void) {
         source = r'''
 #define _GNU_SOURCE
 #include <assert.h>
+#include <ctype.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <syslog.h>
 #include "userland/pad-companion/PadGithubUpdateBackend.h"
 #include "boot/stage0/handoff.h"
+#ifndef OTA_INSTALL_LOCK_PATH
+#define OTA_INSTALL_LOCK_PATH "/nonexistent/opd2404-test-install.lock"
+#endif
 static int gate = 1;
 static int authorized(int fd) { (void)fd; return gate; }
 static int next_target(unsigned id) { (void)id; return 0; }
@@ -518,7 +524,7 @@ static int sysctlbyname(const char *name, void *data, size_t *len, void *val, si
 ''' + part("static const char *const targets", "#ifdef __APPLE__") + part(
             "static int write_all", "#define AGENT_CAPACITY"
         ) + part("static pthread_mutex_t g_ota_lock", "typedef struct {") + part(
-            "static void serve_client", "static int run_daemon"
+            "static void serve_client", "static int run_tool_capture"
         ) + r'''
 static void query(const char *command, const char *prefix) {
     int fd[2];
@@ -535,6 +541,7 @@ static void query(const char *command, const char *prefix) {
 int main(void) {
     (void)g_ota_version;
     (void)g_ota_child_pid;
+    (void)ota_external_install_lock_held;
     gate = 0;
     query("shutdown\n", "ERR unauthorized");
     gate = 1;

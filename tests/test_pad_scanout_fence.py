@@ -38,12 +38,13 @@ class ScanoutTest(unittest.TestCase):
                                  'extern "C" void opd2404_display_gpu_completed('))
         display_cpp = (section(scan, "enum PadMissStage", "uint64_t padRetryAt")
                        + section(scan, "void padWaitForGpu(", "// A writer")
-                       + "void refresh() {\n" + section(scan, "    if (padRetryOnVblank && !padPending", "    if (padTimedRequest)") + "}\n"
+                       + "void refresh() {\n" + section(scan, "    const bool hadPending = padPending != nullptr;", "    if (padTimedRequest)") + "}\n"
                        + section(scan, "int padQuerySwapFences(", "IOMemoryMap *padMapSource(") + tick)
         template = (ROOT / "tests/pad_scanout_fence.inc").read_text(encoding="utf-8")
         compile_run(template.replace("@GLOBALS@", globals_cpp).replace("@DISPLAY@", display_cpp))
         self.assertIn("if (hardware < 0 && !fenceCaptured && !fenceSince)", script)
         self.assertIn("if (padRetryOnVblank && !padPending && fenceFor && fenceSince && fenceCaptured)", scan)
+        self.assertIn("if (!padPending && !hadPending) padVerifyAsyncHz();", scan)
         self.assertIn("if (stage == WaitingForFence) padDpuCount(padFenceCrossings[padFenceSample])", scan)
         self.assertIn("if (padMeasuredSwap == request) padFenceSample = PadProducerPending", scan)
 

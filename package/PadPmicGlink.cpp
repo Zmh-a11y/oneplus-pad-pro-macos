@@ -11,6 +11,7 @@
 #include "QcomSmp2p.h"
 #include "ShengGpr.h"
 #include "PadBattery.h"
+#include "PadBatteryHeat.h"
 #include "PadSvoocProto.h"
 #include "PadWcdUsbss.h"
 
@@ -44,6 +45,7 @@ bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t protocol,
 void opd2404_sc8547_on_unplug(int socPct, int tempDeciC) __attribute__((weak_import));
 unsigned opd2404_sc8547_report(char *, size_t) __attribute__((weak_import));
 void opd2404_clamshell_reevaluate(void) __attribute__((weak_import));
+int reboot_kernel(int, char *); // bsd/kern/kern_shutdown.c
 extern volatile int32_t opd2404_thermal_now[5] __attribute__((weak_import));
 }
 
@@ -119,6 +121,7 @@ struct Session {
     bool fastPollNeeded;
     uint32_t fastPollMs;
     PadChargerState chg;
+    PadBatteryHeat heat;
     // OPLUS Type-C OTG / DRP / 5V VBUS boost state
     bool pumpIcl, pumpAck, restoreAck, pumpAttempt, pumpFailed, recovering, prepareSleep, sleepSafe;
     bool pumpPrepAck, pumpCandidate;
@@ -229,6 +232,7 @@ volatile unsigned fastrpcActive;
 volatile unsigned audioActive;
 volatile int fastchgEnabled = 1;
 volatile int otgEnabled = 1;
+volatile int heatOffEnabled = 1; // boot argument opd2404-heat-off=0 disables emergency thermal shutdown
 unsigned started;
 int step;
 void phase(int value) { __atomic_store_n(&step, value, __ATOMIC_RELEASE); }
@@ -242,6 +246,34 @@ void kick(void *ctx) {
     *static_cast<volatile uint32_t *>(ctx) = qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP);
     __asm__ volatile("dsb sy" ::: "memory");
 }
+
+// 对齐原厂 kernel_power_off 语义，RB_HALT | RB_QUICK 会落盘文件系统后迅速断电保护电芯。
+void heatOff(void *, wait_result_t) {
+    (void)reboot_kernel(0x08 | 0x400, nullptr); // RB_HALT | RB_QUICK
+    thread_terminate(current_thread());
+}
+
+// 电池高温期间返回 true，以便未插电状态下也维持加快采样节拍。
+bool watchHeat(Session *s, const PadBatteryReading &r) {
+    const int32_t t = r.value[Temperature];
+    if (!__atomic_load_n(&heatOffEnabled, __ATOMIC_ACQUIRE) || !(r.valid & (1u << Temperature)) || t < -4000 || t > 12000)
+        return s->heat.high != 0;
+    static bool going;
+    uint64_t pause;
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(PadBatteryHeat::kPauseMs) * 1000000u, &pause);
+    const unsigned before = s->heat.high;
+    const bool off = s->heat.look(mach_absolute_time(), pause, t);
+    if (s->heat.high > before)
+        IOLog("battery: %d.%d C, too hot, look %u of %u (above 77 C: %u of %u)\n", t / 100, t / 10 % 10, s->heat.high,
+              PadBatteryHeat::kHighLooks, s->heat.emergency, PadBatteryHeat::kEmergencyLooks);
+    if (off && !going) {
+        thread_t thread = THREAD_NULL;
+        IOLog("battery: too hot, shutting down for battery safety\n");
+        if (kernel_thread_start(heatOff, nullptr, &thread) == KERN_SUCCESS) { going = true; thread_deallocate(thread); }
+    }
+    return s->heat.high != 0;
+}
+
 void resetFastChargeSession(Session *s) {
     s->attachPolls = 0;
     s->classifyUntil = 0;
@@ -1105,6 +1137,7 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->cmdHead = s->cmdTail = 0;
     s->cmdWaiting = false;
     resetFastChargeSession(s);
+    s->heat.reset();
     s->ucsiTxLen = 0;
     s->ucsiNeedStart = (up != 0);
     s->ucsiStartTime = mach_absolute_time();
@@ -1150,6 +1183,29 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->nextBoostRetry = 0;
     s->nextIdleDrpRefresh = 0;
 }
+// FV/FCC 在收到 NACK 或超时时失效对应缓存以便下轮重发，ACK 成功时刷新实效值。
+void chargeSetAck(Session *s, bool ok)
+{
+    const auto &cmd = s->activeCmd;
+    if (cmd.op != kBatterySet) return;
+    if (cmd.id == kBattPropFv) {
+        const uint32_t mv = cmd.value / 1000u;
+        if (ok) {
+            s->chg.appliedFvMv = mv;
+        } else if (s->chg.appliedFvMv == mv) {
+            s->chg.appliedFvMv = 0u;
+        }
+    } else if (cmd.id == kBattPropFcc) {
+        if (ok) {
+            s->chg.appliedFccUa = cmd.value;
+            s->fccInitialized = true;
+        } else if (s->chg.appliedFccUa == cmd.value) {
+            s->chg.appliedFccUa = 0u;
+            s->fccInitialized = false;
+        }
+    }
+}
+
 // The official oplus_ap_init_adsp_gague sends this once when the service opens.
 constexpr Property gaugeInit{0x31, 38};  // BATT_ADSP_GAUGE_INIT
 void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes) {
@@ -1277,10 +1333,12 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             uint32_t msg[6];
             memcpy(msg, data, sizeof(msg));
             if (msg[3] == s->activeCmd.id) {
+                const bool ok = (msg[5] == 0);
                 s->chg.lastSetRc = static_cast<int32_t>(msg[5]);
-                pumpAck(s, msg[5] == 0);
-                otgAck(s, msg[5] == 0);
-                if (msg[5] == 0) ++s->chg.cmdOk;
+                pumpAck(s, ok);
+                otgAck(s, ok);
+                chargeSetAck(s, ok);
+                if (ok) ++s->chg.cmdOk;
                 else ++s->chg.cmdErr;
                 s->cmdWaiting = false;
                 return;
@@ -1288,10 +1346,12 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         } else if (bytes == 16) {
             uint32_t msg[4];
             memcpy(msg, data, sizeof(msg));
+            const bool ok = (msg[3] == 0);
             s->chg.lastSetRc = static_cast<int32_t>(msg[3]);
-            pumpAck(s, msg[3] == 0);
-            otgAck(s, msg[3] == 0);
-            if (msg[3] == 0) ++s->chg.cmdOk;
+            pumpAck(s, ok);
+            otgAck(s, ok);
+            chargeSetAck(s, ok);
+            if (ok) ++s->chg.cmdOk;
             else ++s->chg.cmdErr;
             s->cmdWaiting = false;
             return;
@@ -1532,6 +1592,7 @@ int run(Session *s) {
         }
         if (qcom_glink_poll(&s->link) < 0) {
             activeSession = nullptr;
+            activePmicChannel = nullptr;
             activeAudioChannel = nullptr;
             activeQrtrChannel = nullptr;
             activeFastrpcChannel = nullptr;
@@ -1643,6 +1704,7 @@ int run(Session *s) {
                 ++s->chg.cmdTimeout;
                 pumpAck(s,false);
                 otgAck(s,false);
+                chargeSetAck(s,false);
             }
             if (!s->cmdWaiting && s->cmdHead != s->cmdTail) {
                 const SetCmd cmd = s->cmdQueue[s->cmdHead];
@@ -1725,9 +1787,10 @@ int run(Session *s) {
                 auto battery = s->reading;
                 if (needBoost) battery.value[Online] = 0;
                 bool published = opd2404_battery_update(&battery);
+                const bool hot = watchHeat(s, s->reading);
                 const uint32_t pollMs = s->fastPollNeeded
                     ? (s->fastPollMs ? s->fastPollMs : 1000u)
-                    : ((s->cmdHead != s->cmdTail) ? 1000u : ((online || needBoost) ? 5000u : 10000u));
+                    : ((s->cmdHead != s->cmdTail) ? 1000u : (hot ? 2500u : ((online || needBoost) ? 5000u : 10000u)));
                 IOLockLock(traceLock);
                 __atomic_store_n(&cachedOnline,!needBoost && (online || usbUv >= 4000000),__ATOMIC_RELEASE);
                 trace.reading = s->reading;
@@ -1974,6 +2037,10 @@ extern "C" void opd2404_charger_start() {
     if (PE_parse_boot_argn("opd2404-fastchg", &fastchgArg, sizeof(fastchgArg))) {
         __atomic_store_n(&fastchgEnabled, fastchgArg != 0 ? 1 : 0, __ATOMIC_RELEASE);
     }
+    unsigned heatOffArg = 1;
+    if (PE_parse_boot_argn("opd2404-heat-off", &heatOffArg, sizeof(heatOffArg))) {
+        __atomic_store_n(&heatOffEnabled, heatOffArg != 0 ? 1 : 0, __ATOMIC_RELEASE);
+    }
     traceLock = IOLockAlloc();
     glinkLock = IOLockAlloc();
     if (!traceLock || !glinkLock) { phase(-11); return; }
@@ -2091,6 +2158,7 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
         if (activeSession) {
             activeSession->prepareSleep = false;
             activeSession->sleepSafe = false;
+            activeSession->heat.reset();
             activeSession->changed = true;
         }
         IOLockWakeup(glinkLock,&glinkPaused,false);

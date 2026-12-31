@@ -103,6 +103,38 @@ int main(void) {
     PadMemoryMetrics mmZero = opd2404_compute_memory_metrics(0ULL, 16384ULL, 0, 0, 0, 0, 0, 0, 0);
     assert(mmZero.valid == false);
 
+    PadMemoryMetrics mmAligned = opd2404_apply_memorystatus_level(mm, 71);
+    assert(mmAligned.valid == true && mmAligned.used_percent == 29);
+    assert(mmAligned.used_bytes == mm.used_bytes);
+    assert(opd2404_apply_memorystatus_level(mm, -1).used_percent == mm.used_percent);
+    assert(opd2404_apply_memorystatus_level(mm, 105).used_percent == mm.used_percent);
+    assert(opd2404_apply_memorystatus_level(mmZero, 50).valid == false);
+
+    /* raw_pressure == 0 降级分支随对齐百分比联动重算；内核权威级别保持不变 */
+    PadMemoryMetrics mmFallbackHigh = opd2404_compute_memory_metrics(
+        total12G, 16384ULL, 400000ULL, 0ULL, 0ULL, 100000ULL, 129146ULL, 0ULL, 0);
+    assert(mmFallbackHigh.valid == true && mmFallbackHigh.pressure_from_kernel == false);
+    assert(mmFallbackHigh.pressure_level == PAD_MEM_PRESSURE_WARN);
+    PadMemoryMetrics mmFallbackAligned = opd2404_apply_memorystatus_level(mmFallbackHigh, 71);
+    assert(mmFallbackAligned.used_percent == 29);
+    assert(mmFallbackAligned.pressure_level == PAD_MEM_PRESSURE_NORMAL);
+    assert(opd2404_apply_memorystatus_level(mmFallbackHigh, 5).pressure_level == PAD_MEM_PRESSURE_CRITICAL);
+
+    assert(mmCrit.pressure_from_kernel == true);
+    assert(opd2404_apply_memorystatus_level(mmCrit, 71).pressure_level == PAD_MEM_PRESSURE_CRITICAL);
+
+    /* 进度条分段总长精确等于 used_percent / 100 且保持活跃+联动与压缩占比一致 */
+    double barP = -1.0, barS = -1.0;
+    opd2404_memory_bar_fractions(mmAligned, &barP, &barS);
+    double barSum = barP + barS;
+    assert(barP > 0.0 && barS > 0.0);
+    assert(fabs(barSum - 0.29) < 1e-9);
+    double rawAW = (double)(mmAligned.app_bytes + mmAligned.wired_bytes);
+    double rawSum = rawAW + (double)mmAligned.compressed_bytes;
+    assert(fabs((barP / barSum) - (rawAW / rawSum)) < 1e-9);
+    opd2404_memory_bar_fractions(mmZero, &barP, &barS);
+    assert(barP == 0.0 && barS == 0.0);
+
     char buf[32] = {0};
     assert(strcmp(opd2404_format_memory_gb(total12G, buf, sizeof(buf)), "12.0 GB") == 0);
 
@@ -222,6 +254,44 @@ int main(void) {
 
     assert(opd2404_popover_max_height(1060.0) <= 860.0);
     assert(opd2404_popover_max_height(300.0) == 360.0);
+
+    assert(opd2404_auto_sleep_is_valid_preset(0));
+    assert(opd2404_auto_sleep_is_valid_preset(10));
+    assert(opd2404_auto_sleep_is_valid_preset(30));
+    assert(opd2404_auto_sleep_is_valid_preset(60));
+    assert(!opd2404_auto_sleep_is_valid_preset(45));
+    assert(opd2404_auto_sleep_bucket_sec(-1) == 0);
+    assert(opd2404_auto_sleep_bucket_sec(15) == 10);
+    assert(opd2404_auto_sleep_bucket_sec(40) == 30);
+    assert(opd2404_auto_sleep_bucket_sec(90) == 60);
+    assert(opd2404_auto_sleep_pack_notify_state(10) == (OPD2404_AUTO_SLEEP_STATE_VALID_BIT | 10ULL));
+    assert(opd2404_perf_profile_is_valid(0) && opd2404_perf_profile_is_valid(1) && opd2404_perf_profile_is_valid(2));
+    assert(!opd2404_perf_profile_is_valid(3));
+    assert(opd2404_perf_profile_bucket(-1) == 0 && opd2404_perf_profile_bucket(5) == 2);
+    assert(opd2404_perf_pack_notify_state(2) == (OPD2404_PERF_STATE_VALID_BIT | 2ULL));
+    assert(opd2404_touch_mode_is_valid(0) && opd2404_touch_mode_is_valid(1));
+    assert(!opd2404_touch_mode_is_valid(2));
+    assert(opd2404_touch_mode_bucket(0) == 0 && opd2404_touch_mode_bucket(3) == 1);
+    assert(opd2404_touch_mode_pack_notify_state(1) == (OPD2404_TOUCH_MODE_STATE_VALID_BIT | 1ULL));
+    assert(opd2404_pogo_palm_is_valid_preset(0) && opd2404_pogo_palm_is_valid_preset(300) && opd2404_pogo_palm_is_valid_preset(500));
+    assert(!opd2404_pogo_palm_is_valid_preset(150));
+    assert(opd2404_pogo_palm_bucket_ms(-1) == 0 && opd2404_pogo_palm_bucket_ms(350) == 300 && opd2404_pogo_palm_bucket_ms(999) == 500);
+    assert(opd2404_pogo_palm_pack_notify(500) == (OPD2404_POGO_PALM_STATE_VALID_BIT | 500ULL));
+    assert(opd2404_touch_wake_is_valid(0) && opd2404_touch_wake_is_valid(1) && !opd2404_touch_wake_is_valid(2));
+    assert(opd2404_touch_wake_normalize(0) == 0 && opd2404_touch_wake_normalize(7) == 1);
+    assert(opd2404_touch_wake_pack_notify(1) == (OPD2404_TOUCH_WAKE_STATE_VALID_BIT | 1ULL));
+    PadPowerdStatus pst;
+    assert(opd2404_powerd_parse_status_reply(
+        "OK auto_sleep=30 perf=2 touch_mode=1 pogo_palm_ms=500 touch_wake=0\n", &pst));
+    assert(pst.has_auto_sleep && pst.auto_sleep_sec == 30);
+    assert(pst.has_perf && pst.perf_profile == 2);
+    assert(pst.has_touch_mode && pst.touch_mode == 1);
+    assert(pst.has_pogo_palm && pst.pogo_palm_ms == 500);
+    assert(pst.has_touch_wake && pst.touch_wake == 0);
+    assert(opd2404_powerd_parse_status_reply("OK auto_sleep=15 perf=9 touch_mode=1\n", &pst));
+    assert(!pst.has_auto_sleep && !pst.has_perf && pst.has_touch_mode && pst.touch_mode == 1);
+    assert(!opd2404_powerd_parse_status_reply("ERR unauthorized\n", &pst));
+    assert(!opd2404_powerd_parse_status_reply("OK auto_sleep=999\n", &pst));
     return 0;
 }
 '''
@@ -366,6 +436,12 @@ class CaihongStatusBentoTests(unittest.TestCase):
             for key in keys:
                 self.assertIn(f'"{key}"', provider)
                 self.assertIn(f'"{key}"', panel)
+        self.assertIn('"org.opd2404.powerd.autoSleep"', read("userland/powerd/PowerPolicy.h"))
+        self.assertIn('"org.opd2404.powerd.autoSleep"', panel)
+        self.assertIn('"org.opd2404.powerd.perfProfile"', read("userland/powerd/PowerPolicy.h"))
+        self.assertIn('"org.opd2404.powerd.perfProfile"', panel)
+        self.assertIn('"org.opd2404.powerd.touchMode"', read("userland/powerd/PowerPolicy.h"))
+        self.assertIn('"org.opd2404.powerd.touchMode"', panel)
         self.assertIn("OPD2404_TOUCH_KEYBOARD_VISIBLE_NOTIFY", read("userland/osk/app/TouchKeyboardMain.mm"))
 
     def test_delegate_wiring_and_tracking(self):
@@ -390,6 +466,9 @@ class CaihongStatusBentoTests(unittest.TestCase):
         for token in ("pressedMouseButtons", "NSEventTrackingRunLoopMode", "NSApp.modalWindow",
                       "_customizeRendered", "acceptsFirstMouse:", "NSEventMaskLeftMouseUp"):
             self.assertIn(token, popover)
+        companion_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        self.assertIn("syncPreferencesWithPowerdAllowRetry:", companion_m)
+        self.assertIn("refreshPreferencesFromPowerd", companion_m)
         self.assertEqual(popover.count(" : CaihongControlButton"), 4)
         self.assertNotIn("on\": @(_ctrl.oskFocusMode)", popover)
         self.assertIn("ctrl.oskVisible = PadOskVisible()", main)
@@ -416,6 +495,9 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "onSegTorchChanged:",
             "onSegNightShiftChanged:",
             "onSegChargeLimitChanged:",
+            "onSegTouchModeChanged:",
+            "onSegPerfProfileChanged:",
+            "onSegAutoSleepChanged:",
             "onSegRotateChanged:",
             "onSegOskModeChanged:",
             "onToggleAutoFitWindows:",
@@ -444,6 +526,9 @@ class CaihongStatusBentoTests(unittest.TestCase):
             "PadMigrateDockThreeFingerGesturesOnce",
             "DockThreeFingerGesturesMigratedV1",
             "popoverSetRotateModeAuto:(BOOL)autoRotate degrees:(int)degrees",
+            "popoverSetTouchMode:",
+            "popoverSetPerfProfile:",
+            "popoverSetAutoSleepDelaySec:",
             "popoverSetOskLayoutMode:",
             "popoverToggleAutoFitRotatedWindows",
             "popoverFitRotatedWindowsNow",
@@ -462,6 +547,14 @@ class CaihongStatusBentoTests(unittest.TestCase):
             self.assertIn(token, main_m)
         self.assertNotIn("showClassicMenuAtView:", main_m)
         self.assertNotIn("rebuildMenu", main_m)
+        # 滑动性能与纯 AppKit 零 QuartzCore 守卫：保持图层缓存、禁用越界 CALayer 属性访问与异步绘制数据竞争、启用 Overlay 滚动条并停止每 2 秒轮询 boot-switch
+        self.assertNotIn("self.layer.", popover)
+        self.assertNotIn("drawsAsynchronously", popover)
+        self.assertIn("NSViewLayerContentsRedrawOnSetNeedsDisplay", popover)
+        self.assertIn("NSScrollerStyleOverlay", popover)
+        self.assertIn("_scrollView.contentView.copiesOnScroll = NO;", popover)
+        async_fn = main_m.split("- (void)refreshPopoverAndBarAsync {", 1)[1].split("if (self.telemetryInFlight", 1)[0]
+        self.assertNotIn("refreshBootStatus", async_fn)
 
 
 if __name__ == "__main__":

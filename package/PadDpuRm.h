@@ -346,4 +346,49 @@ inline bool allocate(const bool *active, const Geometry *geom, const Video *vide
     return true;
 }
 
+// Pure route-equivalence guard for cursor-position-only OUT_XY updates (inspired by
+// UniXNU-sheng b9dd283 cursorPositionUpdate). Only permits translating an unscaled,
+// solo, linear cursor in slot 1 when every pipe, slice, stage, and crop offset matches
+// the previously programmed Plan verbatim; entering/leaving a slice split or changing
+// cursor dimensions/clipping stays on the full programming path.
+inline bool canFastMoveCursor(const Plan &prev, const Plan &next,
+                              const Geometry &prevBg, const Geometry &nextBg,
+                              const Geometry &prevCur, const Geometry &nextCur,
+                              bool prevCurActive, bool nextCurActive) {
+    if (!prevCurActive || !nextCurActive) return false;
+    if (!prev.count || prev.count != next.count ||
+        prev.activeMask != next.activeMask || (prev.activeMask & ~3u) != 0u ||
+        (prev.activeMask & 1u) == 0u ||
+        prev.pipeMask != next.pipeMask ||
+        prev.usesMr || next.usesMr || prev.mrPipeMask || next.mrPipeMask ||
+        prev.usesDma45 || next.usesDma45) return false;
+    if (!(prevBg == nextBg)) return false;
+    if (prevCur.scaled() || nextCur.scaled()) return false;
+    if (prevCur.sx != nextCur.sx || prevCur.sy != nextCur.sy ||
+        prevCur.sw != nextCur.sw || prevCur.sh != nextCur.sh ||
+        prevCur.dw != nextCur.dw || prevCur.dh != nextCur.dh) return false;
+    if (prevCur.dx == nextCur.dx && prevCur.dy == nextCur.dy) return false;
+    bool sawCursor = false;
+    for (unsigned k = 0; k < next.count; ++k) {
+        const auto &a = prev.items[k], &b = next.items[k];
+        if (a.pipe != b.pipe || a.rect != b.rect || a.layer != b.layer ||
+            a.slice != b.slice || a.stage != b.stage || a.mrMode != b.mrMode ||
+            a.rect != 0u || a.mrMode != kSolo) return false;
+        if (a.layer == 0u) {
+            if (a.ox0 != b.ox0 || a.ox1 != b.ox1 || a.oy0 != b.oy0 || a.oy1 != b.oy1) return false;
+        } else if (a.layer == 1u) {
+            if (a.ox0 < prevCur.dx || a.ox1 < prevCur.dx || a.oy0 < prevCur.dy || a.oy1 < prevCur.dy ||
+                b.ox0 < nextCur.dx || b.ox1 < nextCur.dx || b.oy0 < nextCur.dy || b.oy1 < nextCur.dy) return false;
+            if ((a.ox0 - prevCur.dx) != (b.ox0 - nextCur.dx) ||
+                (a.ox1 - prevCur.dx) != (b.ox1 - nextCur.dx) ||
+                (a.oy0 - prevCur.dy) != (b.oy0 - nextCur.dy) ||
+                (a.oy1 - prevCur.dy) != (b.oy1 - nextCur.dy)) return false;
+            sawCursor = true;
+        } else {
+            return false;
+        }
+    }
+    return sawCursor;
+}
+
 } // namespace pad_dpu::rm

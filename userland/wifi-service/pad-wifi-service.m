@@ -167,11 +167,12 @@ static int run_launchctl(const char *arg1, const char *arg2, const char *arg3)
     return WEXITSTATUS(status);
 }
 
-// A negative status is an I/O failure. A well-formed mismatch is final.
+// Receipt and install checks return 1 for a match, 0 for absent or invalid
+// evidence, and -1 only when an I/O error prevents a decision.
 static int boot_receipt_status(const char *path, const char *boot_uuid)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
+    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
     struct stat st;
     char buf[80] = {0};
     if (fstat(fd, &st) != 0) {
@@ -219,18 +220,37 @@ static int write_boot_receipt(const char *path, const char *boot_uuid)
     return 0;
 }
 
-static int wait_for_airportd_adoption(unsigned seconds, pid_t *adopted_out)
+static uint64_t monotonic_ms(void)
 {
-    for (unsigned i = 0; i < seconds; ++i) {
-        pid_t live_pid = find_daemon_pid("airportd");
-        int kern_pid = 0;
-        if (live_pid > 0 &&
-            read_sysctl_int("machdep.opd2404_wifi_airportd_pid", &kern_pid) == 0 &&
-            kern_pid == (int)live_pid) {
-            if (adopted_out) *adopted_out = live_pid;
-            return 1;
-        }
-        sleep(1);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int airportd_adopted_once(pid_t *adopted_out)
+{
+    pid_t live_pid = find_daemon_pid("airportd");
+    int kern_pid = 0;
+    if (live_pid > 0 &&
+        read_sysctl_int("machdep.opd2404_wifi_airportd_pid", &kern_pid) == 0 &&
+        kern_pid == (int)live_pid) {
+        if (adopted_out) *adopted_out = live_pid;
+        return 1;
+    }
+    return 0;
+}
+
+static int wait_for_airportd_adoption_ms(unsigned timeout_ms, pid_t *adopted_out)
+{
+    if (airportd_adopted_once(adopted_out)) return 1;
+    if (timeout_ms == 0u) return 0;
+    const uint64_t start = monotonic_ms();
+    const unsigned max_iters = (timeout_ms + 99u) / 100u;
+    for (unsigned i = 0; i < max_iters; ++i) {
+        usleep(100u * 1000u);
+        if (airportd_adopted_once(adopted_out)) return 1;
+        const uint64_t now = monotonic_ms();
+        if (start > 0u && now >= start && now - start >= (uint64_t)timeout_ms) break;
     }
     return 0;
 }
@@ -252,11 +272,14 @@ static int cmd_kick(void)
     if (!check_boot_receipt(kKickReceiptPath, boot)) {
 
         int ready = 0;
-        for (unsigned i = 0; i < 180; ++i) {
+        const uint64_t ready_start = monotonic_ms();
+        for (unsigned i = 0; i < 900u; ++i) {
             if (read_sysctl_int("machdep.opd2404_wifi_ready", &ready) == 0 && ready == 1) {
                 break;
             }
-            sleep(1);
+            const uint64_t now = monotonic_ms();
+            if (ready_start > 0u && now >= ready_start && now - ready_start >= 180000u) break;
+            usleep(200u * 1000u);
         }
         if (ready != 1) {
             fprintf(stderr, "pad-wifi-service kick: stage=driver_ready status=timeout after=180s\n");
@@ -267,23 +290,50 @@ static int cmd_kick(void)
 
         pid_t adopted_pid = 0;
         const char *mode = "observed";
-        if (!wait_for_airportd_adoption(12, &adopted_pid)) {
+        if (!airportd_adopted_once(&adopted_pid)) {
             pid_t cur = find_daemon_pid("airportd");
             if (cur > 0) {
-                // KeepAlive retries must never loop over hard restarts of a live daemon.
-                mode = "waiting";
-                if (!check_boot_receipt(kRestartReceiptPath, boot)) {
-                    if (write_boot_receipt(kRestartReceiptPath, boot) != 0) return 1;
-                    mode = "restarted";
-                    (void)run_launchctl("kickstart", "-k", "system/com.apple.airportd");
+                // Fast probe (2s @ 100ms) instead of blindly waiting 12s before restarting
+                // a pre-driver airportd instance that has not adopted en0 yet.
+                if (!wait_for_airportd_adoption_ms(2000u, &adopted_pid)) {
+                    // KeepAlive retries must never loop over hard restarts of a live daemon.
+                    mode = "waiting";
+                    if (!check_boot_receipt(kRestartReceiptPath, boot)) {
+                        const int rc = run_launchctl("kickstart", "-k", "system/com.apple.airportd");
+                        if (rc != 0) {
+                            fprintf(stderr, "pad-wifi-service kick: stage=airportd_restart status=failed rc=%d\n", rc);
+                            return 1;
+                        }
+                        if (write_boot_receipt(kRestartReceiptPath, boot) != 0) return 1;
+                        mode = "restarted";
+                    }
+                    if (!wait_for_airportd_adoption_ms(30000u, &adopted_pid)) {
+                        fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
+                        return 1;
+                    }
                 }
             } else {
                 mode = "started";
-                (void)run_launchctl("kickstart", "system/com.apple.airportd", NULL);
-            }
-            if (!wait_for_airportd_adoption(30, &adopted_pid)) {
-                fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
-                return 1;
+                int start_rc = -1;
+                for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+                    if (airportd_adopted_once(&adopted_pid)) {
+                        start_rc = 0;
+                        break;
+                    }
+                    start_rc = run_launchctl("kickstart", "system/com.apple.airportd", NULL);
+                    if (start_rc == 0) break;
+                    fprintf(stderr,
+                            "pad-wifi-service kick: stage=airportd_start status=failed attempt=%u rc=%d\n",
+                            attempt + 1u, start_rc);
+                    if (attempt + 1u < 3u) usleep((attempt + 1u) * 500u * 1000u);
+                }
+                if (start_rc != 0 && !airportd_adopted_once(&adopted_pid)) {
+                    return 1;
+                }
+                if (!adopted_pid && !wait_for_airportd_adoption_ms(30000u, &adopted_pid)) {
+                    fprintf(stderr, "pad-wifi-service kick: stage=airportd_adoption status=timeout mode=%s\n", mode);
+                    return 1;
+                }
             }
         }
 
@@ -542,7 +592,7 @@ static int current_install_seed(void)
     // Fresh Data and the boot addon carry the same random identifier.
     // Upgrade replaces the addon marker even if an older seed survived.
     int fd = open(kBootInstallPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
+    if (fd < 0) return (errno == ENOENT || errno == ENOTDIR) ? 0 : -1;
     struct stat st;
     char id[34] = {0};
     if (fstat(fd, &st) != 0) {
@@ -585,14 +635,20 @@ static int check_seed_lifetime(const char *boot, int first_check)
         close(fd);
         return -2;
     }
-    if (bound && first_check && uptime.tv_sec < 600 && lstat(kSeedReceiptPath, &st) != 0 && errno == ENOENT) {
-        if (write_boot_receipt(kSeedReceiptPath, boot) != 0) {
+    // Only a matching install may create or reuse a first-boot receipt.
+    // A missing install-id retires the seed on this pass, even on first boot.
+    if (bound == 1 && first_check && lstat(kSeedReceiptPath, &st) != 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            close(fd);
+            return -2;
+        }
+        if (errno == ENOENT && write_boot_receipt(kSeedReceiptPath, boot) != 0) {
             close(fd);
             return -1;
         }
     }
     int result = 0;
-    const int receipt = bound ? boot_receipt_status(kSeedReceiptPath, boot) : 0;
+    const int receipt = bound == 1 ? boot_receipt_status(kSeedReceiptPath, boot) : 0;
     if (receipt < 0) {
         close(fd);
         return -2;

@@ -54,6 +54,9 @@ class DesktopV0660FixesTests(unittest.TestCase):
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include "package/PadPogoPalmPolicy.h"
+static uint64_t mach_absolute_time(void) { return 1000000ULL; }
+static void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result) { *result = abstime; }
 using IOReturn = int;
 using IOHIDReportType = int;
 using IOOptionBits = unsigned;
@@ -74,10 +77,11 @@ struct IOService : OSObject {
 };
 #define OSDynamicCast(T, p) static_cast<T *>(p)
 struct IOWorkLoop {
-    template<class F> int runAction(F f, OSObject *o, void *p, void *q) {
+    template<class F> int runAction(F f, OSObject *o, void *p, void *q = nullptr) {
         return f(o, p, q, nullptr, nullptr);
     }
 } workLoop;
+static bool pogoInputBlocked() { return false; }
 struct IOTimerEventSource {
     int delay = 0;
     int setTimeoutMS(int ms) { delay = ms; return kIOReturnSuccess; }
@@ -122,8 +126,8 @@ int main() {
     assert(!wirelessSearchHeld && !wirelessSearchCombo && wirelessSearchDownAbs == 0);
     wirelessLastKeys[2] = 0x39;
     assert(submitWirelessMergedKeys(&bt));
-    uint8_t clear[9] = {1};
-    assert(bt.submitWirelessKeys(clear, true) && timer.delay == 0 && last[3] == 0);
+    bt.releaseWirelessKeys(true);
+    assert(timer.delay == 0 && last[3] == 0);
     int before = sends;
     bt.capsTimeout(&bt, &timer);
     assert(sends == before);

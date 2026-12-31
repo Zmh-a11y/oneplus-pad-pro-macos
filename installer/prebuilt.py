@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import base64
 import errno as _errno
 import hashlib
 import http.client
@@ -17,6 +18,7 @@ import re
 import shutil
 import ssl
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -33,6 +35,7 @@ from .state import atomic_write, file_sha256, stream_sha256
 
 MANIFEST_FORMAT = 1
 MANIFEST_NAME = "prebuilt-manifest.json"
+SIGNATURE_NAME = "prebuilt-manifest.sig"
 SUMS_NAME = "PREBUILT-SHA256SUMS"
 INSTALLER_NAME = "installer.img"
 DEFAULT_RELEASE_BASE = "https://github.com/xin1104/oneplus-pad-pro-macos/releases/download"
@@ -160,7 +163,9 @@ def _check_items(items, kind):
             info.type, info.mode = tarfile.DIRTYPE, 0o755
         elif stat.S_ISREG(mode):
             executable = mode & 0o111 or (kind == "userland" and (
-                "/Contents/MacOS/" in name or (os.name == "nt" and name in {
+                "/Contents/MacOS/" in name
+                or (name.startswith("addon/lib/") and name.endswith(".dylib"))
+                or (os.name == "nt" and name in {
                     "addon/" + WIFI_SUPPLICANT[0], "pad-companion/bin/pad-companion", "pad-companion/bin/pad-update",
                 })))
             info.mode = 0o755 if executable else 0o644
@@ -385,6 +390,11 @@ WIFI_SUPPLICANT = (
     "Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist",
 )
 BOARD_PACKAGES = ("boot-switch", "pad-companion", "pad-osk", "wifi-service")
+BAA_COMPAT_SPECS = (
+    ("lib/libunixnu_baa_compat.dylib", "org.unixnu.baa-compat"),
+    ("lib/libunixnu_ids_compat.dylib", "org.unixnu.ids-compat"),
+)
+BAA_COMPAT_LIBS = tuple(rel for rel, _ident in BAA_COMPAT_SPECS)
 METAL_BUNDLE = "GPUBundles/NativeAdrenoMetal.bundle"
 METAL_MARKER = "GPUBundles/NativeAdrenoMetal.publish"
 METAL_BINARY = "Contents/MacOS/NativeAdrenoMetal"
@@ -592,7 +602,38 @@ def supplicant_cdhash(addon):
 LEGACY_ACCOUNT_JOB = "Library/LaunchDaemons/org.unixnu.securetoken-disable.plist"
 
 
-def require_board_userland(directory, *, require_audio_hal=False, require_video_service=False):
+def verify_baa_compat_addon(addon_dir, listed_hashes, *, required=False):
+    """校验 addon/lib/libunixnu_{baa,ids}_compat.dylib 存在性、非链接普通文件、执行位、零静态构造器与 CDHash。"""
+    from scripts.build_pad_baa_compat import verify_dylib_and_cdhash
+
+    addon = Path(addon_dir)
+    present = [
+        rel for rel, _ident in BAA_COMPAT_SPECS
+        if (addon / rel).exists() or (addon / rel).is_symlink()
+    ]
+    if not required and not present:
+        return {}
+    listed = {h.lower() for h in listed_hashes}
+    results = {}
+    for rel, ident in BAA_COMPAT_SPECS:
+        path = addon / rel
+        if (not path.is_file() or path.is_symlink() or not path.stat().st_size
+                or any(p.is_symlink() for p in path.parents if p.is_relative_to(addon))):
+            raise ComplianceError(f"正式用户态归档缺少有效兼容动态库 {rel}")
+        if os.name != "nt" and not (path.stat().st_mode & 0o111):
+            raise ComplianceError(f"兼容动态库缺少可执行权限 {rel}")
+        try:
+            meta = verify_dylib_and_cdhash(path, ident)
+        except (OSError, ValueError, struct.error) as exc:
+            raise ComplianceError(f"兼容动态库签名无效 {rel}: {exc}") from exc
+        if meta["cdhash"].lower() not in listed:
+            raise ComplianceError(f"兼容动态库 {rel} 的 CDHash 未收录在 cdhashes.json 中")
+        results[rel] = meta
+    return results
+
+
+def require_board_userland(directory, *, require_audio_hal=False, require_video_service=False,
+                           require_baa_compat=False):
     from scripts.stage_pad_dualmode import (LEGACY_COMPANION_APP, audio, stage_companion_into_addon,
                                             stage_wifi_service_into_addon, verify_media_bundle, video)
 
@@ -639,6 +680,7 @@ def require_board_userland(directory, *, require_audio_hal=False, require_video_
             raise ComplianceError(f"{spec.BUNDLE_REL} 签名无效 {exc}") from exc
         if cdhash not in listed:
             raise ComplianceError(f"{spec.BUNDLE_REL} 的 CDHash 未收录在 cdhashes.json 中")
+    verify_baa_compat_addon(addon, listed, required=require_baa_compat)
 
 
 _AKS_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "aks-data-identity": 1, "aks-keybag": 1}
@@ -677,7 +719,7 @@ def audit_kernel_args(value):
                 raise ComplianceError(f"正式启动参数冲突 {key}")
 
 
-def audit_boot_config(text):
+def audit_boot_config(text, *, allow_legacy_rollback: bool = False):
     """核对实际传给 XNU 的参数，确保默认入口与可选内核入口一致。"""
     if "\r" in text or text.startswith("\ufeff"):
         raise ComplianceError("unixnu.toml 必须使用无 BOM 的 LF 换行符")
@@ -695,17 +737,39 @@ def audit_boot_config(text):
             boot.get("default") not in {e["id"] for e in kernel}):
         raise ComplianceError("默认引导入口必须唯一且指向 XNU")
     for entry in kernel:
+        if not allow_legacy_rollback:
+            raw_path = entry.get("path", "Payloads/kernel.macho")
+            if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
+                raise ComplianceError("正式引导入口 XNU path 无效")
+            rel = raw_path.strip().lstrip("/\\").replace("\\", "/")
+            parts = []
+            for part in rel.split("/"):
+                if not part or part == ".":
+                    continue
+                if part == "..":
+                    if not parts:
+                        raise ComplianceError("正式引导入口 XNU path 越界")
+                    parts.pop()
+                else:
+                    parts.append(part)
+            if "/".join(parts) != "Payloads/kernel.macho":
+                raise ComplianceError(f"正式引导入口 XNU path 必须指向 Payloads/kernel.macho，实为 {raw_path!r}")
         args = entry.get("args")
-        if (not isinstance(args, str) or "\0" in args or
-                args.split().count("opd2404-a750-clock-observe=1") != 1):
-            raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
+        if not isinstance(args, str) or "\0" in args:
+            raise ComplianceError("XNU 引导入口缺少有效的启动参数")
         tokens = args.split()
-        if tokens.count("gpu-addon=1") != 1:
-            raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
-        for key, value in _AUTH_BOOT_OPTIONS.items():
-            req_tok = f"{key}={value}"
-            if tokens.count(req_tok) != 1:
-                raise ComplianceError(f"正式引导入口必须且只能包含一次 {req_tok}")
+        if not allow_legacy_rollback:
+            if tokens.count("opd2404-a750-clock-observe=1") != 1:
+                raise ComplianceError("正式引导入口必须启用 opd2404-a750-clock-observe=1")
+            if tokens.count("gpu-addon=1") != 1:
+                raise ComplianceError("每个 XNU 入口必须且只能启用一次 gpu-addon=1")
+            for key, value in _AUTH_BOOT_OPTIONS.items():
+                req_tok = f"{key}={value}"
+                if tokens.count(req_tok) != 1:
+                    raise ComplianceError(f"正式引导入口必须且只能包含一次 {req_tok}")
+        else:
+            if tokens.count("gpu-addon=1") > 1:
+                raise ComplianceError("XNU 入口重复指定 gpu-addon=1")
         for key, value in _AKS_OPTIONS.items():
             if tokens.count(f"{key}={value}") > 1:
                 raise ComplianceError(f"正式引导入口重复指定 {key}")
@@ -884,15 +948,318 @@ def extract_archive(archive_path, dest_root, *, kind=None):
                 path.chmod(0o755 if info.mode & 0o111 else 0o644)
 
 
+_SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+_SEMVER_IDENT = rf"(?:{_SEMVER_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+_SEMVER_RE = re.compile(
+    rf"^{_SEMVER_NUMBER}\.{_SEMVER_NUMBER}\.{_SEMVER_NUMBER}"
+    rf"(?:-{_SEMVER_IDENT}(?:\.{_SEMVER_IDENT})*)?"
+    rf"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
+
+
 def _version(version):
-    value = version or (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+    if not version:
+        value = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+    elif isinstance(version, str):
+        value = version
+    else:
+        raise ValueError("发布版本无效")
     value = value.removeprefix("v")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", value):
+    if not _SEMVER_RE.fullmatch(value):
         raise ValueError("发布版本无效")
     return value
 
 
-def pack_release(stage_dirs, output_dir, *, version=None, components=None, installer_img=None):
+def _is_inline_pem_text(text: str) -> bool:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        return line.startswith("-----BEGIN ")
+    return False
+
+
+def _strip_pem_leading_comments(raw: bytes) -> bytes:
+    lines = raw.splitlines(keepends=True)
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith(b"#"):
+            idx += 1
+            continue
+        break
+    return b"".join(lines[idx:]) if idx < len(lines) else raw
+
+
+def _load_pem_bytes(value: bytes | str | os.PathLike) -> bytes:
+    if isinstance(value, (os.PathLike,)):
+        return _strip_pem_leading_comments(Path(value).read_bytes())
+    if isinstance(value, str):
+        if _is_inline_pem_text(value):
+            return _strip_pem_leading_comments(value.encode("utf-8"))
+        return _strip_pem_leading_comments(Path(value).read_bytes())
+    if isinstance(value, (bytes, bytearray)):
+        return _strip_pem_leading_comments(bytes(value))
+    raise ComplianceError("密钥参数类型无效")
+
+
+def _parse_sig_envelope(signature_bytes: bytes) -> dict:
+    try:
+        envelope = json.loads(signature_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ComplianceError("发布清单签名文件格式无效") from exc
+    if not isinstance(envelope, dict):
+        raise ComplianceError("发布清单签名必须为 JSON 对象")
+    if type(envelope.get("schema_version")) is not int or envelope.get("schema_version") != 1:
+        raise ComplianceError("发布清单签名 schema_version 不受支持")
+    if envelope.get("algorithm") != "ed25519":
+        raise ComplianceError("发布清单签名算法不受支持")
+    key_id = envelope.get("key_id")
+    if not isinstance(key_id, str) or not key_id or len(key_id) > 128:
+        raise ComplianceError("发布清单签名 key_id 无效")
+    digest = envelope.get("manifest_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ComplianceError("发布清单签名摘要格式无效")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(sig_b64, str) or not sig_b64:
+        raise ComplianceError("发布清单缺少签名内容")
+    try:
+        raw_sig = base64.b64decode(sig_b64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise ComplianceError("发布清单签名 Base64 解码失败") from exc
+    if len(raw_sig) != 64:
+        raise ComplianceError("Ed25519 签名长度必须为 64 字节")
+    return envelope
+
+
+def sign_manifest_bytes(manifest_bytes: bytes, private_key_pem: bytes | str | os.PathLike,
+                        *, key_id: str = "default") -> bytes:
+    """使用 Ed25519 私钥对 prebuilt-manifest.json 原始字节生成伴生签名。"""
+    if not isinstance(manifest_bytes, (bytes, bytearray)):
+        raise ComplianceError("待签名清单必须为字节串")
+    if not isinstance(key_id, str) or not key_id or len(key_id) > 128:
+        raise ComplianceError("签名 key_id 无效")
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    key = load_pem_private_key(_load_pem_bytes(private_key_pem), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ComplianceError("签名私钥必须为 Ed25519 类型")
+    data = bytes(manifest_bytes)
+    sig = key.sign(data)
+    envelope = {
+        "schema_version": 1,
+        "algorithm": "ed25519",
+        "key_id": key_id,
+        "manifest_sha256": hashlib.sha256(data).hexdigest(),
+        "signature": base64.b64encode(sig).decode("ascii"),
+    }
+    return (json.dumps(envelope, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, -1, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_BY = (4 * pow(5, -1, _ED25519_P)) % _ED25519_P
+_ED25519_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
+def _ed25519_point_add(p1: tuple[int, int, int, int],
+                       p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """RFC 8032 Section 5.1.4 扩展齐次坐标统一点加公式。"""
+    p = _ED25519_P
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (2 * _ED25519_D * t1 * t2) % p
+    d = (2 * z1 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed25519_scalarmult(point: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+    """纯整数双倍-相加标量乘法。"""
+    result = (0, 1, 1, 0)
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            result = _ed25519_point_add(result, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
+    """严格按 RFC 8032 解码 32 字节压缩公钥或签名点 R。"""
+    if len(raw) != 32:
+        return None
+    p = _ED25519_P
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= p:
+        return None
+    sign = raw[31] >> 7
+    y2 = (y * y) % p
+    u = (y2 - 1) % p
+    v = (_ED25519_D * y2 + 1) % p
+    v3 = (v * v * v) % p
+    v7 = (v3 * v3 * v) % p
+    x = (u * v3 * pow((u * v7) % p, (p - 5) // 8, p)) % p
+    vx2 = (v * x * x) % p
+    if vx2 == u:
+        pass
+    elif vx2 == (-u) % p:
+        x = (x * _ED25519_I) % p
+    else:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = (-x) % p
+    return (x, y, 1, (x * y) % p)
+
+
+def _ed25519_point_equal(p1: tuple[int, int, int, int],
+                         p2: tuple[int, int, int, int]) -> bool:
+    p = _ED25519_P
+    return ((p1[0] * p2[2] - p2[0] * p1[2]) % p == 0
+            and (p1[1] * p2[2] - p2[1] * p1[2]) % p == 0)
+
+
+def _ed25519_extract_raw_public_key(pem_bytes: bytes) -> bytes | None:
+    """从 PEM SubjectPublicKeyInfo 中严格提取 32 字节原始 Ed25519 公钥（容忍头尾注释行，拒绝多密钥块）。"""
+    lines = [line.strip() for line in pem_bytes.splitlines() if line.strip()]
+    begins = [i for i, line in enumerate(lines) if line == b"-----BEGIN PUBLIC KEY-----"]
+    ends = [i for i, line in enumerate(lines) if line == b"-----END PUBLIC KEY-----"]
+    if len(begins) != 1 or len(ends) != 1 or ends[0] <= begins[0] + 1:
+        return None
+    try:
+        der = base64.b64decode(b"".join(lines[begins[0] + 1:ends[0]]), validate=True)
+    except ValueError:
+        return None
+    if len(der) != 44 or not der.startswith(_ED25519_SPKI_PREFIX):
+        return None
+    return der[12:]
+
+
+def _ed25519_verify_pure(pub_bytes: bytes, raw_sig: bytes, msg: bytes) -> bool:
+    """纯 Python 标准库 RFC 8032 Ed25519 验签（兼容缺少 cryptography 且仅含 LibreSSL 的环境）。"""
+    if len(pub_bytes) != 32 or len(raw_sig) != 64:
+        return False
+    a_pt = _ed25519_decode_point(pub_bytes)
+    r_pt = _ed25519_decode_point(raw_sig[:32])
+    s = int.from_bytes(raw_sig[32:], "little")
+    if a_pt is None or r_pt is None or s >= _ED25519_L:
+        return False
+    identity = (0, 1, 1, 0)
+    # 拒绝小阶扭点公钥与 R 点，杜绝全零/小阶伪造签名绕过。
+    if (_ed25519_point_equal(_ed25519_scalarmult(a_pt, 8), identity)
+            or _ed25519_point_equal(_ed25519_scalarmult(r_pt, 8), identity)):
+        return False
+    k = int.from_bytes(hashlib.sha512(raw_sig[:32] + pub_bytes + msg).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalarmult(_ED25519_B, s)
+    rhs = _ed25519_point_add(r_pt, _ed25519_scalarmult(a_pt, k))
+    return _ed25519_point_equal(lhs, rhs)
+
+
+def _verify_ed25519_pure_candidates(data: bytes, raw_sig: bytes,
+                                    candidates: Sequence[bytes | str | os.PathLike]) -> bool:
+    for item in candidates:
+        try:
+            pem_bytes = _load_pem_bytes(item)
+        except Exception:
+            continue
+        raw_pub = _ed25519_extract_raw_public_key(pem_bytes)
+        if raw_pub is None:
+            continue
+        if _ed25519_verify_pure(raw_pub, raw_sig, data):
+            return True
+    return False
+
+
+def verify_manifest_signature(manifest_bytes: bytes, signature_bytes: bytes,
+                              public_keys: Mapping[str, bytes | str] | Sequence[bytes | str] | bytes | str) -> dict:
+    """验证 prebuilt-manifest.json 的 Ed25519 伴生签名与摘要一致性。"""
+    data = bytes(manifest_bytes)
+    envelope = _parse_sig_envelope(bytes(signature_bytes))
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if envelope["manifest_sha256"] != actual_sha:
+        raise ComplianceError("发布清单签名中的 SHA-256 与实际清单不匹配")
+    raw_sig = base64.b64decode(envelope["signature"].encode("ascii"), validate=True)
+
+    candidates: list[bytes | str | os.PathLike] = []
+    if isinstance(public_keys, Mapping):
+        matched = public_keys.get(envelope["key_id"])
+        if matched is None:
+            raise ComplianceError(f"未找到匹配的受信公钥 key_id={envelope['key_id']}")
+        candidates = [matched]
+    elif isinstance(public_keys, (bytes, bytearray, str, os.PathLike)):
+        candidates = [public_keys]
+    elif isinstance(public_keys, Sequence):
+        candidates = list(public_keys)
+    else:
+        raise ComplianceError("受信公钥集合格式无效")
+    if not candidates:
+        raise ComplianceError("未提供任何受信 Ed25519 公钥")
+
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except ImportError:
+        if _verify_ed25519_pure_candidates(data, raw_sig, candidates):
+            return envelope
+        raise ComplianceError("发布清单 Ed25519 签名验证失败")
+
+    for item in candidates:
+        try:
+            pub = load_pem_public_key(_load_pem_bytes(item))
+        except Exception:
+            continue
+        if not isinstance(pub, Ed25519PublicKey):
+            continue
+        try:
+            pub.verify(raw_sig, data)
+            return envelope
+        except InvalidSignature:
+            continue
+    raise ComplianceError("发布清单 Ed25519 签名验证失败")
+
+
+def _replace_dir_atomic(staged_dir: Path, output: Path) -> None:
+    """将同父目录已完成全部校验的暂存目录原子切换至最终发布目录，失败不毁坏原有发布。"""
+    parent = output.parent
+    if not output.exists():
+        staged_dir.rename(output)
+    else:
+        backup = parent / f".{output.name}.bak-{os.urandom(6).hex()}"
+        output.rename(backup)
+        try:
+            staged_dir.rename(output)
+        except BaseException:
+            if not output.exists() and backup.exists():
+                with suppress(OSError):
+                    backup.rename(output)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+    if os.name == "posix":
+        with suppress(OSError):
+            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+
+def pack_release(stage_dirs, output_dir, *, version=None, components=None, installer_img=None,
+                 signing_key_pem=None, key_id="default", verify_cb=None):
     if not stage_dirs or set(stage_dirs) - ARCHIVE_NAMES.keys():
         raise ValueError("缺少暂存目录或包类型未知")
     if components is None:
@@ -901,34 +1268,52 @@ def pack_release(stage_dirs, output_dir, *, version=None, components=None, insta
     if "native_metal" in components and "userland" not in stage_dirs:
         raise ComplianceError("声明 native_metal 必须提供用户态归档")
     output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=True)
+    if output.is_symlink():
+        raise ValueError("发布目录禁止符号链接")
+    if output.exists() and not output.is_dir():
+        raise ValueError("发布目标已存在且不是目录")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output_resolved = output.resolve()
+    for stage in stage_dirs.values():
+        if output_resolved.is_relative_to(Path(stage).resolve()):
+            raise ValueError("发布目录不能位于暂存树内")
     manifest = dict(format=MANIFEST_FORMAT, version=_version(version), components=components, archives={})
     sums = {}
-    with tempfile.TemporaryDirectory(dir=output) as tmp:
-        folder = Path(tmp)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output.name}.stage-", dir=output.parent))
+    try:
         for kind, stage in sorted(stage_dirs.items()):
             name = ARCHIVE_NAMES[kind]
-            if folder.resolve().is_relative_to(Path(stage).resolve()):
+            if staging.resolve().is_relative_to(Path(stage).resolve()):
                 raise ValueError("发布目录不能位于暂存树内")
-            sums[name] = pack_archive(stage, folder / name, kind=kind)
-            manifest["archives"][kind] = dict(filename=name, size=(folder / name).stat().st_size,
+            sums[name] = pack_archive(stage, staging / name, kind=kind)
+            manifest["archives"][kind] = dict(filename=name, size=(staging / name).stat().st_size,
                                               sha256=sums[name])
             if kind == "kernel":
                 manifest["archives"][kind]["wireless"] = measure_kernel(stage)
         if installer_img is not None:
-            path = folder / INSTALLER_NAME
+            path = staging / INSTALLER_NAME
             shutil.copyfile(installer_img, path)
             sums[path.name] = file_sha256(path)
             manifest["installer"] = dict(filename=path.name, size=path.stat().st_size, sha256=sums[path.name])
-        payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-        (folder / MANIFEST_NAME).write_bytes(payload.encode("utf-8"))
-        sums[MANIFEST_NAME] = file_sha256(folder / MANIFEST_NAME)
-        if any(path.name not in sums for path in output.glob("*.tar.zst")) or (
-                installer_img is None and (output / INSTALLER_NAME).exists()):
-            raise ValueError("发布目录包含其他版本的多余产物")
-        for name in sums:
-            (folder / name).replace(output / name)
-        atomic_write(output / SUMS_NAME, "".join(f"{sums[n]}  {n}\n" for n in sorted(sums)).encode())
+        payload_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        (staging / MANIFEST_NAME).write_bytes(payload_bytes)
+        sums[MANIFEST_NAME] = file_sha256(staging / MANIFEST_NAME)
+        sig_bytes = None
+        if signing_key_pem is not None:
+            sig_bytes = sign_manifest_bytes(payload_bytes, signing_key_pem, key_id=key_id)
+            (staging / SIGNATURE_NAME).write_bytes(sig_bytes)
+        atomic_write(staging / SUMS_NAME, "".join(f"{sums[n]}  {n}\n" for n in sorted(sums)).encode())
+        if output.exists():
+            if any(path.name not in sums for path in output.glob("*.tar.zst")) or (
+                    installer_img is None and (output / INSTALLER_NAME).exists()) or (
+                    sig_bytes is None and (output / SIGNATURE_NAME).exists()):
+                raise ValueError("发布目录包含其他版本的多余产物")
+        if verify_cb is not None:
+            verify_cb(staging)
+        _replace_dir_atomic(staging, output)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     return manifest
 
 
@@ -970,23 +1355,51 @@ def _checked_manifest(path, sums):
     if set(sums) != {*assets, MANIFEST_NAME}:
         raise ValueError("两份发布清单的文件列表不一致")
     for name, entry in assets.items():
-        if (entry.get("filename") != name or entry.get("sha256") != sums[name]
+        if (not isinstance(entry, dict) or entry.get("filename") != name
+                or entry.get("sha256") != sums[name]
                 or type(entry.get("size")) is not int or entry["size"] < 0):
             raise ValueError(f"发布清单记录不一致 {name}")
     return manifest, assets
 
 
-def _verify_release_files(root, *, online_update=False):
+def _verify_release_files(root, *, online_update=False, public_keys=None, require_signature=False):
     for name in (SUMS_NAME, MANIFEST_NAME):
         path = root / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"发布清单缺失或类型无效 {name}")
     sums = _parse_sums((root / SUMS_NAME).read_bytes())
-    manifest, assets = _checked_manifest(root / MANIFEST_NAME, sums)
+    manifest_path = root / MANIFEST_NAME
+    manifest, assets = _checked_manifest(manifest_path, sums)
+    sig_path = root / SIGNATURE_NAME
+    if sig_path.exists() or sig_path.is_symlink():
+        if sig_path.is_symlink() or not sig_path.is_file():
+            raise ComplianceError(f"发布清单签名类型无效 {SIGNATURE_NAME}")
+        sig_bytes = sig_path.read_bytes()
+        manifest_bytes = manifest_path.read_bytes()
+        if public_keys is not None:
+            verify_manifest_signature(manifest_bytes, sig_bytes, public_keys)
+        else:
+            envelope = _parse_sig_envelope(sig_bytes)
+            if envelope.get("manifest_sha256") and envelope["manifest_sha256"] != hashlib.sha256(manifest_bytes).hexdigest():
+                raise ComplianceError("发布清单签名中的 SHA-256 与实际清单不匹配")
+    elif require_signature:
+        raise ComplianceError(f"缺少必需的发布清单签名 {SIGNATURE_NAME}")
+    if require_signature and public_keys is None:
+        raise ComplianceError("启用强制验签时必须提供受信 Ed25519 公钥")
     if online_update:
-        # 两份清单仍须完整一致。只允许本地省略在线升级不会读取的产物。
+        # 两份清单仍须完整一致。只允许本地省略在线升级不会读取的产物、允许可选伴生签名文件，
+        # 并忽略与在线更新三件套无关的普通残留断点文件（如首次安装中断遗留的 installer.img.partial）。
         required = {ARCHIVE_NAMES[k] for k in ("boot", "kernel", "userland")}
-        files = {p.name for p in root.iterdir()} - {SUMS_NAME, MANIFEST_NAME}
+        non_ota_assets = set(assets) - required
+        ignored_partials = {
+            asset + suffix
+            for asset in non_ota_assets
+            for suffix in (".partial", ".chunks.partial", ".partial.chunks.json")
+        }
+        files = {
+            p.name for p in root.iterdir()
+            if not (p.name in ignored_partials and p.is_file() and not p.is_symlink())
+        } - {SUMS_NAME, MANIFEST_NAME, SIGNATURE_NAME}
         if not required <= files <= assets.keys():
             raise ValueError("发布目录与清单不符或缺少必需归档")
     else:
@@ -1002,21 +1415,30 @@ def _verify_release_files(root, *, online_update=False):
     return manifest
 
 
-def verify_update_dir(release_dir):
+def verify_update_dir(release_dir, *, public_keys=None, require_signature=False):
     """校验 pad-update 本地目录内的所有文件，允许缺少安装镜像及主机工具。"""
-    return _verify_release_files(Path(release_dir), online_update=True)
+    return _verify_release_files(Path(release_dir), online_update=True,
+                                 public_keys=public_keys, require_signature=require_signature)
 
 
-def verify_release_dir(release_dir, *, audit=True):
+def verify_release_dir(release_dir, *, audit=True, public_keys=None, require_signature=False,
+                       online_update: bool = False, require_all_packages: bool = False):
     root = Path(release_dir)
-    manifest = _verify_release_files(root)
+    manifest = _verify_release_files(
+        root,
+        online_update=online_update,
+        public_keys=public_keys,
+        require_signature=require_signature,
+    )
     headers = []
     if audit:
-        if "installer" in manifest:
+        if "installer" in manifest and (not online_update or (root / INSTALLER_NAME).exists()):
             from tools.build_installer_img import inspect_installer_img
             inspect_installer_img(root / INSTALLER_NAME, action="install", expected_version=manifest["version"])
         for kind, entry in manifest["archives"].items():
             archive_file = root / entry["filename"]
+            if online_update and kind not in ("boot", "kernel", "userland") and not archive_file.exists():
+                continue
             if kind == "boot":
                 with _audited(archive_file, kind) as (archive, members):
                     by_name = {m.name: m for m in members if m.isfile()}
@@ -1061,6 +1483,9 @@ def verify_release_dir(release_dir, *, audit=True):
                               *(pkg + "/report.json" for pkg in BOARD_PACKAGES),
                               "pad-companion/" + companion.BINARY, "pad-companion/" + companion.PLIST,
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
+                    pad_update_member = "pad-companion/" + companion.UPDATE_BIN
+                    if require_all_packages:
+                        needed.add(pad_update_member)
                     optional = {"pad-companion/" + path for path in companion.OPTIONAL_RESOURCES}
                     needed.update(m.name for m in members if m.name in optional)
                     # 在解包前检查归档原始类型、权限。Windows 文件系统会丢失 Unix 执行位。
@@ -1078,6 +1503,13 @@ def verify_release_dir(release_dir, *, audit=True):
                         prefix = "addon/" + spec.BUNDLE_REL
                         if any(m.name == prefix or m.name.startswith(prefix + "/") for m in members):
                             needed.update("addon/" + name for name in (spec.BINARY, spec.PLIST, spec.SEAL))
+                    baa_targets = {"addon/" + rel for rel in BAA_COMPAT_LIBS}
+                    baa_members = [m for m in members if m.name in baa_targets]
+                    if baa_members:
+                        for member in baa_members:
+                            if member.issym() or not member.isfile():
+                                raise ComplianceError(f"兼容动态库归档禁止链接或特殊文件 {member.name}")
+                        needed.update(baa_targets)
                     selected = {m.name: m for m in members if m.isfile() and m.name in needed}
                     if selected.keys() != needed:
                         raise ComplianceError("正式用户态归档缺少必需文件 " + ", ".join(sorted(needed - selected.keys())))
@@ -1085,6 +1517,12 @@ def verify_release_dir(release_dir, *, audit=True):
                         raise ComplianceError("归档中的无线认证程序缺少可执行权限")
                     if not selected["pad-companion/" + companion.BINARY].mode & 0o111:
                         raise ComplianceError("归档中的 pad-companion 缺少可执行权限")
+                    if pad_update_member in selected and not selected[pad_update_member].mode & 0o111:
+                        raise ComplianceError("归档中的 pad-update 缺少可执行权限")
+                    if baa_members:
+                        for rel in BAA_COMPAT_LIBS:
+                            if not selected["addon/" + rel].mode & 0o111:
+                                raise ComplianceError(f"归档中的兼容动态库缺少可执行权限 addon/{rel}")
                     for name, member in selected.items():
                         if "/Contents/MacOS/" in name and member.mode != 0o755:
                             raise ComplianceError(f"归档中的媒体插件可执行权限错误 {name}")
@@ -1313,12 +1751,17 @@ def download_file_parallel(
     retries = max(0, int(max_retries))
     dest_path = Path(dest)
     partial = dest_path.with_name(dest_path.name + ".partial")
+    parallel_partial = dest_path.with_name(dest_path.name + ".chunks.partial")
     meta_path = dest_path.with_name(dest_path.name + ".partial.chunks.json")
-    if dest_path.is_symlink() or partial.is_symlink() or meta_path.is_symlink() or (partial.exists() and partial.stat().st_nlink > 1):
+    if (dest_path.is_symlink() or partial.is_symlink() or parallel_partial.is_symlink() or meta_path.is_symlink()
+            or (partial.exists() and partial.stat().st_nlink > 1)
+            or (parallel_partial.exists() and parallel_partial.stat().st_nlink > 1)):
         raise ValueError("下载目标禁止链接")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if dest_path.is_file() and file_sha256(dest_path) == digest and (size is None or dest_path.stat().st_size == size):
         meta_path.unlink(missing_ok=True)
+        parallel_partial.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
         if progress_cb and size is not None:
             progress_cb(dest_path.name, size, size)
         return dest_path
@@ -1331,11 +1774,18 @@ def download_file_parallel(
     def _stream_single() -> Path:
         digest_reset_used = False
         attempt = 0
+        # 避免单流误把旧版并发预分配 .partial 当成顺序前缀续传
+        if (partial.is_file() and meta_path.is_file() and not parallel_partial.exists()
+                and size is not None and partial.stat().st_size == size
+                and file_sha256(partial) != digest):
+            partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
         while True:
             offset = partial.stat().st_size if partial.is_file() else 0
             if size is not None and offset == size:
                 if file_sha256(partial) == digest:
                     meta_path.unlink(missing_ok=True)
+                    parallel_partial.unlink(missing_ok=True)
                     partial.replace(dest_path)
                     if progress_cb:
                         progress_cb(dest_path.name, size, size)
@@ -1376,7 +1826,6 @@ def download_file_parallel(
                     raise http.client.IncompleteRead(b"", size - done)
                 if file_sha256(partial) != digest:
                     partial.unlink(missing_ok=True)
-                    meta_path.unlink(missing_ok=True)
                     if not digest_reset_used:
                         digest_reset_used = True
                         if retry_cb:
@@ -1384,6 +1833,7 @@ def download_file_parallel(
                         continue
                     raise ValueError(f"{dest_path.name} SHA-256 校验失败")
                 meta_path.unlink(missing_ok=True)
+                parallel_partial.unlink(missing_ok=True)
                 partial.replace(dest_path)
                 return dest_path
             except Exception as exc:
@@ -1392,6 +1842,7 @@ def download_file_parallel(
                     if exc.code == 416 and offset:
                         if size is not None and offset == size and file_sha256(partial) == digest:
                             meta_path.unlink(missing_ok=True)
+                            parallel_partial.unlink(missing_ok=True)
                             partial.replace(dest_path)
                             return dest_path
                         partial.unlink(missing_ok=True)
@@ -1420,12 +1871,14 @@ def download_file_parallel(
     total_size = size
     accepts_ranges = False
     has_saved_chunks = False
-    if partial.is_file() and meta_path.is_file() and not meta_path.is_symlink():
-        probe_size = size if size is not None else partial.stat().st_size
-        if probe_size > 0 and partial.stat().st_size == probe_size:
+    step_probe = max(64 << 10, int(chunk_bytes))
+    saved_src = parallel_partial if parallel_partial.is_file() else (partial if partial.is_file() else None)
+    if saved_src is not None and meta_path.is_file() and not meta_path.is_symlink():
+        probe_size = size if size is not None else saved_src.stat().st_size
+        if probe_size > 0 and saved_src.stat().st_size == probe_size:
             has_saved_chunks = bool(_load_parallel_chunk_state(
                 meta_path, url=url, total_size=probe_size,
-                step=max(64 << 10, int(chunk_bytes)), digest=digest,
+                step=step_probe, digest=digest,
             ))
     head_err = None
     for head_attempt in range(min(3, retries + 1)):
@@ -1464,90 +1917,115 @@ def download_file_parallel(
     if len(ranges) <= 1:
         return _stream_single()
 
-    done_starts: set[int] = set()
-    if partial.is_file() and partial.stat().st_size == total_size:
-        done_starts = _load_parallel_chunk_state(meta_path, url=url, total_size=total_size, step=step, digest=digest)
-    else:
+    for digest_attempt in range(2):
+        done_starts: set[int] = set()
+        # 兼容迁移上一版本保存在 .partial 的预分配分块断点，运行期严格隔离到 .chunks.partial
+        if (digest_attempt == 0 and not parallel_partial.exists()
+                and partial.is_file() and partial.stat().st_size == total_size
+                and meta_path.is_file()):
+            legacy_done = _load_parallel_chunk_state(
+                meta_path, url=url, total_size=total_size, step=step, digest=digest
+            )
+            if legacy_done:
+                partial.replace(parallel_partial)
+                done_starts = legacy_done
+        if parallel_partial.is_file() and parallel_partial.stat().st_size == total_size:
+            if not done_starts:
+                done_starts = _load_parallel_chunk_state(
+                    meta_path, url=url, total_size=total_size, step=step, digest=digest
+                )
+        else:
+            meta_path.unlink(missing_ok=True)
+            with parallel_partial.open("wb") as init_f:
+                init_f.truncate(total_size)
+
+        lock = threading.Lock()
+        done_total = sum(min(total_size - 1, s + step - 1) - s + 1 for s in done_starts if s < total_size)
+        if done_total > 0 and progress_cb:
+            progress_cb(dest_path.name, done_total, total_size)
+
+        pending_ranges = [span for span in ranges if span[0] not in done_starts]
+
+        def _download_range(span: tuple[int, int]) -> None:
+            nonlocal done_total
+            start, end = span
+            expected_len = end - start + 1
+            for attempt in range(retries + 1):
+                hdrs = dict(base_headers)
+                hdrs["Range"] = f"bytes={start}-{end}"
+                req = urllib.request.Request(url, headers=hdrs)
+                try:
+                    with active_opener.open(req, timeout=timeout) as reply:
+                        record_http_date_header(reply.headers.get("Date"))
+                        if reply.status != 206:
+                            raise ValueError(f"并发分块下载未返回 206: HTTP {reply.status}")
+                        want_cr = f"bytes {start}-{end}/{total_size}"
+                        if reply.headers.get("Content-Range") != want_cr:
+                            raise ValueError(f"并发分块 Content-Range 不匹配: {reply.headers.get('Content-Range')!r}")
+                        buf = bytearray()
+                        while block := reply.read(min(256 << 10, expected_len - len(buf) + 1)):
+                            buf.extend(block)
+                            if len(buf) > expected_len:
+                                raise ValueError(f"{dest_path.name} 分块返回超长")
+                        if len(buf) != expected_len:
+                            raise http.client.IncompleteRead(bytes(buf), expected_len - len(buf))
+                    with lock:
+                        with parallel_partial.open("r+b") as out_f:
+                            out_f.seek(start)
+                            out_f.write(buf)
+                        done_starts.add(start)
+                        _save_parallel_chunk_state(
+                            meta_path, url=url, total_size=total_size, step=step, digest=digest, done_starts=done_starts
+                        )
+                        done_total += expected_len
+                        if progress_cb:
+                            progress_cb(dest_path.name, done_total, total_size)
+                    return
+                except Exception as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+                    if _is_retryable_download_error(exc) and attempt < retries:
+                        delay = _retry_delay(retry_base_delay, attempt)
+                        if retry_cb:
+                            retry_cb(dest_path.name, attempt + 1, retries, delay, _format_retry_reason(exc))
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    raise
+
+        if pending_ranges:
+            with ThreadPoolExecutor(max_workers=min(effective_workers, len(pending_ranges))) as pool:
+                list(pool.map(_download_range, pending_ranges))
+
+        if parallel_partial.stat().st_size != total_size:
+            parallel_partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            if digest_attempt == 0:
+                if retry_cb:
+                    retry_cb(dest_path.name, 1, retries, 0.0, "并发下载总长度不符，重新下载")
+                continue
+            raise ValueError(f"{dest_path.name} 并发下载总长度不符")
+        if file_sha256(parallel_partial) != digest:
+            parallel_partial.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+            if digest_attempt == 0:
+                if retry_cb:
+                    retry_cb(dest_path.name, 1, retries, 0.0, "SHA-256 校验失败，重新下载")
+                continue
+            raise ValueError(f"{dest_path.name} SHA-256 校验失败")
         meta_path.unlink(missing_ok=True)
-        with partial.open("wb") as init_f:
-            init_f.truncate(total_size)
-
-    lock = threading.Lock()
-    done_total = sum(min(total_size - 1, s + step - 1) - s + 1 for s in done_starts if s < total_size)
-    if done_total > 0 and progress_cb:
-        progress_cb(dest_path.name, done_total, total_size)
-
-    pending_ranges = [span for span in ranges if span[0] not in done_starts]
-
-    def _download_range(span: tuple[int, int]) -> None:
-        nonlocal done_total
-        start, end = span
-        expected_len = end - start + 1
-        for attempt in range(retries + 1):
-            hdrs = dict(base_headers)
-            hdrs["Range"] = f"bytes={start}-{end}"
-            req = urllib.request.Request(url, headers=hdrs)
-            try:
-                with active_opener.open(req, timeout=timeout) as reply:
-                    record_http_date_header(reply.headers.get("Date"))
-                    if reply.status != 206:
-                        raise ValueError(f"并发分块下载未返回 206: HTTP {reply.status}")
-                    want_cr = f"bytes {start}-{end}/{total_size}"
-                    if reply.headers.get("Content-Range") != want_cr:
-                        raise ValueError(f"并发分块 Content-Range 不匹配: {reply.headers.get('Content-Range')!r}")
-                    buf = bytearray()
-                    while block := reply.read(min(256 << 10, expected_len - len(buf) + 1)):
-                        buf.extend(block)
-                        if len(buf) > expected_len:
-                            raise ValueError(f"{dest_path.name} 分块返回超长")
-                    if len(buf) != expected_len:
-                        raise http.client.IncompleteRead(bytes(buf), expected_len - len(buf))
-                with lock:
-                    with partial.open("r+b") as out_f:
-                        out_f.seek(start)
-                        out_f.write(buf)
-                    done_starts.add(start)
-                    _save_parallel_chunk_state(
-                        meta_path, url=url, total_size=total_size, step=step, digest=digest, done_starts=done_starts
-                    )
-                    done_total += expected_len
-                    if progress_cb:
-                        progress_cb(dest_path.name, done_total, total_size)
-                return
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError):
-                    exc.close()
-                if _is_retryable_download_error(exc) and attempt < retries:
-                    delay = _retry_delay(retry_base_delay, attempt)
-                    if retry_cb:
-                        retry_cb(dest_path.name, attempt + 1, retries, delay, _format_retry_reason(exc))
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-                raise
-
-    if pending_ranges:
-        with ThreadPoolExecutor(max_workers=min(effective_workers, len(pending_ranges))) as pool:
-            list(pool.map(_download_range, pending_ranges))
-
-    if partial.stat().st_size != total_size:
         partial.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
-        raise ValueError(f"{dest_path.name} 并发下载总长度不符")
-    if file_sha256(partial) != digest:
-        partial.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
-        raise ValueError(f"{dest_path.name} SHA-256 校验失败")
-    meta_path.unlink(missing_ok=True)
-    partial.replace(dest_path)
-    return dest_path
+        parallel_partial.replace(dest_path)
+        return dest_path
+    raise ValueError(f"{dest_path.name} SHA-256 校验失败")
 
 
 def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BASE,
                      assets=None, proxy=None, timeout=60, progress_cb=None,
                      retry_cb=None, max_retries=8, retry_base_delay=1.0,
                      parallel_workers=1, parallel_chunk_bytes=4 << 20,
-                     parallel_min_bytes=8 << 20):
+                     parallel_min_bytes=8 << 20, public_keys=None,
+                     require_signature=False):
     from .apple_inputs import build_url_opener, record_http_date_header
 
     root = Path(cache_dir)
@@ -1603,12 +2081,16 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
     def fetch(name, digest, size=None):
         dest = root / name
         partial = root / (name + ".partial")
+        parallel_partial = root / (name + ".chunks.partial")
         chunks_meta = root / (name + ".partial.chunks.json")
-        if (dest.is_symlink() or partial.is_symlink() or chunks_meta.is_symlink()
-                or (partial.exists() and partial.stat().st_nlink > 1)):
+        if (dest.is_symlink() or partial.is_symlink() or parallel_partial.is_symlink() or chunks_meta.is_symlink()
+                or (partial.exists() and partial.stat().st_nlink > 1)
+                or (parallel_partial.exists() and parallel_partial.stat().st_nlink > 1)):
             raise ValueError("下载目标禁止链接")
         if dest.is_file() and file_sha256(dest) == digest and (size is None or dest.stat().st_size == size):
             chunks_meta.unlink(missing_ok=True)
+            parallel_partial.unlink(missing_ok=True)
+            partial.unlink(missing_ok=True)
             if progress_cb and size is not None:
                 progress_cb(name, size, size)
             return dest
@@ -1618,8 +2100,10 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
             and size is not None
             and api_assets is None
             and chunks_meta.is_file()
-            and partial.is_file()
-            and offset == size
+            and (
+                (parallel_partial.is_file() and parallel_partial.stat().st_size == size)
+                or (partial.is_file() and offset == size)
+            )
         )
         if has_chunk_resume or (offset == 0 and parallel_workers > 1 and size is not None and api_assets is None):
             return download_file_parallel(
@@ -1637,22 +2121,32 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                 max_retries=retries,
                 retry_base_delay=retry_base_delay,
             )
+        # 若先前存在并发分块预分配的旧版 .partial 且本次退回单流下载，先清理防互污染。
+        if (partial.is_file() and chunks_meta.is_file() and not parallel_partial.exists()
+                and size is not None and offset == size and file_sha256(partial) != digest):
+            partial.unlink(missing_ok=True)
+            chunks_meta.unlink(missing_ok=True)
+        def _commit_serial_partial():
+            chunks_meta.unlink(missing_ok=True)
+            parallel_partial.unlink(missing_ok=True)
+            partial.replace(dest)
+
         digest_reset_used = False
         attempt = 0
         while True:
             offset = partial.stat().st_size if partial.is_file() else 0
             if offset and size is None and file_sha256(partial) == digest:
-                partial.replace(dest)
+                _commit_serial_partial()
                 return dest
             if size is not None and offset >= size:
                 if offset == size and file_sha256(partial) == digest:
-                    partial.replace(dest)
-                    if progress_cb:
+                    _commit_serial_partial()
+                    if progress_cb and name != MANIFEST_NAME:
                         progress_cb(name, size, size)
                     return dest
                 partial.unlink(missing_ok=True)
                 offset = 0
-            if offset > 0 and progress_cb and size is not None:
+            if offset > 0 and progress_cb and size is not None and name != MANIFEST_NAME:
                 progress_cb(name, offset, size)
             extra = {"Range": f"bytes={offset}-"} if offset else None
             try:
@@ -1673,6 +2167,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                     else:
                         raise ValueError("下载响应无效")
                     done = offset
+                    report_size = None if name == MANIFEST_NAME else size
                     with partial.open("ab" if offset else "wb") as stream:
                         while block := reply.read(256 << 10):
                             done += len(block)
@@ -1680,7 +2175,7 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                                 raise ValueError(f"{name} 超过清单大小")
                             stream.write(block)
                             if progress_cb:
-                                progress_cb(name, done, size)
+                                progress_cb(name, done, report_size)
                 if size is not None and done != size:
                     raise http.client.IncompleteRead(b"", size - done)
                 if file_sha256(partial) != digest:
@@ -1691,14 +2186,14 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
                             retry_cb(name, 1, retries, 0.0, "SHA-256 校验失败，重新下载")
                         continue
                     raise ValueError(f"{name} SHA-256 校验失败")
-                partial.replace(dest)
+                _commit_serial_partial()
                 return dest
             except Exception as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     exc.close()
                     if exc.code == 416 and offset:
                         if size is not None and offset == size and file_sha256(partial) == digest:
-                            partial.replace(dest)
+                            _commit_serial_partial()
                             return dest
                         partial.unlink(missing_ok=True)
                         if attempt < retries:
@@ -1770,7 +2265,50 @@ def download_release(cache_dir, *, version=None, release_base=DEFAULT_RELEASE_BA
         opener = api_opener
         raw = _open_small_with_retry(SUMS_NAME, opener, max_len=65536)
     sums = _parse_sums(raw)
-    manifest, entries = _checked_manifest(fetch(MANIFEST_NAME, sums[MANIFEST_NAME]), sums)
+    existing_manifest = root / MANIFEST_NAME
+    prev_manifest_sha = (
+        file_sha256(existing_manifest)
+        if existing_manifest.is_file() and not existing_manifest.is_symlink()
+        else None
+    )
+    manifest_path = fetch(MANIFEST_NAME, sums[MANIFEST_NAME])
+    manifest, entries = _checked_manifest(manifest_path, sums)
+    if require_signature and public_keys is None:
+        raise ComplianceError("启用强制验签时必须提供受信 Ed25519 公钥")
+    if public_keys is not None or require_signature:
+        sig_bytes = None
+        if api_assets is not None and SIGNATURE_NAME not in api_assets:
+            sig_bytes = None
+        else:
+            try:
+                sig_bytes = _open_small_with_retry(SIGNATURE_NAME, opener, max_len=16384)
+            except urllib.error.HTTPError as sig_err:
+                if sig_err.code == 404 and not require_signature:
+                    sig_bytes = None
+                else:
+                    raise ComplianceError(f"下载发布清单签名失败 HTTP {sig_err.code}") from sig_err
+        if sig_bytes is None:
+            if require_signature:
+                raise ComplianceError(f"远端发布缺少必需的签名文件 {SIGNATURE_NAME}")
+            # 远端无签名文件时主动清理缓存旧签名，避免残留旧版 .sig 干扰后续本地核验。
+            (root / SIGNATURE_NAME).unlink(missing_ok=True)
+        else:
+            verify_manifest_signature(manifest_path.read_bytes(), sig_bytes, public_keys)
+            atomic_write(root / SIGNATURE_NAME, sig_bytes)
+    else:
+        sig_path = root / SIGNATURE_NAME
+        if sig_path.exists() or sig_path.is_symlink():
+            stale = prev_manifest_sha != sums[MANIFEST_NAME]
+            if not stale and sig_path.is_file() and not sig_path.is_symlink():
+                try:
+                    env = _parse_sig_envelope(sig_path.read_bytes())
+                    stale = env.get("manifest_sha256") != sums[MANIFEST_NAME]
+                except Exception:
+                    stale = True
+            else:
+                stale = True
+            if stale:
+                sig_path.unlink(missing_ok=True)
     if manifest["version"] != version:
         raise ValueError("请求版本与发布清单不一致")
     if isinstance(assets, str):

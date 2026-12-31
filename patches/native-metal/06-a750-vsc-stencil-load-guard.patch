@@ -1,0 +1,21 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6312,6 +6312,18 @@
+                                 if (rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+                                     post_any_clear = true;
+                                 }
++                                if (rp.depth_stencil.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) {
++                                    const uint32_t sl =
++                                        (rp.depth_stencil.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u;
++                                    if (sl == NM_LOAD_ACTION_LOAD) post_any_load = true;
++                                    if (sl == NM_LOAD_ACTION_CLEAR) post_any_clear = true;
++                                }
++                            }
++                            if (has_sep_stencil) {
++                                if (sep_stencil.load_action == NM_LOAD_ACTION_LOAD)
++                                    post_any_load = true;
++                                if (sep_stencil.load_action == NM_LOAD_ACTION_CLEAR)
++                                    post_any_clear = true;
+                             }
+                             all_persistent_tiled63_1x = any_att && ok && (gmem_active_tiles > 1u);
+                             if (all_persistent_tiled63_1x &&

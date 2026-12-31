@@ -1,25 +1,154 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/driver_sheng.c
 +++ b/driver_sheng.c
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,11 @@
    uint64_t generation;
    unsigned references;
    unsigned join_frequency;
++  int has_manual_scan;
 +  u32 manual_scan_cookie, request_cookie;
++  u8 manual_scan_ssids[WPAS_MAX_SCAN_SSIDS * 33];
++  size_t manual_scan_num_ssids;
++  struct nw_control_view deferred_scan;
    int closing, failed, drain_scheduled;
  };
  static void sheng_drain(void *context, void *unused);
-@@ -132,7 +133,10 @@
+@@ -37,9 +42,9 @@
+   else
+     eloop_terminate();
+ }
+-static int sheng_rpc(struct sheng_driver *driver,
+-                     struct nw_control_builder *request,
+-                     struct nw_control_view *reply)
++static int sheng_rpc_status(struct sheng_driver *driver,
++                            struct nw_control_builder *request,
++                            struct nw_control_view *reply)
+ {
+   int result = nw_control_client_exchange(driver->client, request, reply, 3000);
+   if (nw_control_client_failed(driver->client)) {
+@@ -52,7 +57,13 @@
+   } else if (nw_control_client_has_events(driver->client)) {
+     sheng_schedule(driver);
    }
+-  return result == NW_CONTROL_OK ? 0 : -1;
++  return result;
++}
++static int sheng_rpc(struct sheng_driver *driver,
++                     struct nw_control_builder *request,
++                     struct nw_control_view *reply)
++{
++  return sheng_rpc_status(driver, request, reply) == NW_CONTROL_OK ? 0 : -1;
+ }
+ static int sheng_begin(struct sheng_driver *driver, struct nw_control_builder *b,
+                         void *bytes, size_t capacity, unsigned operation)
+@@ -105,25 +116,43 @@
+   *capability = ((struct sheng_driver *)priv)->capability;
+   return 0;
+ }
+-static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
++int nw_supplicant_is_manual_scan(void *context);
++static void sheng_report_failure(struct sheng_driver *driver, unsigned operation,
++                                 int status, u32 cookie);
++static void sheng_clear_manual_scan(struct sheng_driver *driver)
++{
++  driver->has_manual_scan = 0;
++  driver->manual_scan_cookie = 0;
++  driver->manual_scan_num_ssids = 0;
++  os_memset(driver->manual_scan_ssids, 0, sizeof(driver->manual_scan_ssids));
++}
++static int sheng_submit_scan(struct sheng_driver *driver,
++                             struct wpa_driver_scan_params *parameters,
++                             u32 cookie, size_t num_ssids)
+ {
+-  struct sheng_driver *driver = priv;
+   u8 bytes[8192], ssids[WPAS_MAX_SCAN_SSIDS * 33], frequencies[256 * 4];
+   struct nw_control_builder b; struct nw_control_view reply;
+   size_t count = 0;
++  /* A connected scan_ssid profile may precede the manual wildcard. */
++  if (num_ssids > (size_t)driver->capability.max_scan_ssids)
++    num_ssids = (size_t)driver->capability.max_scan_ssids;
++  if (num_ssids) os_memcpy(ssids, driver->manual_scan_ssids, num_ssids * 33);
+   if (parameters->num_ssids > WPAS_MAX_SCAN_SSIDS ||
+       parameters->num_ssids > (size_t)driver->capability.max_scan_ssids ||
+-      parameters->mac_addr_rand || parameters->p2p_probe) return -1;
+-  os_memset(ssids, 0, sizeof(ssids));
+-  for (size_t i = 0; i < parameters->num_ssids; i++) {
+-    size_t length = parameters->ssids[i].ssid_len;
+-    if (length > SSID_MAX_LEN) return -1;
+-    ssids[i * 33] = length;
+-    if (length) os_memcpy(ssids + i * 33 + 1, parameters->ssids[i].ssid, length);
++      parameters->mac_addr_rand || parameters->p2p_probe) return NW_CONTROL_INVALID;
++  if (!num_ssids) {
++    num_ssids = parameters->num_ssids;
++    os_memset(ssids, 0, sizeof(ssids));
++    for (size_t i = 0; i < num_ssids; i++) {
++      size_t length = parameters->ssids[i].ssid_len;
++      if (length > SSID_MAX_LEN) return NW_CONTROL_INVALID;
++      ssids[i * 33] = length;
++      if (length) os_memcpy(ssids + i * 33 + 1, parameters->ssids[i].ssid, length);
++    }
+   }
+   if (parameters->freqs) {
+     while (parameters->freqs[count]) {
+-      if (count == 256 || parameters->freqs[count] <= 0) return -1;
++      if (count == 256 || parameters->freqs[count] <= 0) return NW_CONTROL_INVALID;
+       WPA_PUT_LE32(frequencies + count * 4, parameters->freqs[count]); count++;
+     }
+   }
+@@ -133,10 +162,49 @@
    // The hint belongs to this first scan only; retries use upstream's search.
    driver->join_frequency = 0;
-+  u32 cookie = driver->manual_scan_cookie;
-+  driver->manual_scan_cookie = 0;
    if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SCAN)) return -1;
-+  if (cookie && nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, cookie)) return sheng_invalid(&b);
-   if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, parameters->num_ssids * 33) ||
+-  if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, parameters->num_ssids * 33) ||
++  if ((cookie && nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, cookie)) ||
++      nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, ssids, num_ssids * 33) ||
        nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
-       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
-@@ -226,9 +230,10 @@
+-      nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
+-    return sheng_invalid(&b);
++      nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len)) {
++    sheng_invalid(&b);
++    return NW_CONTROL_INVALID;
++  }
++  int status = sheng_rpc_status(driver, &b, &reply);
++  if (status == NW_CONTROL_OK) {
++    /* The kernel's u64 scan sequence also identifies autonomous scans. */
++    uint64_t sequence = 0;
++    nw_control_get_u64(&reply, NW_CONTROL_ATTR_COOKIE, &sequence);
++    parameters->scan_cookie = sequence;
++  }
++  return status;
++}
++static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
++{
++  struct sheng_driver *driver = priv;
++  const int manual = driver->has_manual_scan && nw_supplicant_is_manual_scan(driver->context);
++  const u32 cookie = manual ? driver->manual_scan_cookie : 0;
++  const size_t num_ssids = manual ? driver->manual_scan_num_ssids : 0;
++  int status = sheng_submit_scan(driver, parameters, cookie, num_ssids);
++  /* wpas_trigger_scan_cb retries only non-manual work. Leave the queued
++   * request intact across those retries. Even BUSY is final for MANUAL_SCAN_REQ. */
++  if (manual) {
++    if (status && cookie)
++      sheng_report_failure(driver, NW_CONTROL_SCAN_REQUEST,
++                           status < 0 ? NW_CONTROL_DRIVER_FAILED : status, cookie);
++    sheng_clear_manual_scan(driver);
++  }
++  if (status == NW_CONTROL_BUSY) return -EBUSY;
++  return status == NW_CONTROL_OK ? 0 : -1;
++}
++static int sheng_abort_scan(void *priv, u64 scan_cookie)
++{
++  struct sheng_driver *driver = priv;
++  u8 bytes[96]; struct nw_control_builder b; struct nw_control_view reply;
++  /* SCAN + SCAN_DONE requests cancellation of the exact accepted sequence.
++   * Only cfg80211's eventual SCAN_DONE event completes the radio work. */
++  if (!scan_cookie || sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SCAN)) return -1;
++  if (nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, NW_CONTROL_SCAN_DONE) ||
++      nw_control_put_u64(&b, NW_CONTROL_ATTR_COOKIE, scan_cookie)) return sheng_invalid(&b);
+   return sheng_rpc(driver, &b, &reply);
+ }
+ static struct wpa_scan_results *sheng_scan_results(void *priv)
+@@ -226,9 +294,10 @@
    u32 group = parameters->group_suite == WPA_CIPHER_NONE ? 0 : wpa_cipher_to_suite(WPA_PROTO_RSN, parameters->group_suite);
    u32 akm = wpa_akm_to_suite(parameters->key_mgmt_suite);
    u32 wpa_versions = 0;
@@ -32,25 +161,131 @@
      wpa_versions |= wpa_key_mgmt_sae(parameters->key_mgmt_suite) ? 4 : 2; /* NL80211_WPA_VERSION_3 : _2 */
    if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_ASSOCIATE)) return -1;
    if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
-@@ -316,6 +321,8 @@
+@@ -310,15 +379,21 @@
+ {
+   sheng_u32(priv, NW_CONTROL_REPORT_RESULT, NW_CONTROL_ATTR_STATUS_CODE, NW_CONTROL_AUTH_FAILED);
+ }
+-void nw_sheng_report_request_failure(void *priv, unsigned operation, int status)
++static void sheng_report_failure(struct sheng_driver *driver, unsigned operation,
++                                 int status, u32 cookie)
+ {
+-  struct sheng_driver *driver = priv;
    u8 bytes[128]; struct nw_control_builder b; struct nw_control_view reply;
    if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_REPORT_RESULT)) return;
    if (nw_control_put_u32(&b, NW_CONTROL_ATTR_STATUS_CODE, status) ||
-+      (operation == NW_CONTROL_SCAN_REQUEST &&
-+       nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, driver->request_cookie)) ||
++      (operation == NW_CONTROL_SCAN_REQUEST && nw_control_put_u32(&b, NW_CONTROL_ATTR_COOKIE, cookie)) ||
        nw_control_put_u32(&b, NW_CONTROL_ATTR_REASON, operation)) { sheng_invalid(&b); return; }
    sheng_rpc(driver, &b, &reply);
  }
-@@ -368,7 +375,11 @@
++void nw_sheng_report_request_failure(void *priv, unsigned operation, int status)
++{
++  struct sheng_driver *driver = priv;
++  sheng_report_failure(driver, operation, status, driver->request_cookie);
++}
+ static int sheng_mgmt(void *priv, const u8 *frame, size_t length, int no_ack,
+   unsigned frequency, unsigned wait, int no_cck, int link_id)
+ {
+@@ -354,6 +429,22 @@
+   int result = sheng_mgmt(priv, frame, length + 24, 0, frequency, wait, no_cck, link_id);
+   bin_clear_free(frame, length + 24); return result;
+ }
++static void sheng_abort_timeout(void *context, void *unused);
++static void sheng_cancel_deferred_scan(struct sheng_driver *driver)
++{
++  if (!driver->deferred_scan.bytes) return;
++  eloop_cancel_timeout(sheng_abort_timeout, driver, NULL);
++  bin_clear_free((void *)driver->deferred_scan.bytes, driver->deferred_scan.header.length);
++  driver->deferred_scan.bytes = NULL;
++}
++static void sheng_abort_timeout(void *context, void *unused)
++{
++  struct sheng_driver *driver = context;
++  (void)unused;
++  u32 cookie = sheng_value(&driver->deferred_scan, NW_CONTROL_ATTR_COOKIE, 0);
++  sheng_cancel_deferred_scan(driver);
++  if (cookie) sheng_report_failure(driver, NW_CONTROL_SCAN_REQUEST, NW_CONTROL_TIMED_OUT, cookie);
++}
+ static void sheng_event(struct sheng_driver *driver, const struct nw_control_view *view)
+ {
+   unsigned operation = view->header.operation;
+@@ -363,12 +454,45 @@
+     if (view->header.generation < driver->generation) return;
+     driver->generation = view->header.generation;
+     nw_control_client_generation(driver->client, driver->generation);
+-    if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
++    sheng_cancel_deferred_scan(driver);
++    sheng_clear_manual_scan(driver);
++    driver->join_frequency = 0;
+     if (operation == NW_CONTROL_JOIN_REQUEST) {
        u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
        if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
      }
 -    nw_supplicant_request(driver->context, view);
 +    driver->request_cookie = sheng_value(view, NW_CONTROL_ATTR_COOKIE, 0);
-+    if (operation != NW_CONTROL_SCAN_REQUEST) driver->manual_scan_cookie = 0;
-+    if (!nw_supplicant_request(driver->context, view) && operation == NW_CONTROL_SCAN_REQUEST)
++    int result = nw_supplicant_request(driver->context, view);
++    if (result && operation == NW_CONTROL_JOIN_REQUEST) driver->join_frequency = 0;
++    if (result == -EINPROGRESS && operation == NW_CONTROL_SCAN_REQUEST) {
++      /* ABORT_SCAN is asynchronous. Own the request until SCAN_DONE frees
++       * the old work, bounded by the same 1.5 s as the wireless worker. */
++      driver->deferred_scan = *view;
++      driver->deferred_scan.bytes = os_memdup(view->bytes, view->header.length);
++      if (!driver->deferred_scan.bytes ||
++          eloop_register_timeout(1, 500000, sheng_abort_timeout, driver, NULL)) {
++        sheng_cancel_deferred_scan(driver);
++        nw_sheng_report_request_failure(driver, operation, NW_CONTROL_NO_MEMORY);
++      }
++    }
++    if (!result && operation == NW_CONTROL_SCAN_REQUEST) {
++      /* SCAN runs on the event loop after the frontend has accepted it. */
++      driver->has_manual_scan = 1;
 +      driver->manual_scan_cookie = driver->request_cookie;
++      size_t ssid_bytes = 0;
++      const u8 *ssid_list = nw_control_get(view, NW_CONTROL_ATTR_SCAN_SSIDS, &ssid_bytes);
++      if (ssid_list && ssid_bytes && ssid_bytes % 33 == 0 && ssid_bytes / 33 <= WPAS_MAX_SCAN_SSIDS) {
++        size_t n = ssid_bytes / 33;
++        int valid = 1;
++        for (size_t i = 0; i < n; i++)
++          if (ssid_list[i * 33] > SSID_MAX_LEN) { valid = 0; break; }
++        if (valid) {
++          os_memcpy(driver->manual_scan_ssids, ssid_list, ssid_bytes);
++          driver->manual_scan_num_ssids = n;
++        }
++      }
++    }
 +    driver->request_cookie = 0;
      return;
    }
    if (view->header.generation != driver->generation) return;
+@@ -384,7 +508,15 @@
+     wpa_supplicant_event(driver->context, EVENT_SCAN_STARTED, NULL); break;
+   case NW_CONTROL_SCAN_DONE:
+     event.scan_info.aborted = view->header.status != NW_CONTROL_OK;
+-    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
++    wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event);
++    if (driver->deferred_scan.bytes && !driver->closing && !driver->failed) {
++      struct nw_control_view pending = driver->deferred_scan;
++      driver->deferred_scan.bytes = NULL;
++      eloop_cancel_timeout(sheng_abort_timeout, driver, NULL);
++      sheng_event(driver, &pending);
++      bin_clear_free((void *)pending.bytes, pending.header.length);
++    }
++    break;
+   case NW_CONTROL_AUTH_FRAME: {
+     if (!frame || length < 30) break;
+     os_memcpy(event.auth.peer, frame + 10, ETH_ALEN);
+@@ -482,6 +614,7 @@
+ {
+   struct sheng_driver *driver = priv;
+   driver->closing = 1;
++  sheng_cancel_deferred_scan(driver);
+   eloop_unregister_read_sock(nw_control_client_fd(driver->client));
+   eloop_cancel_timeout(sheng_drain, driver, NULL);
+   sheng_release(driver);
+@@ -538,6 +671,7 @@
+   .get_bssid = sheng_get_bssid, .get_ssid = sheng_get_ssid,
+   .get_mac_addr = sheng_get_mac, .get_capa = sheng_get_capa,
+   .scan2 = sheng_scan, .get_scan_results2 = sheng_scan_results,
++  .abort_scan = sheng_abort_scan,
+   .authenticate = sheng_authenticate, .associate = sheng_associate,
+   .deauthenticate = sheng_deauthenticate, .set_key = sheng_set_key,
+   .set_supp_port = sheng_port, .set_operstate = sheng_operstate,

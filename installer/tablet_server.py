@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """USB 安装服务。协议流与子进程日志分开，单会话串行执行事务。"""
 
+import base64
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import io
 import json
@@ -450,6 +451,40 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
         if verb == "info" and not rest:
             info = runtime.info() if runtime else {"model": "OPD2404", "soc": "SM8650"}
             return json.dumps(info, separators=(",", ":"))
+        if verb == "boot-trace":
+            labels = Path("/dev/disk/by-partlabel")
+            parts = rest.split()
+            target_kind = parts[0] if parts else "nvram"
+            if target_kind == "nvram" and len(parts) <= 1:
+                nvram_node = labels / "macos_nvram"
+                if not nvram_node.exists():
+                    return json.dumps({"present": False}, separators=(",", ":"))
+                with nvram_node.open("rb") as stream:
+                    nvram_raw = stream.read(65536)
+                return json.dumps({
+                    "present": True,
+                    "nvram_64k_z_b64": base64.b64encode(zlib.compress(nvram_raw, 6)).decode("ascii"),
+                }, separators=(",", ":"))
+            if target_kind == "esp" and len(parts) == 3:
+                off = int(parts[1])
+                length = int(parts[2])
+                if off < 0 or not (0 < length <= 32768) or off + length > (1 << 20):
+                    raise ValueError("boot-trace esp 范围无效")
+                esp_node = labels / "unixnu-boot"
+                if not esp_node.exists():
+                    return json.dumps({"present": False}, separators=(",", ":"))
+                with esp_node.open("rb") as stream:
+                    total = stream.seek(0, os.SEEK_END)
+                    base_off = max(0, total - (1 << 20))
+                    stream.seek(base_off + off)
+                    chunk = stream.read(length)
+                return json.dumps({
+                    "present": True,
+                    "esp_size": total,
+                    "offset": off,
+                    "data_z_b64": base64.b64encode(zlib.compress(chunk, 6)).decode("ascii"),
+                }, separators=(",", ":"))
+            raise ValueError("boot-trace 参数无效")
         if runtime and verb in ("undo-index", "undo-file", "undo-confirm"):
             with runtime.undo_access() as (folder, index):
                 if verb == "undo-file":
@@ -568,6 +603,8 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
             params = json.loads(rest or "{}")
             if not isinstance(params, dict):
                 raise ValueError("事务参数应为 JSON 对象")
+            if verb == "unlock-disk" and params.get("online_release_cache"):
+                raise ValueError("USB 事务不允许启用平板本地在线缓存标志")
             return json.dumps(runtime.execute(verb, params), separators=(",", ":"))
         raise ValueError("不支持该命令")
 
@@ -589,15 +626,25 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                 rc = 1
                 disconnected = False
                 reboot = None
+                reboot_lock = None
                 verb = ""
                 try:
                     verb, _, rest = match[2].decode().partition(" ")
                     if verb == "reboot" and runtime and rest in ("", "normal", "fastboot"):
+                        target_mode = rest or "normal"
                         runtime.close()
-                        boot_slot.check_restart()
+                        lock_cm = runtime.acquire_reboot_lock() if hasattr(runtime, "acquire_reboot_lock") else None
+                        if lock_cm is not None:
+                            lock_cm.__enter__()
+                            reboot_lock = lock_cm
+                        boot_slot.check_hold()
                         if hasattr(runtime, "check_reboot"):
-                            runtime.check_reboot()
-                        reboot = rest or "normal"
+                            runtime.check_reboot(mode=target_mode)
+                        else:
+                            boot_slot.check_restart()
+                        if hasattr(runtime, "prepare_reboot"):
+                            runtime.prepare_reboot(target_mode)
+                        reboot = target_mode
                     else:
                         receiving.clear()
                         job = pool.submit(dispatch, verb, rest)
@@ -619,6 +666,10 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                         emit(job.result())
                     rc = 0
                 except EOFError as exc:
+                    if reboot_lock is not None:
+                        with suppress(Exception):
+                            reboot_lock.__exit__(None, None, None)
+                        reboot_lock = None
                     note = runtime.format_stage_note() if (runtime and hasattr(runtime, "format_stage_note")) else ""
                     if runtime and hasattr(runtime, "_persist_session_journal"):
                         runtime._persist_session_journal(failed_error=str(exc))
@@ -627,12 +678,20 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     emit("数据传输中断" + note)
                     return
                 except (BrokenPipeError, ConnectionResetError):
+                    if reboot_lock is not None:
+                        with suppress(Exception):
+                            reboot_lock.__exit__(None, None, None)
+                        reboot_lock = None
                     disconnected = True
                     # The pool waits for disk work before close() touches the journal.
                     if runtime:
                         runtime.progress_lost = True
                     return
                 except Exception as exc:
+                    if reboot_lock is not None:
+                        with suppress(Exception):
+                            reboot_lock.__exit__(None, None, None)
+                        reboot_lock = None
                     note = ""
                     if runtime and verb in ("recv-window", "recv-file", "accept-push"):
                         if hasattr(runtime, "format_stage_note"):
@@ -651,8 +710,21 @@ def serve(reader=None, writer=None, *, root=None, runtime=None, allowed_commands
                     heartbeat()
                     if not disconnected:
                         emit(f"END {tag} {rc}")
+                    if not reboot and reboot_lock is not None:
+                        with suppress(Exception):
+                            reboot_lock.__exit__(None, None, None)
+                        reboot_lock = None
                 if reboot:
-                    runtime.reboot(reboot)
+                    try:
+                        if reboot_lock is not None and hasattr(runtime, "execute_reboot_locked"):
+                            runtime.execute_reboot_locked(reboot)
+                        else:
+                            runtime.reboot(reboot)
+                    finally:
+                        if reboot_lock is not None:
+                            with suppress(Exception):
+                                reboot_lock.__exit__(None, None, None)
+                            reboot_lock = None
                     return
     finally:
         if runtime:

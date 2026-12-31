@@ -315,6 +315,100 @@ class Wave6CodexR2InstallerClosureTests(unittest.TestCase):
             self.assertEqual(d1, d2)
             self.assertEqual(d2, d3)
 
+    def test_host_device_lock_propagates_inner_oserror(self):
+        lock_root = self.tmp / "locks-inner"
+        with patch.dict(os.environ, {"PAD_INSTALLER_LOCK_DIR": str(lock_root)}):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                with pad_install.host_device_lock("DEV-INNER"):
+                    raise FileNotFoundError("missing local input file")
+            self.assertIn("missing local input file", str(ctx.exception))
+
+    def test_scratch_only_abort_allows_safe_recovery(self):
+        run_dir = self.tmp / "run-scratch-abort"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        gpt_raw = (b"PRIMARY", b"BACKUP")
+
+        # 1. 走真实 _lock_read_only -> _persist_session_journal 生成暂存区中止日志（不再手工造 JSON）
+        rt = tablet_setup.TabletRuntime()
+        rt.disk = types.SimpleNamespace(
+            read_gpt=lambda: gpt_raw,
+            query=lambda: {"serial": "SER-SCRATCH"},
+        )
+        rt.action = "install"
+        rt.writable = True
+        rt.initial_gpt = gpt_raw
+        rt.persistent_stages = ["backup_verified", "scratch_start", "scratch_staged"]
+        boot_slot.set_install_pending("action=install slot=a", root=run_dir)
+        (run_dir / boot_slot.RELOCK).touch()
+        with (
+            patch.object(tablet_setup, "RUN", run_dir),
+            patch.object(tablet_setup, "undo_directory", return_value=None),
+            patch.object(tablet_setup, "_sync_fs"),
+            patch.object(tablet_setup, "_run", side_effect=lambda *a: "1" if "--getro" in a else ""),
+        ):
+            rt._lock_read_only()
+            journal = json.loads((run_dir / "last-transaction.json").read_text(encoding="utf-8"))
+            self.assertIsInstance(journal.get("gpt_readback"), list)
+            self.assertEqual(len(journal["gpt_readback"]), 2)
+
+            # 未改动 GPT 且仅停留在暂存阶段：允许安全切回 fastboot 和重新执行 install/restore，但仍阻止误启入 Android。
+            rt.check_reboot(mode="fastboot")
+            with self.assertRaises(boot_slot.BootSlotDamagedError):
+                rt.check_reboot(mode="android")
+            self.assertTrue(rt._journal_allows_safe_recovery(target_action="install"))
+            self.assertTrue(rt._journal_allows_safe_recovery(target_action="restore"))
+            self.assertFalse(rt._journal_allows_safe_recovery(target_action="upgrade"))
+
+            # 状态查询应同时保持 reboot_blocked=True（防误启入 Android）与 fastboot_recovery_allowed=True。
+            status = rt._recovery_status()
+            self.assertTrue(status["reboot_blocked"])
+            self.assertTrue(status["fastboot_recovery_allowed"])
+
+            # 2. 紧接着重新启动清空 install 事务：持锁后第二次 check_restart 不应拦死；
+            #    故意传入错误序列号触发早期失败后，原暂存区日志不得被空 stages 覆盖。
+            rt_retry = tablet_setup.TabletRuntime()
+            rt_retry.disk = types.SimpleNamespace(
+                read_gpt=lambda: gpt_raw,
+                query=lambda: {"serial": "SER-SCRATCH"},
+            )
+            with self.assertRaises(ValueError) as ctx:
+                rt_retry._begin({
+                    "action": "install",
+                    "confirmed": True,
+                    "erase_userdata": True,
+                    "keep_android_data": False,
+                    "serial": "SER-WRONG",
+                })
+            self.assertIn("序列号不匹配", str(ctx.exception))
+            rt_retry._persist_session_journal(failed_error=str(ctx.exception))
+            rt_retry.close()
+            preserved = json.loads((run_dir / "last-transaction.json").read_text(encoding="utf-8"))
+            self.assertEqual(preserved.get("stages"), ["backup_verified", "scratch_start", "scratch_staged"])
+            self.assertTrue(rt_retry._journal_allows_safe_recovery(reboot_mode="fastboot"))
+
+        # 3. 核验 tablet_server.py 不会提前无条件 check_restart 且向 check_reboot 透传 mode
+        server_src = (ROOT / "installer/tablet_server.py").read_text(encoding="utf-8")
+        reboot_block = server_src.split('if verb == "reboot"', 1)[1].split("else:", 1)[0]
+        self.assertIn("runtime.check_reboot(mode=target_mode)", reboot_block)
+
+        # 4. reinstall 仅使用既有 unixnu-data 暂存，未碰 Android userdata；回锁确认 GPT 一致后应自动解挂 install_pending。
+        rt_re = tablet_setup.TabletRuntime()
+        rt_re.disk = types.SimpleNamespace(read_gpt=lambda: gpt_raw)
+        rt_re.action = "reinstall"
+        rt_re.writable = True
+        rt_re.initial_gpt = gpt_raw
+        rt_re.persistent_stages = ["backup_verified", "scratch_start", "scratch_staged"]
+        boot_slot.set_install_pending("action=reinstall slot=a", root=run_dir)
+        (run_dir / boot_slot.RELOCK).touch()
+        with (
+            patch.object(tablet_setup, "RUN", run_dir),
+            patch.object(tablet_setup, "undo_directory", return_value=None),
+            patch.object(tablet_setup, "_sync_fs"),
+            patch.object(tablet_setup, "_run", side_effect=lambda *a: "1" if "--getro" in a else ""),
+        ):
+            rt_re._lock_read_only()
+        self.assertFalse(boot_slot.has_install_pending(root=run_dir))
+
     def test_r2_10_11_27_macos_seed_companion_path_system_prefs_and_migration_daemon(self):
         orig_prefs = {
             "CurrentSet": "/Sets/1",
@@ -369,23 +463,53 @@ class Wave6CodexR2InstallerClosureTests(unittest.TestCase):
 
     def test_r2_08_28_29_ui_c_compiles_and_emits_consistent_timezone(self):
         gcc = shutil.which("gcc")
-        if not gcc:
-            self.skipTest("当前环境缺少 gcc，跳过 pad-installer-ui 行为实测")
+        if os.name != "posix" or not gcc:
+            self.skipTest("当前环境缺少 POSIX gcc，跳过 pad-installer-ui 行为实测")
         ui_bin = self.tmp / "pad-installer-ui"
         subprocess.run(
             [gcc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
              str(ROOT / "boot/installer/ui/pad_installer_ui.c"), "-o", str(ui_bin)],
             check=True,
         )
-        # 切换 English 语言并确认，验证 UI 传递的 time_zone 与界面展示完全一致
+        # 切换 English 语言后先确认默认时区不漂移，再点击 btn_tz 切换至 Asia/Tokyo 并确认，验证事件与落盘时区一致
         script = (
             '{"screen":"confirm","action":"install","keep_android":1,"android_gib":128,"macos_gib":350,'
             '"network_mode":"wifi","ssid":"Home","account_user":"pad","auto_login":1}\n'
+            '{"tap_id":"btn_lang"}\n'
+            '{"tap_id":"btn_confirm"}\n'
+            '{"tap_id":"btn_tz"}\n'
+            '{"tap_id":"btn_confirm"}\n'
             '{"quit":true}\n'
         )
         proc = subprocess.run([str(ui_bin), "--headless", "1600", "1060"],
                               input=script, text=True, capture_output=True, check=True)
-        self.assertIn('"event":"ready"', proc.stdout)
+        events = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertTrue(any(ev.get("event") == "ready" for ev in events))
+        set_account_events = [ev for ev in events if ev.get("event") == "set_account"]
+        confirm_events = [ev for ev in events if ev.get("event") == "confirm"]
+        self.assertEqual(len(set_account_events), 1)
+        self.assertEqual(set_account_events[0].get("time_zone"), "Asia/Tokyo")
+        self.assertEqual(len(confirm_events), 2)
+        self.assertEqual(confirm_events[0].get("language"), "en")
+        self.assertEqual(confirm_events[0].get("time_zone"), "Asia/Shanghai")
+        self.assertEqual(confirm_events[1].get("language"), "en")
+        self.assertEqual(confirm_events[1].get("time_zone"), "Asia/Tokyo")
+
+        # 将 UI 确认事件传入 macos_seed，断言最终落盘的 /private/etc/localtime 与所选时区严格一致
+        confirmed = confirm_events[1]
+        normalized = macos_seed.normalize_settings({
+            "user": confirmed["account_user"],
+            "password": confirmed["account_password"],
+            "auto_login": bool(confirmed["auto_login"]),
+            "language": confirmed["language"],
+            "time_zone": confirmed["time_zone"],
+            "device_serial": "SER-UI-TZ",
+        })
+        entries = {
+            rel: data
+            for rel, data, *_ in macos_seed.generate_seed_entries(normalized, {})
+        }
+        self.assertEqual(entries["private/etc/localtime"], b"/var/db/timezone/zoneinfo/Asia/Tokyo")
 
 
 if __name__ == "__main__":

@@ -21,10 +21,12 @@
 #include "PadPlatformLock.h"
 #include "QcomRpmh.h"
 #include "PadRpmhVote.h"
+#include "PadCpuFreqPolicy.h"
 
 extern "C" {
 volatile int opd2404_lpm_mode = 0;
 volatile int opd2404_cpu_lpm_max_mhz = 1800; // Big/Prime cluster sweetspot ceiling in LPM (MHz)
+volatile int opd2404_perf_profile = 1;       // 0=Eco, 1=Balanced (default), 2=Performance
 extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern void opd2404_cpu_idle_nudge_wfi_cores(void) __attribute__((weak_import));
 extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
@@ -43,10 +45,45 @@ extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((we
 
 extern "C" void opd2404_dpu_idle_tick(void) __attribute__((weak_import));
 static uint32_t gCpuPollArmed, gCpuDemand;
+static pad_cpufreq::InputBoostWindow gInputBoost;
+static pad_cpufreq::StorageIowaitWindow gStorageBoost;
+static uint32_t gInputBoostHits = 0;
+static uint32_t gStorageBoostHits = 0;
+static volatile uint32_t gObsActiveGaming = 0;
 extern "C" void opd2404_cpufreq_activity(void) {
     if (!__atomic_exchange_n(&gCpuDemand, 1u, __ATOMIC_SEQ_CST) &&
         __atomic_load_n(&gCpuPollArmed, __ATOMIC_SEQ_CST))
         thread_wakeup(event_t(&gCpuPollArmed));
+}
+extern "C" void opd2404_cpufreq_storage_activity(void) {
+    if (__atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&opd2404_perf_profile, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_load_n(&gObsActiveGaming, __ATOMIC_RELAXED) != 0) {
+        return;
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (gStorageBoost.onBurst(nowNs)) {
+        __atomic_fetch_add(&gStorageBoostHits, 1u, __ATOMIC_RELAXED);
+        opd2404_cpufreq_activity();
+    }
+}
+extern "C" void opd2404_cpufreq_input_boost(uint32_t sourceMask) {
+    if ((sourceMask & pad_cpufreq::kInputSourceHumanMask) == 0u) {
+        opd2404_cpufreq_activity();
+        return;
+    }
+    if (__atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&opd2404_perf_profile, __ATOMIC_ACQUIRE) == 0 ||
+        __atomic_load_n(&gObsActiveGaming, __ATOMIC_RELAXED) != 0) {
+        return;
+    }
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    if (gInputBoost.onActivity(sourceMask, nowNs)) {
+        __atomic_fetch_add(&gInputBoostHits, 1u, __ATOMIC_RELAXED);
+        opd2404_cpufreq_activity();
+    }
 }
 
 namespace {
@@ -108,6 +145,71 @@ struct CpuDdrVoter {
 CpuDdrVoter gDdr = {};
 unsigned gDdrEnable = 1;
 
+struct DdrReportSnapshot {
+    uint32_t ready;
+    uint32_t count;
+    uint32_t curLevel;
+    uint32_t votesOk;
+    uint32_t votesFail;
+    uint32_t sh0Addr;
+    uint32_t mc0Addr;
+    uint32_t acvAddr;
+};
+
+volatile uint32_t gDdrSeq = 0;
+DdrReportSnapshot gDdrSnap = {};
+DdrReportSnapshot gLastGoodDdrSnap = {};
+
+void publishDdrSnapshot() {
+    const uint32_t seq = __atomic_load_n(&gDdrSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSeq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&gDdrSnap.ready, gDdr.ready ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.count, gDdr.count, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.curLevel, gDdr.curLevel, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.votesOk, gDdr.votesOk, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.votesFail, gDdr.votesFail, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.sh0Addr, gDdr.sh0.addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.mc0Addr, gDdr.mc0.addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSnap.acvAddr, gDdr.acv.addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDdrSeq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+bool tryReadDdrSnapshot(DdrReportSnapshot &out) {
+    DdrReportSnapshot snap{};
+    for (unsigned tries = 0; tries < 64u; ++tries) {
+        const uint32_t s1 = __atomic_load_n(&gDdrSeq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) {
+            __asm__ volatile("yield" ::: "memory");
+            continue;
+        }
+        snap.ready = __atomic_load_n(&gDdrSnap.ready, __ATOMIC_RELAXED);
+        snap.count = __atomic_load_n(&gDdrSnap.count, __ATOMIC_RELAXED);
+        snap.curLevel = __atomic_load_n(&gDdrSnap.curLevel, __ATOMIC_RELAXED);
+        snap.votesOk = __atomic_load_n(&gDdrSnap.votesOk, __ATOMIC_RELAXED);
+        snap.votesFail = __atomic_load_n(&gDdrSnap.votesFail, __ATOMIC_RELAXED);
+        snap.sh0Addr = __atomic_load_n(&gDdrSnap.sh0Addr, __ATOMIC_RELAXED);
+        snap.mc0Addr = __atomic_load_n(&gDdrSnap.mc0Addr, __ATOMIC_RELAXED);
+        snap.acvAddr = __atomic_load_n(&gDdrSnap.acvAddr, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&gDdrSeq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) {
+            out = snap;
+            return true;
+        }
+    }
+    return false;
+}
+
+DdrReportSnapshot readDdrSnapshot() {
+    DdrReportSnapshot snap{};
+    if (tryReadDdrSnapshot(snap)) {
+        gLastGoodDdrSnap = snap;
+        return snap;
+    }
+    return gLastGoodDdrSnap;
+}
+
 struct Window {
     IOMemoryMap *map;
     uintptr_t va;
@@ -148,7 +250,6 @@ volatile uint32_t gCurBusyPm[kDomains];
 volatile uint64_t gRotPrefMask = 0;
 volatile uint64_t gRotMigMask = 0;
 volatile uint32_t gRotChanges = 0;
-volatile uint32_t gObsActiveGaming = 0;
 volatile uint32_t gObsUiBoost = 0;
 volatile uint32_t gObsDisplayHz = 0;
 
@@ -273,6 +374,7 @@ bool initCpuDdrVoter() {
     gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
     gDdr.ready = (gDdr.rscVa != 0);
     gDdr.curLevel = 0;
+    publishDdrSnapshot();
     return gDdr.ready;
 }
 
@@ -283,11 +385,12 @@ bool sendCpuDdrVote(unsigned level) {
     const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
 
     PadPlatformGuard guard(PadPlatformResource::Rpmh);
-    if (!guard) { ++gDdr.votesFail; return false; }
+    if (!guard) { ++gDdr.votesFail; publishDdrSnapshot(); return false; }
 
     const uint32_t irqEn = rd32(gDdr.rscVa, kRscTcs);
     if (irqEn == UINT32_MAX) {
         ++gDdr.votesFail;
+        publishDdrSnapshot();
         return false;
     }
     bool tcsReady = false;
@@ -310,6 +413,7 @@ bool sendCpuDdrVote(unsigned level) {
     }
     if (!tcsReady) {
         ++gDdr.votesFail;
+        publishDdrSnapshot();
         return false;
     }
 
@@ -318,7 +422,7 @@ bool sendCpuDdrVote(unsigned level) {
         merged[i] = opd2404_rpmh_merge_write(OPD2404_RPMH_CLIENT_CPU, gDdr.addrs[i], gDdr.words[level][i]);
     QcomRpmhWrite ops[32];
     unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, merged, gDdr.count, ops, 32u);
-    if (!n) { ++gDdr.votesFail; return false; }
+    if (!n) { ++gDdr.votesFail; publishDdrSnapshot(); return false; }
 
     wr32(gDdr.rscVa, kRscTcs, irqEn | bit);
     for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
@@ -343,6 +447,7 @@ bool sendCpuDdrVote(unsigned level) {
     } else {
         ++gDdr.votesFail;
     }
+    publishDdrSnapshot();
     return done;
 }
 
@@ -497,15 +602,9 @@ void governorThread(void *, wait_result_t) {
     uint64_t thermNs = 0;
     uint64_t curRotPref = 0ULL;
     uint64_t curRotMig = 0ULL;
-    bool d2Avoided = false;
-    bool d1Avoided = false;
-    uint64_t d2EnterNs = 0ull;
-    uint64_t d2ExitNs = 0ull;
-    uint64_t d1EnterNs = 0ull;
-    uint64_t d1ExitNs = 0ull;
-    bool d1PrefActive = false;
-    uint64_t d1PrefEnterNs = 0ull;
-    uint64_t d1PrefExitNs = 0ull;
+    pad_cpufreq::HysteresisLatch d2AvoidLatch{};
+    pad_cpufreq::HysteresisLatch d1AvoidLatch{};
+    pad_cpufreq::HysteresisLatch d1PrefLatch{};
     uint32_t domLmhCapKHz[kDomains] = {};
     uint64_t domLmhHoldNs[kDomains] = {};
     bool rotInit = false;
@@ -641,6 +740,13 @@ void governorThread(void *, wait_result_t) {
         }
         const bool framing = demand || t < frameEnd;
         const bool activeGaming = t < gameEnd;
+        const bool lpmMode = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0;
+        const int perfProfile = __atomic_load_n(&opd2404_perf_profile, __ATOMIC_ACQUIRE);
+        const bool ecoMode = lpmMode || (perfProfile == 0);
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(t, &nowNs);
+        const bool humanInputBoost = !activeGaming && !ecoMode && gInputBoost.isActive(nowNs);
+        const bool storageIowaitBoost = !activeGaming && !ecoMode && gStorageBoost.isActive(nowNs);
         __atomic_store_n(&gObsActiveGaming, activeGaming ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
@@ -705,12 +811,14 @@ void governorThread(void *, wait_result_t) {
         //    heat never pushes Adreno 750 into the 95 C thermal wall.
         // Keep the warm UI caps while framing without a GPU sample.
         const bool warmUiGpu = !activeGaming && framing && (!gpuSampleValid || gpuBusyPct >= 25u);
-        const bool lpmActive = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0;
+        const bool lpmActive = lpmMode;
+        const bool perfBoost = (!lpmActive && perfProfile == 2);
         const int lpmCapMHzRaw = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
         const uint32_t lpmBigCapKHz = (lpmActive && lpmCapMHzRaw > 0)
             ? static_cast<uint32_t>(lpmCapMHzRaw) * 1000u : 0u;
         const uint32_t lpmLittleCapKHz = (lpmActive && lpmCapMHzRaw > 0) ? 1600000u : 0u;
-        const unsigned downHold = activeGaming ? 12u : (fastPoll ? 5u : 3u);
+        const unsigned baseDownHold = activeGaming ? 12u : (fastPoll ? 5u : 3u);
+        const unsigned downHold = (perfBoost && baseDownHold < 8u) ? 8u : baseDownHold;
         uint32_t domEffCapKHz[kDomains] = {};
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
@@ -835,6 +943,25 @@ void governorThread(void *, wait_result_t) {
                     ++want;
                 }
             }
+            if (humanInputBoost && !ecoMode && d > 0u) {
+                const unsigned ibPct = pad_cpufreq::inputBoostFloorPct(d, domTempMc[d]);
+                if (ibPct > 0u) {
+                    const uint32_t ibKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * ibPct) / 100u);
+                    while (want + 1 < l.count && l.khz[want] < ibKHz) {
+                        ++want;
+                    }
+                }
+            } else if (storageIowaitBoost && !ecoMode && d > 0u) {
+                const unsigned sbPct = pad_cpufreq::storageBoostFloorPct(d, domTempMc[d]);
+                if (sbPct > 0u) {
+                    const uint32_t sbKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * sbPct) / 100u);
+                    while (want + 1 < l.count && l.khz[want] < sbKHz) {
+                        ++want;
+                    }
+                }
+            }
             if (activeGaming && l.count > 1) {
                 // Keep multi-core A720 clusters (d1/d3) in the efficiency band during 60 FPS
                 // capped titles, cap to the SM8650 low-voltage knee when the GPU is saturated
@@ -944,20 +1071,11 @@ void governorThread(void *, wait_result_t) {
                         else if (domT >= 87000) capPct = 68u;
                     }
                 } else {
-                    if (d == 2) {
-                        if (effTempMc >= 100000) capPct = 38u;
-                        else if (effTempMc >= 97000) capPct = 58u;
-                        else if (effTempMc >= 94000) capPct = 70u;
-                        else if (effTempMc >= 91000) capPct = 78u;
-                        else if (effTempMc >= 88000) capPct = 86u;
-                    } else if (effTempMc >= 89000) {
-                        if (effTempMc >= 102000) capPct = 30u;
-                        else if (effTempMc >= 100000) capPct = 52u;
-                        else if (effTempMc >= 97500) capPct = 68u;
-                        else if (effTempMc >= 95000) capPct = 80u;
-                        else if (effTempMc >= 92000) capPct = 88u;
-                        else capPct = 95u;
-                    }
+                    // Use d1's own sensor for its earlier 85-94 C curve so a hot X4 Prime
+                    // doesn't prematurely cap a cool A720-low cluster; couple above 95 C.
+                    const int32_t pureT = (d == 1u && domTempMc[1] > 0 && effTempMc < 95000)
+                        ? domTempMc[1] : effTempMc;
+                    capPct = pad_cpufreq::pureCpuThermalCapPct(d, pureT);
                 }
                 if (capPct < 100u) {
                     const uint32_t capKHz = static_cast<uint32_t>(
@@ -1015,7 +1133,7 @@ void governorThread(void *, wait_result_t) {
             khzNs[d] += static_cast<uint64_t>(l.khz[cur[d]]) / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
         }
-        fastPoll = framing || uiDeadlineBoost || maxPBusy >= 500;
+        fastPoll = framing || uiDeadlineBoost || humanInputBoost || storageIowaitBoost || maxPBusy >= 500;
         // Migration-invariant total P-core utilization (sumPBusy == 1000 even if a 1T workload
         // migrates across d2 and d3 splitting ewmaBusy 500/500). Smoothly ramp busPBusy from
         // blendedPBusy to sumPBusy over [350..650] on pure-CPU workloads so 1T/2T bursts never
@@ -1053,6 +1171,13 @@ void governorThread(void *, wait_result_t) {
                         wantL3 = (gL3Levels.count - 1) / 3;
                     }
                 }
+                if (humanInputBoost && !activeGaming && !ecoMode && maxCpuTempMc < 86000) {
+                    const unsigned ibL3 = ((gL3Levels.count - 1) * 55u) / 100u;
+                    if (wantL3 < ibL3) wantL3 = ibL3;
+                } else if (storageIowaitBoost && !activeGaming && !ecoMode && maxCpuTempMc < 86000) {
+                    const unsigned sbL3 = ((gL3Levels.count - 1) * 50u) / 100u;
+                    if (wantL3 < sbL3) wantL3 = sbL3;
+                }
                 if (uiDeadlineBoost) {
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
                     const unsigned uiL3Pct = (maxPBusy >= 400u)
@@ -1065,9 +1190,12 @@ void governorThread(void *, wait_result_t) {
                     // Keep L3 off the 2035 MHz max-voltage rail during warm GPU+UI compositing
                     // while giving active 120/144 Hz uiDeadlineBoost enough L3 headroom (< 92 C).
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
-                    const uint32_t uiL3CapKHz = uiDeadlineBoost
+                    const uint32_t baseUiL3CapKHz = uiDeadlineBoost
                         ? ((d3T >= 92000) ? 1651200u : ((d3T >= 88000) ? 1747200u : 1843200u))
                         : ((d3T >= 91000) ? 1555200u : ((d3T >= 86000) ? 1651200u : 1747200u));
+                    const uint32_t uiL3CapKHz = (perfBoost && d3T < 92000)
+                        ? ((baseUiL3CapKHz + 96000u <= 1939200u) ? (baseUiL3CapKHz + 96000u) : 1939200u)
+                        : baseUiL3CapKHz;
                     unsigned maxUiL3 = 0;
                     while (maxUiL3 + 1 < gL3Levels.count && gL3Levels.khz[maxUiL3 + 1] <= uiL3CapKHz) {
                         ++maxUiL3;
@@ -1130,98 +1258,29 @@ void governorThread(void *, wait_result_t) {
                                      (d2Score + 150000u < d3Score);
             const bool d2CanRecover = ((domTempMc[2] <= 84000) || (domTempMc[2] + 2000 < domTempMc[3])) &&
                                       (d2Score >= d3Score);
-            // Wall-clock hysteresis (200 ms enter, 750 ms exit) independent of 8 ms vs 16 ms poll
-            // cadence so pcore_rotation never ping-pongs across clusters yet returns promptly to X4.
-            constexpr uint64_t kRotEnterNs = 200000000ull;
-            constexpr uint64_t kRotExitNs = 750000000ull;
-            constexpr uint64_t kRotPrefNs = 250000000ull;
-            if (!d2Avoided) {
-                if (d2WantAvoid) {
-                    d2EnterNs += ns;
-                    if (d2EnterNs >= kRotEnterNs) {
-                        d2Avoided = true;
-                        d2EnterNs = 0ull;
-                        d2ExitNs = 0ull;
-                    }
-                } else {
-                    d2EnterNs = 0ull;
-                }
-            } else {
-                if (d2CanRecover) {
-                    d2ExitNs += ns;
-                    if (d2ExitNs >= kRotExitNs) {
-                        d2Avoided = false;
-                        d2EnterNs = 0ull;
-                        d2ExitNs = 0ull;
-                    }
-                } else {
-                    d2ExitNs = 0ull;
-                }
-            }
+            // Asymmetric wall-clock hysteresis with minimum dwell (PadCpuFreqPolicy.h)
+            // eliminates P-core rotation ping-pong (live v0.6.67 chg=1996).
+            const bool d2Avoided = d2AvoidLatch.update(
+                d2WantAvoid, d2CanRecover, ns,
+                pad_cpufreq::kRotEnterNs, pad_cpufreq::kRotExitNs, pad_cpufreq::kRotMinDwellNs);
             const bool d1WantAvoid = (domTempMc[1] >= 91000 && domTempMc[3] < domTempMc[1] - 1500) ||
                                      (domEffCapKHz[1] > 0u &&
                                       static_cast<uint64_t>(domEffCapKHz[1]) * 115u < d3Score * 100u);
             const bool d1CanRecover = ((domTempMc[1] <= 85000) || (domTempMc[1] + 2000 < domTempMc[3])) &&
                                       (domEffCapKHz[1] == 0u ||
                                        static_cast<uint64_t>(domEffCapKHz[1]) * 110u >= d3Score * 100u);
-            if (!d1Avoided) {
-                if (d1WantAvoid) {
-                    d1EnterNs += ns;
-                    if (d1EnterNs >= kRotEnterNs) {
-                        d1Avoided = true;
-                        d1EnterNs = 0ull;
-                        d1ExitNs = 0ull;
-                    }
-                } else {
-                    d1EnterNs = 0ull;
-                }
-            } else {
-                if (d1CanRecover) {
-                    d1ExitNs += ns;
-                    if (d1ExitNs >= kRotExitNs) {
-                        d1Avoided = false;
-                        d1EnterNs = 0ull;
-                        d1ExitNs = 0ull;
-                    }
-                } else {
-                    d1ExitNs = 0ull;
-                }
-            }
-            const bool d1PreferableOverD3 =
-                d2Avoided && !d1Avoided &&
-                domTempMc[3] >= 91000 &&
-                domTempMc[1] + 2500 < domTempMc[3] &&
-                (domEffCapKHz[1] == 0u ||
-                 static_cast<uint64_t>(domEffCapKHz[1]) * 105u >= d3Score * 100u);
-            const bool d1StopPrefer =
-                !d2Avoided || d1Avoided ||
-                domTempMc[1] >= 91000 ||
-                domTempMc[3] + 1500 < domTempMc[1] ||
-                (domEffCapKHz[1] > 0u &&
-                 static_cast<uint64_t>(domEffCapKHz[1]) * 110u < d3Score * 100u);
-            if (!d1PrefActive) {
-                if (d1PreferableOverD3) {
-                    d1PrefEnterNs += ns;
-                    if (d1PrefEnterNs >= kRotPrefNs) {
-                        d1PrefActive = true;
-                        d1PrefEnterNs = 0ull;
-                        d1PrefExitNs = 0ull;
-                    }
-                } else {
-                    d1PrefEnterNs = 0ull;
-                }
-            } else {
-                if (d1StopPrefer) {
-                    d1PrefExitNs += ns;
-                    if (d1PrefExitNs >= kRotPrefNs) {
-                        d1PrefActive = false;
-                        d1PrefEnterNs = 0ull;
-                        d1PrefExitNs = 0ull;
-                    }
-                } else {
-                    d1PrefExitNs = 0ull;
-                }
-            }
+            const bool d1Avoided = d1AvoidLatch.update(
+                d1WantAvoid, d1CanRecover, ns,
+                pad_cpufreq::kRotEnterNs, pad_cpufreq::kRotExitNs, pad_cpufreq::kRotMinDwellNs);
+            const bool d1PreferableOverD3 = pad_cpufreq::isD1PreferableOverD3(
+                d2Avoided, d1Avoided, domTempMc[1], domTempMc[3], domEffCapKHz[1], d3Score);
+            const bool d1StopPrefer = pad_cpufreq::shouldStopPreferD1OverD3(
+                d2Avoided, d1Avoided, domTempMc[1], domTempMc[3], domEffCapKHz[1], d3Score);
+            const bool d1PrefActive = (!d2Avoided || d1Avoided)
+                ? (d1PrefLatch.reset(), false)
+                : d1PrefLatch.update(
+                    d1PreferableOverD3, d1StopPrefer, ns,
+                    pad_cpufreq::kRotPrefEnterNs, pad_cpufreq::kRotPrefExitNs, pad_cpufreq::kRotMinDwellNs);
             const uint64_t wantPref = d2Avoided ? (d1PrefActive ? kMaskD1 : kMaskD3) : kMaskD2;
             // Never evict/migrate threads off P-cores during multi-threaded 3D gaming or pure-CPU
             // multi-core workloads (llama.cpp 4T/6T/8T, 7-Zip, Geekbench) where evicting d1/d2
@@ -1277,6 +1336,9 @@ void governorThread(void *, wait_result_t) {
                 } else if (busPBusy >= 90u || ewmaBusy[0] >= 550u) {
                     wantDdr = 2u;  // 3.0 GB/s/ch light active floor
                 }
+                if ((humanInputBoost || storageIowaitBoost) && !activeGaming && !ecoMode && maxCpuTempMc < 86000 && wantDdr < 3u) {
+                    wantDdr = 3u;
+                }
                 if (uiDeadlineBoost && maxCpuTempMc < 86000) {
                     const unsigned uiMinDdr = (maxPBusy >= 400u) ? 5u : 4u;
                     if (wantDdr < uiMinDdr) wantDdr = uiMinDdr;
@@ -1285,9 +1347,12 @@ void governorThread(void *, wait_result_t) {
                     // Avoid pinning DDR lvl 8-9 + ACV perfmode during warm GPU+UI compositing
                     // while keeping lvl 6-7 available during active 120/144 Hz uiDeadlineBoost.
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
-                    const unsigned uiMaxDdr = uiDeadlineBoost
+                    const unsigned baseUiMaxDdr = uiDeadlineBoost
                         ? ((d3T >= 92000) ? 5u : ((d3T >= 88000) ? 6u : 7u))
                         : ((d3T >= 89000) ? 4u : ((d3T >= 84000) ? 5u : 7u));
+                    const unsigned uiMaxDdr = (perfBoost && d3T < 92000 && baseUiMaxDdr < kDdrLevels - 1u)
+                        ? (baseUiMaxDdr + 1u)
+                        : baseUiMaxDdr;
                     if (wantDdr > uiMaxDdr) wantDdr = uiMaxDdr;
                 }
                 if (activeGaming) {
@@ -1321,7 +1386,7 @@ void governorThread(void *, wait_result_t) {
         for (unsigned d = 0; d < kDomains; ++d)
             if (!ready[d] || cur[d] || gCurBusyPm[d] >= 120u) floor = false;
         floorTicks = floor ? (floorTicks < 4 ? floorTicks + 1 : 4) : 0;
-        if (!floor && &opd2404_cpu_idle_nudge_wfi_cores) {
+        if (&opd2404_cpu_idle_nudge_wfi_cores) {
             opd2404_cpu_idle_nudge_wfi_cores();
         }
 
@@ -1384,19 +1449,31 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
     if (!gLock || !room) return 0;
     IOLockLock(gLock);
     size_t used = 0;
-    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u lpm=%d(cap=%dMHz) frame_win=%u game=%u ui=%u hz=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
+    auto advance = [&](int n) -> bool {
+        if (n < 0) return false;
+        if (static_cast<size_t>(n) < room - used) {
+            used += static_cast<size_t>(n);
+            return true;
+        }
+        used = room - 1;
+        return false;
+    };
+    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u lpm=%d(cap=%dMHz) perf=%d frame_win=%u in_boost=%u io_boost=%u game=%u ui=%u hz=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
                      gMode, gStage,
                      __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_RELAXED),
                      __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_RELAXED),
+                     __atomic_load_n(&opd2404_perf_profile, __ATOMIC_RELAXED),
                      gFrameWindows,
+                     __atomic_load_n(&gInputBoostHits, __ATOMIC_RELAXED),
+                     __atomic_load_n(&gStorageBoostHits, __ATOMIC_RELAXED),
                      __atomic_load_n(&gObsActiveGaming, __ATOMIC_RELAXED),
                      __atomic_load_n(&gObsUiBoost, __ATOMIC_RELAXED),
                      __atomic_load_n(&gObsDisplayHz, __ATOMIC_RELAXED),
                      static_cast<unsigned long long>(__atomic_load_n(&gRotPrefMask, __ATOMIC_RELAXED)),
                      static_cast<unsigned long long>(__atomic_load_n(&gRotMigMask, __ATOMIC_RELAXED)),
                      __atomic_load_n(&gRotChanges, __ATOMIC_RELAXED));
-    if (n > 0 && static_cast<size_t>(n) < room) used += static_cast<size_t>(n);
-    for (unsigned d = 0; d < kDomains && used + 1 < room; ++d) {
+    bool ok = advance(n);
+    for (unsigned d = 0; ok && d < kDomains && used + 1 < room; ++d) {
         const Window &w = gDomain[d];
         if (!w.va) {
             n = snprintf(out + used, room - used, "  d%u: nomap\n", d);
@@ -1411,9 +1488,9 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
                          gCurBusyPm[d], gGovMeanMHz[d], gGovMeanBusy[d], gGovChanges[d],
                          gThrottleHits[d], gThrottleBusy[d], gThrottleMinMHz[d]);
         }
-        if (n > 0 && static_cast<size_t>(n) < room - used) used += static_cast<size_t>(n);
+        ok = advance(n);
     }
-    if (used + 1 < room) {
+    if (ok && used + 1 < room) {
         if (!gL3.va) {
             n = snprintf(out + used, room - used, "  L3: nomap\n");
         } else {
@@ -1422,15 +1499,16 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
                          en, gL3.voted, gL3.votedKHz / 1000, gL3.usableRows, gL3.rawRows,
                          gL3.minKHz / 1000, gL3.maxKHz / 1000);
         }
-        if (n > 0 && static_cast<size_t>(n) < room - used) used += static_cast<size_t>(n);
+        ok = advance(n);
     }
-    if (used + 1 < room) {
+    if (ok && used + 1 < room) {
+        const DdrReportSnapshot ddr = readDdrSnapshot();
         n = snprintf(out + used, room - used,
                      "  DDR/LLCC: en=%u ready=%u cnt=%u lvl=%u/%u kbps=%u votes=%u fail=%u sh0=%#x mc0=%#x acv=%#x\n",
-                     gDdrEnable, gDdr.ready ? 1u : 0u, gDdr.count, gDdr.curLevel, kDdrLevels - 1u,
-                     gDdr.curLevel < kDdrLevels ? kCpuDdrKbps[gDdr.curLevel] : 0u,
-                     gDdr.votesOk, gDdr.votesFail, gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr);
-        if (n > 0 && static_cast<size_t>(n) < room - used) used += static_cast<size_t>(n);
+                     gDdrEnable, ddr.ready, ddr.count, ddr.curLevel, kDdrLevels - 1u,
+                     ddr.curLevel < kDdrLevels ? kCpuDdrKbps[ddr.curLevel] : 0u,
+                     ddr.votesOk, ddr.votesFail, ddr.sh0Addr, ddr.mc0Addr, ddr.acvAddr);
+        (void)advance(n);
     }
     IOLockUnlock(gLock);
     return static_cast<unsigned>(used);

@@ -1,0 +1,20 @@
+Drop sched_hygiene_debug from DEVELOPMENT BCM2837 kernel builds (matching
+UniXNU patches/xnu/source-machine-layer.patch (arm64) and PERF_DBG_RELEASE),
+keeping zleaks intact for DEVELOPMENT z_btlog ABI compatibility (inactive
+unless -zl). Removes per-preemption-disable timestamp overhead from hot kernel
+locks and cache maintenance paths. Note: when SCHED_HYGIENE_DEBUG=0, boot-args
+sched_preemption_disable_debug_mode/interrupt-masked-debug-mode and ADT
+machine-timeouts become no-ops and kern.sched_preemption_disable_threshold_mt
+is omitted.
+
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -61,7 +61,7 @@
+ 
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp CPU_COUNTERS_BASE kperf PERF_EXTRAS_BASE ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection PERF_EXTRAS_DEV ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks alternate_debugger config_debug_syscall_rejection PERF_EXTRAS_DEV ]
+ #  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEBUG config_memory_microstackshot ]
+ #  PERF_DBG_KASAN = [ PERF_DBG_BASE config_dtrace lock_stats zleaks alternate_debugger config_debug_syscall_rejection config_iotrace PERF_EXTRAS_DEV config_memory_microstackshot ]
+ #if SOC_IS_VIRTUALIZED

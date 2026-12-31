@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLocks.h>
 #include <sys/errno.h>
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#endif
 #include "PadCoverProtocol.h"
+#include "PadPogoPalmPolicy.h"
 extern "C" IOReturn opd2404_pogo_uart_write(void *, void *, const uint8_t *, unsigned);
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *, const uint8_t *, size_t);
 extern "C" int opd2404_backlight_step(int) __attribute__((weak_import));
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 extern "C" void opd2404_pogo_wake_worker(void) __attribute__((weak_import));
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
 // The Tinno MCU sends eight-byte boot-keyboard reports on command 1, consumer
 // media keys on command 2, 5-finger trackpad coordinates on command 3, and
 // cover battery telemetry on general-command 0x3b sub-commands 0x08/0x09/0x0e.
@@ -23,10 +30,17 @@ class PadPogoTrackpadHid : public IOHIDDevice {
     uint8_t mtEnabled = 0;
     uint32_t unknownQueries = 0;
     uint8_t unknownIds[8]{};
+    uint32_t locationId = 0x02000002u;
+    const char *productLabel = "OnePlus Pad Pro Trackpad";
 public:
     // OPD2404 physical trackpad surface: 2764 / 23 = 120.17 mm, 1630 / 23 = 70.87 mm.
     static constexpr uint32_t kSurfaceWidth  = 12017; // 0x2EF1 (0.01 mm)
     static constexpr uint32_t kSurfaceHeight =  7087; // 0x1BAF (0.01 mm)
+
+    void configureIdentity(uint32_t locId, const char *label) {
+        locationId = locId;
+        if (label && *label) productLabel = label;
+    }
 
     bool isMtEnabled() const {
         return __atomic_load_n(&mtEnabled, __ATOMIC_ACQUIRE) != 0;
@@ -34,10 +48,10 @@ public:
     IOWorkLoop *getWorkLoop() const override { return loop; }
     OSString *newTransportString() const override { return OSString::withCString("SPI"); }
     OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
-    OSString *newProductString() const override { return OSString::withCString("OnePlus Pad Pro Trackpad"); }
+    OSString *newProductString() const override { return OSString::withCString(productLabel); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x05ac, 32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x0002, 32); }
-    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x02000002, 32); }
+    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(locationId, 32); }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
@@ -226,7 +240,7 @@ public:
         featureLock = IOLockAlloc();
         if (!loop || !featureLock) return false;
         setProperty("Built-In", true);
-        setProperty("LocationID", 0x02000002u, 32);
+        setProperty("LocationID", locationId, 32);
         setProperty("VersionNumber", 0x0395u, 32);
         setProperty("HIDDefaultBehavior", true);
         setProperty("CaihongMTLeashed", false);
@@ -254,6 +268,15 @@ OSDefineMetaClassAndStructors(PadPogoTrackpadHid, IOHIDDevice)
 
 static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size);
 
+static inline bool pogoInputBlocked(void)
+{
+    const bool lidClosed = (&opd2404_sensors_hall_closed != nullptr) &&
+                           opd2404_sensors_hall_closed() != 0;
+    const bool sysSleeping = (&opd2404_system_sleep_in_progress != nullptr) &&
+                             opd2404_system_sleep_in_progress();
+    return lidClosed || sysSleeping;
+}
+
 class PadPogoKeyboard : public IOHIDDevice {
     OSDeclareDefaultStructors(PadPogoKeyboard)
     IOWorkLoop *loop = nullptr;
@@ -266,23 +289,72 @@ class PadPogoKeyboard : public IOHIDDevice {
     volatile uint64_t ledReqSeq = 0;
     volatile uint8_t ledTargetCaps = 0;
     volatile uint8_t ledHasRequest = 0;
+    PadPogoPalmKeyTracker palmKeyTracker{};
+    volatile uint64_t lastTypingMs = 0;
     // The wired path stretches short Caps taps in pogoServe. Bluetooth bypasses
     // that worker, so keep the latest release on this device's HID work loop.
     IOTimerEventSource *capsTimer = nullptr;
     bool capsDown = false, holdCaps = false;
     uint8_t pendingRelease[9]{};
 
+    // Also cover a short tap whose raw key-up has already cleared wirelessLastKeys.
+    // Run on the HID work loop, without taking wirelessCoverLock from a timer.
+    void releaseWirelessKeysLocked(bool hasKeys) {
+        const bool release = hasKeys || holdCaps || capsDown;
+        if (capsTimer) capsTimer->cancelTimeout();
+        capsDown = holdCaps = false;
+        memset(pendingRelease, 0, sizeof(pendingRelease));
+        if (release) {
+            const uint8_t released[9] = {1};
+            noteTypingReport(released + 1);
+            (void)pogoSubmit(this, released, sizeof(released));
+        }
+    }
     static void capsTimeout(OSObject *owner, IOTimerEventSource *) {
         auto *kb = OSDynamicCast(PadPogoKeyboard, owner);
         if (!kb || !kb->holdCaps) return;
+        if (pogoInputBlocked()) {
+            kb->releaseWirelessKeysLocked(false);
+            return;
+        }
         kb->holdCaps = false;
         if (!kb->capsDown) (void)pogoSubmit(kb, kb->pendingRelease, sizeof(kb->pendingRelease));
     }
 public:
-    bool submitWirelessKeys(uint8_t (&report)[9], bool detach = false) {
+    // Serialized by the wired pad lock or wirelessCoverLock. A lift can carry
+    // contact coordinates, so its bytes alone cannot identify a forced release.
+    bool releasingPad = false;
+
+    void noteTypingReport(const uint8_t keys[8]) {
+        if (!opd2404_pogo_palm_note_keys(&palmKeyTracker, keys)) {
+            if (keys && (keys[0] & 0xDDu) != 0u) {
+                __atomic_store_n(&lastTypingMs, 0ULL, __ATOMIC_RELEASE);
+            }
+            return;
+        }
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        uint64_t ms = ns / 1000000ULL;
+        if (ms == 0ULL) ms = 1ULL;
+        __atomic_store_n(&lastTypingMs, ms, __ATOMIC_RELEASE);
+    }
+    uint64_t lastTypingTimestampMs() const {
+        return __atomic_load_n(&lastTypingMs, __ATOMIC_ACQUIRE);
+    }
+    void releaseWirelessKeys(bool hasKeys) {
+        loop->runAction([](OSObject *owner, void *active, void *, void *, void *) -> IOReturn {
+            static_cast<PadPogoKeyboard *>(owner)->releaseWirelessKeysLocked(active != nullptr);
+            return kIOReturnSuccess;
+        }, this, hasKeys ? this : nullptr);
+    }
+    bool submitWirelessKeys(uint8_t (&report)[9]) {
         if (!capsTimer) return pogoSubmit(this, report, sizeof(report));
-        return loop->runAction([](OSObject *owner, void *data, void *reset, void *, void *) -> IOReturn {
+        return loop->runAction([](OSObject *owner, void *data, void *, void *, void *) -> IOReturn {
             auto *kb = static_cast<PadPogoKeyboard *>(owner);
+            if (pogoInputBlocked()) {
+                kb->releaseWirelessKeysLocked(true);
+                return kIOReturnSuccess;
+            }
             auto *keys = static_cast<uint8_t *>(data);
             bool down = false;
             unsigned empty = 9;
@@ -290,10 +362,7 @@ public:
                 if (keys[i] == 0x39) down = true;
                 if (!keys[i] && empty == 9) empty = i;
             }
-            if (reset) {
-                kb->capsTimer->cancelTimeout();
-                kb->holdCaps = false;
-            } else if (down && !kb->capsDown) {
+            if (down && !kb->capsDown) {
                 kb->holdCaps = kb->capsTimer->setTimeoutMS(95) == kIOReturnSuccess;
             } else if (!down && kb->holdCaps) {
                 // Never displace an actual key in a full six-key report.
@@ -306,7 +375,7 @@ public:
             }
             kb->capsDown = down;
             return pogoSubmit(kb, keys, 9) ? kIOReturnSuccess : kIOReturnError;
-        }, this, report, detach ? this : nullptr) == kIOReturnSuccess;
+        }, this, report) == kIOReturnSuccess;
     }
     bool peekLedState(uint64_t *reqSeqOut, uint8_t *targetCapsOut, bool *hasReqOut, int *observedIndOut) const {
         if (!serialLock) return false;
@@ -554,8 +623,15 @@ extern "C" bool opd2404_pogo_peek_led(IOService *service, uint64_t *reqSeqOut, u
 
 static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
 {
-    if (size && bytes[0] != 4u && opd2404_display_input_activity)
-        opd2404_display_input_activity(1u << 1);
+    if (size && bytes[0] != 4u) {
+        // Zero keyboard/consumer releases must pass the sleep gate without waking the display.
+        bool release = (bytes[0] == 1u || bytes[0] == 3u);
+        for (size_t i = 1; release && i < size; ++i) release = bytes[i] == 0;
+        if (!release) {
+            if (pogoInputBlocked()) return false;
+            if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 1);
+        }
+    }
     auto *report = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionNone);
     if (!report) return false;
     IOReturn status = static_cast<PadPogoKeyboard *>(service)->handleReport(report, kIOHIDReportTypeInput, 0);
@@ -563,11 +639,20 @@ static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
     return status == kIOReturnSuccess;
 }
 
+extern "C" void opd2404_pogo_set_pad_releasing(IOService *service, bool releasing)
+{
+    static_cast<PadPogoKeyboard *>(service)->releasingPad = releasing;
+}
+
 extern "C" bool opd2404_pogo_touch_report(IOService *service, const uint8_t *report, size_t size)
 {
     if (!service) return false;
-    if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 1);
-    auto *tp = static_cast<PadPogoKeyboard *>(service)->trackpadDevice();
+    auto *kb = static_cast<PadPogoKeyboard *>(service);
+    if (!kb->releasingPad) {
+        if (pogoInputBlocked()) return false;
+        if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 1);
+    }
+    auto *tp = kb->trackpadDevice();
     return tp ? tp->submitReport(report, size) : false;
 }
 
@@ -594,6 +679,24 @@ extern "C" int opd2404_pogo_set_mac_mods(int enable)
 {
     __atomic_store_n(&gPogoMacMods, enable ? 1 : 0, __ATOMIC_RELEASE);
     return 0;
+}
+
+static volatile int32_t gPogoPalmMs = OPD2404_POGO_PALM_DEFAULT_MS;
+
+extern "C" int opd2404_pogo_get_palm_ms(void)
+{
+    return __atomic_load_n(&gPogoPalmMs, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_pogo_set_palm_ms(int ms)
+{
+    __atomic_store_n(&gPogoPalmMs, opd2404_pogo_palm_clamp_ms(ms), __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" uint64_t opd2404_pogo_last_typing_ms(IOService *service)
+{
+    return service ? static_cast<PadPogoKeyboard *>(service)->lastTypingTimestampMs() : 0ULL;
 }
 
 static inline uint8_t remapPogoModifiers(uint8_t mod)
@@ -626,6 +729,7 @@ extern "C" bool opd2404_pogo_keys(IOService *service, const uint8_t *keys)
     uint8_t report[9] = {1};
     memcpy(report + 1, keys, 8);
     report[1] = remapPogoModifiers(report[1]);
+    if (service) static_cast<PadPogoKeyboard *>(service)->noteTypingReport(report + 1);
     return pogoSubmit(service, report, sizeof(report));
 }
 
@@ -747,6 +851,7 @@ static bool submitWirelessMergedKeys(PadPogoKeyboard *kb)
             }
         }
     }
+    kb->noteTypingReport(report + 1);
     return kb->submitWirelessKeys(report);
 }
 
@@ -758,20 +863,46 @@ static void pulseWirelessInputSourceSwitch(IOService *kb)
     (void)pogoSubmit(kb, release, sizeof(release));
 }
 
-static void removeWirelessCover()
+static uint16_t wirelessActiveConsumer = 0;
+static bool wirelessPadActive = false;
+
+// Call with wirelessCoverLock held, including on a sleep edge without a new packet.
+static void clearWirelessResidual(PadPogoKeyboard *kb, bool detach = false)
 {
+    bool hasKeys = detach || wirelessBackAsEsc || wirelessSearchHeld;
+    for (unsigned i = 0; i < sizeof(wirelessLastKeys); ++i)
+        if (wirelessLastKeys[i] != 0) hasKeys = true;
     wirelessBackAsEsc = false;
     wirelessSearchHeld = false;
     wirelessSearchCombo = false;
     wirelessSearchDownAbs = 0;
     memset(wirelessLastKeys, 0, sizeof(wirelessLastKeys));
+    kb->releaseWirelessKeys(hasKeys);
+    if (detach || wirelessActiveConsumer) {
+        const uint8_t releasedConsumer[3] = {3, 0, 0};
+        (void)pogoSubmit(kb, releasedConsumer, sizeof(releasedConsumer));
+        wirelessActiveConsumer = 0;
+    }
+    if (detach || wirelessPadActive) {
+        const uint8_t liftAll = 0xff;
+        opd2404_pogo_wireless_pad_update(kb, &liftAll, 1);
+        wirelessPadActive = false;
+    }
+}
+
+extern "C" void opd2404_cover_wireless_release(void)
+{
+    IOLock *lock = __atomic_load_n(&wirelessCoverLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    if (wirelessCover) clearWirelessResidual(wirelessCover);
+    IOLockUnlock(lock);
+}
+
+static void removeWirelessCover()
+{
     if (!wirelessCover) return;
-    uint8_t releasedKeys[9] = {1};
-    const uint8_t releasedConsumer[3] = {3, 0, 0};
-    (void)wirelessCover->submitWirelessKeys(releasedKeys, true);
-    (void)pogoSubmit(wirelessCover, releasedConsumer, sizeof(releasedConsumer));
-    const uint8_t liftAll = 0xff;
-    opd2404_pogo_wireless_pad_update(wirelessCover, &liftAll, 1);
+    clearWirelessResidual(wirelessCover, true);
     wirelessCover->terminate();
     OSSafeReleaseNULL(wirelessCover);
 }
@@ -854,14 +985,29 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
     case kPadCoverInput:
         if (!wirelessCover) rc = ENXIO;
         else if (len >= 2 && len <= 1 + kPadCoverMaxInput) {
+            if (pogoInputBlocked()) {
+                clearWirelessResidual(wirelessCover);
+                rc = 0;
+                break;
+            }
             if (buf[1] == 3 && len >= 4) {
                 const uint16_t usage = uint16_t(buf[2]) | (uint16_t(buf[3]) << 8);
+                auto releaseWirelessConsumer = [&]() {
+                    if (wirelessActiveConsumer != 0u) {
+                        const uint8_t releasedConsumer[3] = {3, 0, 0};
+                        if (pogoSubmit(wirelessCover, releasedConsumer, sizeof(releasedConsumer))) {
+                            wirelessActiveConsumer = 0u;
+                        }
+                    }
+                };
                 if (usage == 0x0224 || (usage == 0 && wirelessBackAsEsc)) {
+                    releaseWirelessConsumer();
                     wirelessBackAsEsc = (usage == 0x0224);
                     rc = submitWirelessMergedKeys(wirelessCover) ? 0 : EIO;
                     break;
                 }
                 if (usage == 0x0221) {
+                    releaseWirelessConsumer();
                     if (!wirelessSearchHeld) {
                         wirelessSearchHeld = true;
                         wirelessSearchCombo = false;
@@ -871,6 +1017,7 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                     break;
                 }
                 if (usage == 0 && wirelessSearchHeld) {
+                    releaseWirelessConsumer();
                     uint64_t heldNs = 0;
                     absolutetime_to_nanoseconds(mach_absolute_time() - wirelessSearchDownAbs, &heldNs);
                     const bool shortTap = !wirelessSearchCombo && heldNs < 300000000ULL;
@@ -885,7 +1032,11 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                     if (usage == 0x006f) (void)opd2404_backlight_step(+1);
                     else if (usage == 0x0070) (void)opd2404_backlight_step(-1);
                 }
-            } else if (buf[1] == 1 && len >= 9) {
+                const bool sent = pogoSubmit(wirelessCover, buf + 1, len - 1);
+                if (sent) wirelessActiveConsumer = usage;
+                rc = sent ? 0 : EIO;
+                break;
+            } else if (buf[1] == 1 && len >= 10) {
                 memcpy(wirelessLastKeys, buf + 2, sizeof(wirelessLastKeys));
                 rc = submitWirelessMergedKeys(wirelessCover) ? 0 : EIO;
                 break;
@@ -896,7 +1047,13 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
     case kPadCoverTrackpad:
         if (!wirelessCover) rc = ENXIO;
         else if (len >= 2 && len <= 31) {
+            if (pogoInputBlocked()) {
+                clearWirelessResidual(wirelessCover);
+                rc = 0;
+                break;
+            }
             opd2404_pogo_wireless_pad_update(wirelessCover, buf + 1, len - 1);
+            wirelessPadActive = !(len == 2 && buf[1] == 0xff);
             rc = 0;
         }
         break;
@@ -910,4 +1067,82 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
     }
     IOLockUnlock(lock);
     return rc;
+}
+
+static PadPogoTrackpadHid *screenTrackpad = nullptr;
+static IOService *screenTrackpadProvider = nullptr;
+static IOLock *screenTrackpadLock = nullptr;
+static thread_call_t screenTrackpadStartCall = nullptr;
+
+extern "C" void opd2404_screen_trackpad_ensure_started(void);
+
+static void screenTrackpadStartWorker(thread_call_param_t, thread_call_param_t)
+{
+    opd2404_screen_trackpad_ensure_started();
+}
+
+extern "C" void opd2404_screen_trackpad_register_provider(IOService *provider)
+{
+    if (!provider) return;
+    if (!screenTrackpadLock) {
+        screenTrackpadLock = IOLockAlloc();
+    }
+    if (!screenTrackpadStartCall) {
+        screenTrackpadStartCall = thread_call_allocate(&screenTrackpadStartWorker, nullptr);
+    }
+    __atomic_store_n(&screenTrackpadProvider, provider, __ATOMIC_SEQ_CST);
+}
+
+extern "C" void opd2404_screen_trackpad_start(IOService *provider)
+{
+    if (!provider || __atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&screenTrackpadProvider, provider, __ATOMIC_RELEASE);
+    IOLock *lock = screenTrackpadLock;
+    if (!lock) return;
+    IOLockLock(lock);
+    if (!__atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE)) {
+        auto *tp = new PadPogoTrackpadHid;
+        if (tp) {
+            tp->configureIdentity(0x02000003u, "OnePlus Pad Pro Screen Trackpad");
+            const bool attached = tp->init() && tp->attach(provider);
+            if (attached && tp->start(provider)) {
+                __atomic_store_n(&screenTrackpad, tp, __ATOMIC_RELEASE);
+            } else {
+                if (attached) tp->detach(provider);
+                tp->release();
+            }
+        }
+    }
+    IOLockUnlock(lock);
+}
+
+extern "C" void opd2404_screen_trackpad_ensure_started(void)
+{
+    if (__atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE)) return;
+    IOService *provider = __atomic_load_n(&screenTrackpadProvider, __ATOMIC_SEQ_CST);
+    if (provider) {
+        opd2404_screen_trackpad_start(provider);
+    }
+}
+
+extern "C" void opd2404_screen_trackpad_request_start(void)
+{
+    if (__atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&screenTrackpadProvider, __ATOMIC_SEQ_CST)) return;
+    if (screenTrackpadStartCall) {
+        (void)thread_call_enter(screenTrackpadStartCall);
+    }
+}
+
+extern "C" bool opd2404_screen_trackpad_mt_enabled(void)
+{
+    auto *tp = __atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE);
+    return tp ? tp->isMtEnabled() : false;
+}
+
+extern "C" bool opd2404_screen_trackpad_report(const uint8_t *report, size_t size)
+{
+    auto *tp = __atomic_load_n(&screenTrackpad, __ATOMIC_ACQUIRE);
+    if (!tp || !report || !size) return false;
+    return tp->submitReport(report, size);
 }

@@ -33,8 +33,11 @@ static constexpr uint32_t kPadGmuRegPwrColKeepalive = 0x1f8c3u;
 static constexpr uint32_t kPadGmuRegGfxPwrClkStatus = 0x1f8d0u;
 static constexpr uint32_t kPadGmuRegCxBusyStatus = 0x23b0cu;
 static constexpr uint32_t kPadGmuRegAhbFenceStatusClr = 0x23b14u;
+static constexpr uint32_t kPadGmuRegRbbmIntUnmasked = 0x23b15u;
 static uint32_t padA750IfpcState, padA750IfpcHfiError, padA750IfpcActive, padA750IfpcPaused;
 static volatile uint32_t padA750ResetInProgress;
+static uint32_t padA750ResetOobHeld;
+static uint32_t padA750ResetOobSleeping;
 static uint64_t padA750IfpcCount;
 static uint32_t padA750GfxPwrClkStatus;
 static IOSimpleLock *padA750KeepaliveLock;
@@ -88,6 +91,12 @@ __attribute__((unused)) static bool padA750GxAwake()
     return padA750GxAwakeRaw();
 }
 
+__attribute__((unused)) static void padA750OobGpuClear()
+{
+    constexpr uint32_t kOobGpuAck = 1u << 31;
+    (void)padWriteA750GmuCoreReg(REG_GMU_HOST2GMU_INTR_SET, kOobGpuAck);
+}
+
 static bool padA750OobGpuSet()
 {
     constexpr uint32_t kOobGpuSet = 1u << 30;
@@ -112,15 +121,11 @@ static bool padA750OobGpuSet()
                 return true;
             IODelay(10);
         }
-        return false;
     }
+    // Pair every kOobGpuSet with kOobGpuClear on ACK/wake timeout so GMU does not
+    // retain an orphaned OOB_GPU keep-awake vote.
+    padA750OobGpuClear();
     return false;
-}
-
-__attribute__((unused)) static void padA750OobGpuClear()
-{
-    constexpr uint32_t kOobGpuAck = 1u << 31;
-    (void)padWriteA750GmuCoreReg(REG_GMU_HOST2GMU_INTR_SET, kOobGpuAck);
 }
 
 static int padA750FenceStatus(void *cookie, int clear, uint32_t *status)
@@ -133,23 +138,31 @@ static int padA750FenceStatus(void *cookie, int clear, uint32_t *status)
         // and ONLY THEN write GMU_AHB_FENCE_STATUS_CLR (0x7) to clear the sticky
         // WRITEDROPPED0 bit without ever racing GMU CM3 while the fence is closed.
         uint32_t fenceCtrl = 1u;
-        for (unsigned poll = 0; poll < 50u; ++poll) {
+        for (unsigned poll = 0; poll < 58u; ++poll) {
             if (!io->read32(io->cookie, ShengGmuCore,
                             REG_GMU_AO_AHB_FENCE_CTRL * 4u - SHENG_GMU_CORE_GPU_DELTA, &fenceCtrl) &&
                 fenceCtrl == 0u) {
                 break;
             }
-            IODelay(10);
+            IODelay(poll < 10u ? 2u : 10u);
         }
         if (fenceCtrl == 0u) {
-            (void)io->write32(io->cookie, ShengGmuCore,
-                              kPadGmuRegAhbFenceStatusClr * 4u - SHENG_GMU_CORE_GPU_DELTA, 0x1u);
-            if (io->barrier) (void)io->barrier(io->cookie);
+            if (io->write32(io->cookie, ShengGmuCore,
+                            kPadGmuRegAhbFenceStatusClr * 4u - SHENG_GMU_CORE_GPU_DELTA, 0x1u) ||
+                (io->barrier && io->barrier(io->cookie))) {
+                *status = 1u;
+                return 1;
+            }
+            *status = 0u;
+            return 0;
         }
-        return 0;
+        *status = 1u;
+        return 1;
     }
-    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) {
-        // When IFPC is inactive, GX never collapses and the AHB fence remains open.
+    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&padA750ResetOobSleeping, __ATOMIC_ACQUIRE)) {
+        // When IFPC is inactive and post-reset OOB_GPU is held, GX never collapses
+        // and the AHB fence remains open.
         *status = 0u;
         return 0;
     }

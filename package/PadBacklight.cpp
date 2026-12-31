@@ -121,6 +121,10 @@ bool icConfigured = false;
 uint32_t lastLogicalLevel = 0;
 bool lastLogicalValid = false;
 
+// 原厂面板最低可见背光档位（live.dts: qcom,mdss-dsi-bl-min-level），与 PadBacklightService.cpp 保持一致；
+// 避免直接下发 0 级导致屏幕误黑盲操，真正熄屏统一经由 opd2404_backlight_power(false)。
+constexpr uint32_t kMinLevel = 2u;
+
 uint32_t mapLogicalToHw(uint32_t level) {
     if (level > 2047u) level = 2047u;
     return kKtz8866BacklightMap[level];
@@ -305,31 +309,40 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                     }
                 } else if (op == kOpSetLevel) {
                     const uint32_t clamped = requestedLevel > 2047u ? 2047u : requestedLevel;
-                    const uint32_t hwReg = mapLogicalToHw(clamped);
+                    // 显式归零（0）保留熄屏淡出与手动关背光语义；仅对非零极暗请求（1）钳制至最低可见档位 kMinLevel。
+                    const uint32_t shown = (clamped == 0u) ? 0u : (clamped < kMinLevel ? kMinLevel : clamped);
+                    const uint32_t hwReg = mapLogicalToHw(shown);
                     const uint8_t enReg = awakeKnown ? awake.value[2][0] : 0x4fu;
                     Levels desired{};
                     fillLevel(desired, hwReg, enReg);
+                    // macOS 熄屏前可能下发 0，保留此前记忆的唤醒亮度不覆盖 awake。
                     if (clamped > 0) {
                         awake = desired;
                         awakeKnown = true;
                     }
-                    lastLogicalLevel = clamped;
+                    lastLogicalLevel = shown;
                     lastLogicalValid = true;
                     if (!panelOff) {
-                        const bool needWake = (clamped > 0) && restoreNeeded;
-                        const bool writeEnable = needWake || (clamped == 0);
-                        if (clamped > 0) (void)ensureKtz8866Config(buses, needWake);
+                        if (shown == 0) {
+                            restoreNeeded = true;
+                            icConfigured = false;
+                        }
+                        const bool needWake = (shown > 0) && restoreNeeded;
+                        const bool writeEnable = needWake || (shown == 0);
+                        if (shown > 0) (void)ensureKtz8866Config(buses, needWake);
                         if (program(buses, desired, needWake, writeEnable, state)) {
-                            if (clamped > 0) restoreNeeded = false;
-                            else { restoreNeeded = true; icConfigured = false; }
-                            state.currentLevel = clamped;
+                            if (shown > 0) restoreNeeded = false;
+                            state.currentLevel = shown;
                             ++levelSets;
-                            if (outLevel) *outLevel = static_cast<int32_t>(clamped);
+                            if (outLevel) *outLevel = static_cast<int32_t>(shown);
                         } else {
+                            // A failed readback can mean the IC lost its 0x08 enable state.
+                            restoreNeeded = true;
+                            icConfigured = false;
                             result = -121;
                         }
                     } else if (outLevel) {
-                        *outLevel = static_cast<int32_t>(clamped);
+                        *outLevel = static_cast<int32_t>(shown);
                     }
                 } else if (op == kOpPowerOff) {
                     restoreNeeded = true;
@@ -358,11 +371,12 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                     }
                 }
             }
-            for (unsigned i = 0; i < 2; ++i) {
-                state.engine[i].failure = buses[i].failure;
-                state.engine[i].irq = buses[i].irq;
-                releaseBus(buses[i]);
-            }
+        }
+        // prepareBus masks the IRQ before GENI preparation can fail.
+        for (unsigned i = 0; i < 2; ++i) {
+            state.engine[i].failure = buses[i].failure;
+            state.engine[i].irq = buses[i].irq;
+            releaseBus(buses[i]);
         }
     }
     if (added) vote(votes, added, false);
@@ -387,7 +401,7 @@ extern "C" bool opd2404_backlight_power(bool on) {
     sample.sets = levelSets;
     sample.pending = restoreNeeded ? 1u : 0u;
     handoff = sample;
-    const bool ok = !on || !restoreNeeded;
+    const bool ok = (sample.result == 0);
     IOLockUnlock(lock);
     return ok;
 }

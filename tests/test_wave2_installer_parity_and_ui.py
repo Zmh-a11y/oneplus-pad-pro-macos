@@ -123,9 +123,9 @@ class PrelinkRootsAndMacosSeedTests(unittest.TestCase):
             for rel, blob, mode, uid, gid in macos_seed.generate_seed_entries({"device_serial": "SER_BETA"})
         }
 
-        # No DisabledTags;SecureToken
+        # Include DisabledTags;SecureToken so password changes use native ShadowHash without APFS keybag writes
         user_rec = plistlib.loads(entries_a["private/var/db/dslocal/nodes/Default/users/pad.plist"][0])
-        self.assertNotIn(";DisabledTags;SecureToken", user_rec["authentication_authority"])
+        self.assertIn(";DisabledTags;SecureToken", user_rec["authentication_authority"])
 
         # SetupAssistant managed config is read-only & immutable marked
         setup_blob, setup_mode, _, _ = entries_a[macos_seed.SETUP]

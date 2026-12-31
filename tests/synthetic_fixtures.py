@@ -171,16 +171,109 @@ def make_gpu_bundle(addon):
     return switch.verify_macho_cdhash(signed, prebuilt.METAL_IDENT, special_slots=slots, bundle=True)["cdhash"]
 
 
+def make_minimal_arm64_dylib(*, include_interpose: bool = False) -> bytes:
+    """构造最小合法 64 位 ARM64e MH_DYLIB（按需包含 __DATA_CONST,__interpose 节）。"""
+    page = 0x4000
+    text_seg = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,  # LC_SEGMENT_64
+        72,
+        b"__TEXT".ljust(16, b"\0"),
+        0x0,
+        page,
+        0,
+        page,
+        5,
+        5,
+        0,
+        0,
+    )
+    extra = b""
+    ncmds = 3
+    linkedit_vm = page
+    if include_interpose:
+        interpose_sect = struct.pack(
+            "<16s16sQQIIIIIIII",
+            b"__interpose".ljust(16, b"\0"),
+            b"__DATA_CONST".ljust(16, b"\0"),
+            page,
+            0,
+            0,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        data_const_seg = struct.pack(
+            "<II16sQQQQIIII",
+            0x19,
+            72 + len(interpose_sect),
+            b"__DATA_CONST".ljust(16, b"\0"),
+            page,
+            page,
+            0,
+            0,
+            3,
+            3,
+            1,
+            0,
+        ) + interpose_sect
+        extra = data_const_seg
+        ncmds = 4
+        linkedit_vm = page * 2
+    linkedit_seg = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,
+        72,
+        b"__LINKEDIT".ljust(16, b"\0"),
+        linkedit_vm,
+        page,
+        page,
+        16,
+        1,
+        1,
+        0,
+        0,
+    )
+    sig_cmd = struct.pack("<IIII", 0x1D, 16, page, 16)
+    cmds = text_seg + extra + linkedit_seg + sig_cmd
+    hdr = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0x80000002, 6, ncmds, len(cmds), 0, 0)
+    return (hdr + cmds).ljust(page, b"\0") + b"\0" * 16
+
+
+def make_baa_compat_libs(addon) -> list[str]:
+    """生成带真实 arm64e MH_DYLIB 头与 Ad-Hoc SHA-256 CodeDirectory 的最小合成 BAA/IDS 兼容库。"""
+    from scripts import build_pad_boot_switch as switch
+    from scripts import build_pad_baa_compat as baa
+
+    hashes = []
+    for rel, ident in prebuilt.BAA_COMPAT_SPECS:
+        path = addon / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = make_minimal_arm64_dylib(include_interpose=(ident == "org.unixnu.baa-compat"))
+        path.write_bytes(raw)
+        path.chmod(0o755)
+        switch.resign_macho_adhoc(path, ident, main_binary=False)
+        hashes.append(baa.verify_dylib_and_cdhash(path, ident)["cdhash"])
+    return hashes
+
+
 def make_board_userland(root):
     from scripts import build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service
     from tests.test_osk_and_bare_tablet_seed import signed_package
 
     supplicant = make_supplicant(root / "addon")
     gpu_cdhash = make_gpu_bundle(root / "addon")
+    baa_hashes = make_baa_compat_libs(root / "addon")
     modules = (build_pad_boot_switch, build_pad_companion, build_pad_osk, build_pad_wifi_service)
     hashes = [signed_package(module, root / name)
               for name, module in zip(prebuilt.BOARD_PACKAGES, modules, strict=True)]
-    (root / "cdhashes.json").write_text(json.dumps(hashes + [supplicant, gpu_cdhash]), encoding="utf-8")
+    (root / "cdhashes.json").write_text(
+        json.dumps(hashes + [supplicant, gpu_cdhash, *baa_hashes]), encoding="utf-8"
+    )
 
 
 def pack_adt_prop(name: str, val: bytes) -> bytes:

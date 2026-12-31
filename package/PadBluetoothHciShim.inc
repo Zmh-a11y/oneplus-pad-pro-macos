@@ -56,9 +56,6 @@ struct PadBtVscShim {
     uint16_t vscOpcodes[24];
     uint32_t stdErrors;
     uint32_t lastStdError;
-    // Set by the controller's answer, not by the command: it refuses 0x2005 (0x0C) while it scans or a connection request is pending
-    // (Core Spec 7.8.4). Taken as set, the next scan kept its random address, failed with 0x12 and bluetoothd exited at a wake.
-    bool hasRandomAddress;
     uint32_t leSanitizeLogs;
     uint32_t leSanitizedCount;
     uint8_t lastScanEnable;
@@ -83,10 +80,17 @@ struct PadBtVscShim {
         scoSliceCount = 0;
         hostFrameComplete = false;
         hostFrameLen = 0;
-        hasRandomAddress = false;
+        cmdMaskPatched = false;
+        vscCount = 0;
+        vscUnique = 0;
+        memset(vscOpcodes, 0, sizeof(vscOpcodes));
+        stdErrors = 0;
+        lastStdError = 0;
+        leSanitizeLogs = 0;
         leSanitizedCount = 0;
         lastScanEnable = 0xff;
         txRingPos = 0;
+        lastRxNowMs = nowMs;
         for (auto &r : txRing) r = {};
         pad_bt_host_framer_init(&txFramer, txBuf, uint32_t(sizeof(txBuf)));
         pad_bt_chip_framer_init(&rxChipFramer, rxChipBuf, uint32_t(sizeof(rxChipBuf)));
@@ -113,11 +117,14 @@ struct PadBtVscShim {
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
         if (opcode == 0x0c03u) {
-            hasRandomAddress = false;
+            engine.hw_rand_addr_valid = 0u;
+            engine.host_rand_addr_direct_inflight = 0u;
+            engine.host_rand_addr_direct_late_valid = 0u;
+            engine.host_rand_addr_timed_out_cc = 0u;
         } else if (opcode == 0x200bu && plen == 7u) {
             // HCI_LE_Set_Scan_Parameters：设置随机地址前禁止使用 Own_Address_Type 0x01/0x03
             const uint8_t origOat = params[5];
-            if (!hasRandomAddress && !engine.hw_rand_addr_valid && (origOat == 0x01u || origOat == 0x03u)) {
+            if (!pad_bt_has_rand_addr(&engine) && (origOat == 0x01u || origOat == 0x03u)) {
                 params[5] = uint8_t(origOat & ~0x01u);
                 ++leSanitizedCount;
                 if (leSanitizeLogs < 8u) {
@@ -129,23 +136,26 @@ struct PadBtVscShim {
         } else if (opcode == 0x200cu && plen == 2u) {
             if (params[0] > 1u) params[0] = 1u;
             if (params[1] > 1u) params[1] = 1u;
+        } else if (opcode == 0x2042u && plen == 6u) {
+            if (params[0] > 1u) params[0] = 1u;
+            if (params[1] > 2u) params[1] = 2u;
         } else if (opcode == 0x2041u && plen >= 3u) {
-            if (!hasRandomAddress && !engine.hw_rand_addr_valid && (params[0] == 0x01u || params[0] == 0x03u)) {
+            if (!pad_bt_has_rand_addr(&engine) && (params[0] == 0x01u || params[0] == 0x03u)) {
                 params[0] = uint8_t(params[0] & ~0x01u);
                 ++leSanitizedCount;
             }
         } else if (opcode == 0x2006u && plen == 15u) {
-            if (!hasRandomAddress && !engine.hw_rand_addr_valid && (params[5] == 0x01u || params[5] == 0x03u)) {
+            if (!pad_bt_has_rand_addr(&engine) && (params[5] == 0x01u || params[5] == 0x03u)) {
                 params[5] = uint8_t(params[5] & ~0x01u);
                 ++leSanitizedCount;
             }
         } else if (opcode == 0x200du && plen == 25u) {
-            if (!hasRandomAddress && !engine.hw_rand_addr_valid && (params[12] == 0x01u || params[12] == 0x03u)) {
+            if (!pad_bt_has_rand_addr(&engine) && (params[12] == 0x01u || params[12] == 0x03u)) {
                 params[12] = uint8_t(params[12] & ~0x01u);
                 ++leSanitizedCount;
             }
         } else if (opcode == 0x2043u && plen >= 10u) {
-            if (!hasRandomAddress && !engine.hw_rand_addr_valid && (params[1] == 0x01u || params[1] == 0x03u)) {
+            if (!pad_bt_has_rand_addr(&engine) && (params[1] == 0x01u || params[1] == 0x03u)) {
                 params[1] = uint8_t(params[1] & ~0x01u);
                 ++leSanitizedCount;
             }
@@ -230,7 +240,7 @@ struct PadBtVscShim {
 
     // 处理来自 WCN7850 控制器的真实 H4 入站字节流（经 PadBluetoothProto 重组、改写与路由）
     size_t forwardRealRx(const uint8_t *p, size_t n, size_t (*deliver)(const uint8_t *, size_t), uint32_t nowMs = 0u) {
-        lastRxNowMs = nowMs;
+        if ((uint32_t)(nowMs - lastRxNowMs) < 0x80000000u) lastRxNowMs = nowMs;
         drainRx(deliver);
         size_t totalAccepted = 0;
         while (totalAccepted < n) {
@@ -296,12 +306,17 @@ struct PadBtVscShim {
     }
 
     bool tick(uint32_t nowMs) {
+        if ((uint32_t)(nowMs - lastRxNowMs) >= 0x80000000u) nowMs = lastRxNowMs;
         pad_bt_engine_tick(&engine, nowMs, emitToRxCb, this);
         return pad_bt_ibs_tick(&ibs, nullptr, nullptr, nowMs);
     }
 
     bool needsTick() const {
         return pad_bt_engine_needs_tick(&engine) || txDeferred;
+    }
+
+    bool hasPendingWork() const {
+        return pad_bt_has_pending_work(&engine);
     }
 
     bool hasPartialFrame() const {

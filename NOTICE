@@ -149,13 +149,21 @@ olivezane/UniXNU-caihong (BSD-2-Clause-Patent, with per-file SPDX tags)
   transport, IRIS33 video decoder hardening, Mesa A750 IR3 quirks, NativeMetal
   HDR/OpenGL/IOSurface sync, offline RTC offset, battery gauge estimation,
   and UEFI GIC unhandled-interrupt masking.
+  Additional sync from commits:
+  - 27e624b: stock-aligned high/emergency battery temperature shutdown guard
+    (package/PadBatteryHeat.h, package/PadPmicGlink.cpp).
+  - 05864e7: panel minimum visible backlight floor preserving prior awake
+    level across pre-sleep zero requests (package/PadBacklight.cpp).
 
-GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
-  https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release
-  Commit b89d078:
-  Reference architecture for four-way display rotation with HiDPI mode
-  retention, out-of-bounds window recovery, and the three-mode Liquid Glass
-  multitouch virtual keyboard (docked, floating mini, and portrait full-width).
+yigui-ly/UniXNU-caihong (BSD-2-Clause-Patent)
+  https://github.com/yigui-ly/UniXNU-caihong
+  Commit a4cc7ebedefb84b8c198710064d1b755073df534:
+  WCN7850 160 MHz high-throughput stability design: restored upstream Linux
+  RXDMA ring sizes (4096/2048), 16 MiB Wi-Fi buffer pool, removal of forced
+  MHI RDDM trigger on WMI timeout (scripts/build_pad_ath12k.py), DMA arena
+  atomic spinlock guard (scripts/compose_pad_wifi.py), and MHI_EE_RDDM=3
+  detection, SRNG log-spam filtering, expanded event ring, and throttled MSI
+  recovery debounce (package/PadWifiRuntime.cpp).
 
 Axiang-dev/UniXNU-caihong (BSD-2-Clause-Patent)
   https://github.com/Axiang-dev/UniXNU-caihong
@@ -169,6 +177,10 @@ GuangYiDing/OPPO-Pad-Mini-macOS-Release (BSD-2-Clause-Patent)
   0x043D) protocol translation, Apple 17-point audio volume curve, and UFS
   post-sleep SMMU coherence verification.
   Additional sync from commits:
+  - b89d078: reference architecture for four-way display rotation with HiDPI
+    mode retention, out-of-bounds window recovery, and the three-mode Liquid
+    Glass multitouch virtual keyboard (docked, floating mini, and portrait
+    full-width).
   - 2e9f51f297f4827fb3033c44af6e26f6836e9218 (#282, APSL-2.0): read-only
     EVFILT_WORKLOOP discover-only owner probe handling without tentative owner
     assignment (patches/xnu/upstream-kqueue-wl-discover-only.patch).

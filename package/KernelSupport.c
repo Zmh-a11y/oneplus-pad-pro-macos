@@ -18,8 +18,7 @@
 extern char PE_builtin_boot_args[];
 char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
-    "validation_disables=0x31c40 timebase-user=1"
-    " awdl=1";
+    "validation_disables=0x31c40 timebase-user=1";
 #if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/kalloc.h>
@@ -106,8 +105,11 @@ extern unsigned opd2404_thermal_report(char *, size_t) __attribute__((weak_impor
 extern int opd2404_thermal_get_pressure_level(void) __attribute__((weak_import));
 extern volatile int opd2404_lpm_mode __attribute__((weak_import));
 extern volatile int opd2404_cpu_lpm_max_mhz __attribute__((weak_import));
+extern volatile int opd2404_perf_profile __attribute__((weak_import));
 extern int opd2404_pogo_get_mac_mods(void) __attribute__((weak_import));
 extern int opd2404_pogo_set_mac_mods(int) __attribute__((weak_import));
+extern int opd2404_pogo_get_palm_ms(void) __attribute__((weak_import));
+extern int opd2404_pogo_set_palm_ms(int) __attribute__((weak_import));
 extern unsigned opd2404_power_button_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_keepawake_get(void) __attribute__((weak_import));
 extern void opd2404_keepawake_set(int) __attribute__((weak_import));
@@ -126,6 +128,10 @@ extern int opd2404_backlight_set_level(uint32_t) __attribute__((weak_import));
 extern unsigned opd2404_touch_report(char *, size_t, bool) __attribute__((weak_import));
 extern int opd2404_touch_get_rotation(void) __attribute__((weak_import));
 extern int opd2404_touch_set_rotation(int) __attribute__((weak_import));
+extern int opd2404_touch_get_mode(void) __attribute__((weak_import));
+extern int opd2404_touch_set_mode(int) __attribute__((weak_import));
+extern int opd2404_touch_get_wake(void) __attribute__((weak_import));
+extern int opd2404_touch_set_wake(int) __attribute__((weak_import));
 extern unsigned opd2404_pogo_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_display_power_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_cover_wireless_cmd(const uint8_t *, size_t) __attribute__((weak_import));
@@ -264,6 +270,28 @@ pad_pogo_mac_mods SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_mac_mods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_pogo_mac_mods, "I", "OPD2404 magnetic keyboard Mac modifier remap (1=Cmd beside Space/Opt outside, 0=raw)");
+
+static int
+pad_pogo_palm_ms SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_pogo_get_palm_ms || !opd2404_pogo_set_palm_ms) {
+        return ENODEV;
+    }
+    int value = opd2404_pogo_get_palm_ms();
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (value < 0 || value > 1000) {
+        return EINVAL;
+    }
+    return opd2404_pogo_set_palm_ms(value);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pogo_palm_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pogo_palm_ms, "I", "OPD2404 Pogo typing palm rejection window in ms (0=off, max 1000, root only)");
 
 static int
 pad_wifi_ps SYSCTL_HANDLER_ARGS
@@ -558,6 +586,50 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_touch_rotation, CTLTYPE_INT | CTLFLAG_RW | CT
     NULL, 0, pad_touch_rotation, "I", "OPD2404 touch/pen coordinate rotation in degrees (0/90/180/270)");
 
 static int
+pad_touch_mode SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_touch_get_mode || !opd2404_touch_set_mode) {
+        return ENODEV;
+    }
+    int mode = opd2404_touch_get_mode();
+    int error = sysctl_handle_int(oidp, &mode, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (mode != 0 && mode != 1) {
+        return EINVAL;
+    }
+    return opd2404_touch_set_mode(mode);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_touch_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_touch_mode, "I", "OPD2404 touch input mode (0=direct touch, 1=virtual trackpad, root only)");
+
+static int
+pad_touch_wake SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_touch_get_wake || !opd2404_touch_set_wake) {
+        return ENODEV;
+    }
+    int enabled = opd2404_touch_get_wake();
+    int error = sysctl_handle_int(oidp, &enabled, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (enabled != 0 && enabled != 1) {
+        return EINVAL;
+    }
+    return opd2404_touch_set_wake(enabled);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_touch_wake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_touch_wake, "I", "OPD2404 touchscreen wake on sleep (1=enabled, 0=disabled, root only)");
+
+static int
 pad_haptics_status SYSCTL_HANDLER_ARGS
 {
     char text[768];
@@ -846,6 +918,21 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpu_lpm_max_mhz, CTLTYPE_INT | CTLFLAG_RW | C
     NULL, 0, pad_cpu_lpm_max_mhz, "I", "OPD2404 LPM Big/Prime CPU frequency ceiling in MHz (0=off, 800..3300, root only)");
 
 static int
+pad_perf_profile SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_perf_profile) return ENODEV;
+    int val = __atomic_load_n(&opd2404_perf_profile, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&opd2404_perf_profile, val, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_perf_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_perf_profile, "I", "OPD2404 power profile (0=eco, 1=balanced, 2=performance, root only)");
+
+static int
 pad_buttons_status SYSCTL_HANDLER_ARGS
 {
     char text[768];
@@ -963,7 +1050,10 @@ pad_ufs_stats SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_ufs_report) return ENODEV;
     char buf[1280];
+    buf[0] = '\0';
     unsigned len = opd2404_ufs_report(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
     return SYSCTL_OUT(req, buf, len + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -988,7 +1078,10 @@ pad_ufs_wb SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_ufs_wb_report) return ENODEV;
     char buf[768];
+    buf[0] = '\0';
     unsigned len = opd2404_ufs_wb_report(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
     return SYSCTL_OUT(req, buf, len + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_wb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -999,7 +1092,10 @@ pad_ufs_mcq SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_ufs_mcq_report) return ENODEV;
     char buf[1024];
+    buf[0] = '\0';
     unsigned len = opd2404_ufs_mcq_report(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
     return SYSCTL_OUT(req, buf, len + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_mcq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1010,7 +1106,10 @@ pad_ufs_ice SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_ufs_ice_report) return ENODEV;
     char buf[1024];
+    buf[0] = '\0';
     unsigned len = opd2404_ufs_ice_report(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
     return SYSCTL_OUT(req, buf, len + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_ice, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1036,7 +1135,10 @@ pad_ufs_reset SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_ufs_reset_report) return ENODEV;
     char buf[1280];
+    buf[0] = '\0';
     unsigned len = opd2404_ufs_reset_report(buf, sizeof(buf));
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    buf[len] = '\0';
     return SYSCTL_OUT(req, buf, len + 1);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_reset, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -1159,7 +1261,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_backlight_status, CTLTYPE_STRING | CTLFLAG_RD
 static int
 pad_cpufreq_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
+    char text[2048];
     if (!opd2404_cpufreq_report || !opd2404_cpufreq_report(text, sizeof(text))) {
         strlcpy(text, "pending\n", sizeof(text));
     }
@@ -1406,7 +1508,7 @@ pad_psci_status SYSCTL_HANDLER_ARGS
     char text[768];
     const uint32_t ver = (uint32_t)pad_psci_smc2(0x84000000ULL, 0);
     const int32_t f_suspend = (int32_t)pad_psci_smc2(0x8400000AULL, 0xC4000001ULL);
-    const int32_t f_setmode = (int32_t)pad_psci_smc2(0x8400000AULL, 0x8400000EULL);
+    const int32_t f_setmode = (int32_t)pad_psci_smc2(0x8400000AULL, 0x8400000FULL);
     const int32_t f_res = (int32_t)pad_psci_smc2(0x8400000AULL, 0xC4000010ULL);
     const int32_t f_cnt = (int32_t)pad_psci_smc2(0x8400000AULL, 0xC4000011ULL);
     const int32_t f_syssusp = (int32_t)pad_psci_smc2(0x8400000AULL, 0xC400000EULL);
@@ -1498,18 +1600,25 @@ extern uint32_t opd2404_vblank_stats[6] __attribute__((weak_import));
 extern uint64_t opd2404_present_us[2] __attribute__((weak_import));
 extern uint32_t opd2404_direct_latches __attribute__((weak_import));
 
+/* native_conn_tg_count is provided by upstream UniXNU arm64-connectivity-tg-isolation.patch (edge-series). */
+extern uint64_t native_conn_tg_count __attribute__((weak_import));
+
 static int
 pad_sched_status SYSCTL_HANDLER_ARGS
 {
     char text[768];
-    const uint64_t total = &opd2404_clutch_ageout_stats ? __atomic_load_n(&opd2404_clutch_ageout_stats[0], __ATOMIC_RELAXED) : 0;
-    const uint64_t rescued = &opd2404_clutch_ageout_stats ? __atomic_load_n(&opd2404_clutch_ageout_stats[1], __ATOMIC_RELAXED) : 0;
-    const uint64_t nonzero = &opd2404_clutch_ageout_stats ? __atomic_load_n(&opd2404_clutch_ageout_stats[2], __ATOMIC_RELAXED) : 0;
-    const uint64_t conn_cnt = &opd2404_conn_tg_count ? __atomic_load_n(&opd2404_conn_tg_count, __ATOMIC_RELAXED) : 0;
-    const char *names = (&opd2404_conn_tg_names && opd2404_conn_tg_names[0]) ? opd2404_conn_tg_names : "none";
+    const uint64_t ageout_total = __atomic_load_n(&opd2404_clutch_ageout_stats[0], __ATOMIC_RELAXED);
+    const uint64_t rescued = __atomic_load_n(&opd2404_clutch_ageout_stats[1], __ATOMIC_RELAXED);
+    const uint64_t nonzero = __atomic_load_n(&opd2404_clutch_ageout_stats[2], __ATOMIC_RELAXED);
+    const uint64_t conn_cnt = &native_conn_tg_count
+        ? __atomic_load_n(&native_conn_tg_count, __ATOMIC_RELAXED)
+        : __atomic_load_n(&opd2404_conn_tg_count, __ATOMIC_RELAXED);
+    const char *names = (&native_conn_tg_count && conn_cnt)
+        ? "upstream-isolated"
+        : (opd2404_conn_tg_names[0] ? opd2404_conn_tg_names : "none");
     snprintf(text, sizeof(text),
         "clutch_ageout: total=%llu zero_blocked_rescued=%llu nonzero=%llu | conn_tg: count=%llu daemons=%s\n",
-        (unsigned long long)total, (unsigned long long)rescued, (unsigned long long)nonzero,
+        (unsigned long long)ageout_total, (unsigned long long)rescued, (unsigned long long)nonzero,
         (unsigned long long)conn_cnt, names);
     return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
@@ -1922,10 +2031,10 @@ pad_dpu_mdp_khz_sysctl SYSCTL_HANDLER_ARGS
     if (error || !req->newptr) return error;
     if (proc_suser(current_proc()) != 0) return EPERM;
     if (val < 0 || val > 600000) return EINVAL;
-    __atomic_store_n(&opd2404_dpu_mdp_override_khz, val, __ATOMIC_RELEASE);
     if (val > 0 && opd2404_dpu_set_mdp_khz) {
         if (!opd2404_dpu_set_mdp_khz((uint32_t)val)) return EIO;
     }
+    __atomic_store_n(&opd2404_dpu_mdp_override_khz, val, __ATOMIC_RELEASE);
     return 0;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_mdp_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -2431,13 +2540,22 @@ static char pad_loginwindow_exit[160];
 static char pad_authd_exit[160];
 static char pad_securityagent_exit[160];
 static char pad_user_account_updater_exit[160];
-static bool pad_desktop_processes_ready;
+// Bits 63:1 count desktop exits. Bit 0 is readiness for that generation.
+static uint64_t pad_desktop_state;
 
 bool opd2404_desktop_processes_running(void);
 bool
 opd2404_desktop_processes_running(void)
 {
-    return __atomic_load_n(&pad_desktop_processes_ready, __ATOMIC_ACQUIRE);
+    return (__atomic_load_n(&pad_desktop_state, __ATOMIC_ACQUIRE) & 1ULL) != 0;
+}
+
+static bool
+pad_is_desktop_session_proc(const char *name)
+{
+    return !strcmp(name, "WindowServer") || !strcmp(name, "loginwindow") ||
+           !strcmp(name, "Finder") || !strcmp(name, "Dock") ||
+           !strcmp(name, "Setup Assistant");
 }
 
 void opd2404_note_desktop_exit(const char *, int, int, unsigned, uint64_t);
@@ -2446,22 +2564,32 @@ opd2404_note_desktop_exit(const char *name, int pid, int status, unsigned reason
 {
     if (!name)
         return;
-    if (!strcmp(name, "WindowServer") || !strcmp(name, "loginwindow"))
-        __atomic_store_n(&pad_desktop_processes_ready, false, __ATOMIC_RELEASE);
+    if (pad_is_desktop_session_proc(name)) {
+        uint64_t state = __atomic_load_n(&pad_desktop_state, __ATOMIC_RELAXED);
+        uint64_t next;
+        do {
+            next = (state + 2ULL) & ~1ULL;
+        } while (!__atomic_compare_exchange_n(&pad_desktop_state, &state, next, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    }
     if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE))
         return;
-    char *line = pad_loginwindow_exit;
+    char *line = NULL;
     if (!strcmp(name, "WindowServer"))
         line = pad_windowserver_exit;
+    else if (!strcmp(name, "loginwindow"))
+        line = pad_loginwindow_exit;
     else if (!strcmp(name, "authd"))
         line = pad_authd_exit;
     else if (!strcmp(name, "SecurityAgent"))
         line = pad_securityagent_exit;
     else if (!strcmp(name, "UserAccountUpdat"))
         line = pad_user_account_updater_exit;
-    snprintf(line, sizeof(pad_windowserver_exit),
-        "OPD2404 desktop exit: %s pid=%d status=%#x reason=%u:%llu",
-        name, pid, (unsigned)status, reason_namespace, (unsigned long long)reason);
+    if (line) {
+        snprintf(line, sizeof(pad_windowserver_exit),
+            "OPD2404 desktop exit: %s pid=%d status=%#x reason=%u:%llu",
+            name, pid, (unsigned)status, reason_namespace, (unsigned long long)reason);
+    }
     __atomic_store_n(&pad_display_wait_lock, 0, __ATOMIC_RELEASE);
 }
 
@@ -2532,6 +2660,8 @@ struct pad_display_wait_snapshot {
 static int
 padSampleDisplayProcess(proc_t proc, void *arg)
 {
+    if (proc_exiting(proc))
+        return PROC_RETURNED;
     struct pad_display_wait_snapshot *snapshot = arg;
     const char *name = proc_best_name(proc);
     const int pid = proc_pid(proc);
@@ -2561,6 +2691,8 @@ padSampleDisplayProcess(proc_t proc, void *arg)
 static int
 padCountDisplayProcessFast(proc_t proc, void *arg)
 {
+    if (proc_exiting(proc))
+        return PROC_RETURNED;
     struct pad_display_wait_snapshot *snapshot = arg;
     const char *name = proc_best_name(proc);
     const int pid = proc_pid(proc);
@@ -2580,19 +2712,21 @@ padCountDisplayProcessFast(proc_t proc, void *arg)
     return PROC_RETURNED;
 }
 
-void opd2404_refresh_desktop_session(void);
-void
-opd2404_refresh_desktop_session(void)
+static void
+pad_scan_desktop_session(int (*visit)(proc_t, void *), bool primary)
 {
-    struct pad_display_wait_snapshot snapshot = {0};
-    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, padCountDisplayProcessFast, &snapshot, NULL, NULL);
+    uint64_t state = __atomic_load_n(&pad_desktop_state, __ATOMIC_ACQUIRE);
+    struct pad_display_wait_snapshot snapshot = {.primary = primary};
+    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, visit, &snapshot, NULL, NULL);
     const bool ready = snapshot.windowserver && snapshot.loginwindow &&
         ((snapshot.finder && snapshot.dock) || snapshot.setup);
-    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
+    const uint64_t next = (state & ~1ULL) | (ready ? 1ULL : 0ULL);
+    // Never retry a stale scan against a newer exit generation.
+    if (!__atomic_compare_exchange_n(&pad_desktop_state, &state, next, false,
+            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
-    }
-    __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE))
+        return;
     snprintf(pad_desktop_session, sizeof(pad_desktop_session),
         "OPD2404 session: WindowServer=%d loginwindow=%d Finder=%d Dock=%d SetupAssistant=%d UserAccountUpdater=%d",
         snapshot.windowserver, snapshot.loginwindow, snapshot.finder, snapshot.dock, snapshot.setup,
@@ -2600,24 +2734,18 @@ opd2404_refresh_desktop_session(void)
     __atomic_store_n(&pad_display_wait_lock, 0, __ATOMIC_RELEASE);
 }
 
+void opd2404_refresh_desktop_session(void);
+void
+opd2404_refresh_desktop_session(void)
+{
+    pad_scan_desktop_session(padCountDisplayProcessFast, false);
+}
+
 void opd2404_display_wait_snapshot(bool primary);
 void
 opd2404_display_wait_snapshot(bool primary)
 {
-    struct pad_display_wait_snapshot snapshot = {.primary = primary};
-    proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, padSampleDisplayProcess, &snapshot, NULL, NULL);
-    const bool ready = snapshot.windowserver && snapshot.loginwindow &&
-        ((snapshot.finder && snapshot.dock) || snapshot.setup);
-    if (__atomic_exchange_n(&pad_display_wait_lock, 1, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
-        return;
-    }
-    __atomic_store_n(&pad_desktop_processes_ready, ready, __ATOMIC_RELEASE);
-    snprintf(pad_desktop_session, sizeof(pad_desktop_session),
-        "OPD2404 session: WindowServer=%d loginwindow=%d Finder=%d Dock=%d SetupAssistant=%d UserAccountUpdater=%d",
-        snapshot.windowserver, snapshot.loginwindow, snapshot.finder, snapshot.dock, snapshot.setup,
-        snapshot.user_account_updater);
-    __atomic_store_n(&pad_display_wait_lock, 0, __ATOMIC_RELEASE);
+    pad_scan_desktop_session(padSampleDisplayProcess, primary);
 }
 
 // Keep the last delivered exception for PID 1 while the Boot trace is enabled.

@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+OPD2404: Controlled owner BAA fallback compatibility dylib injection.
+
+Injects /usr/lib/libunixnu_baa_compat.dylib strictly into allowlisted signed
+Apple AuthKit/APNs/Store daemons under /System/Library/ or /usr/libexec/
+(akd, FeatureAccessAgent, apsd, amsaccountsd, appstored, accountsd,
+appleaccountd) when baa-compat=1 (default; baa-compat=0 disables).
+
+- Rejects paths containing "/.." and skips injection on external DYLD_*
+  variables. Each successful argument build can authorize one policy check.
+- Grants __mac_syscall('AMFI', 90) policy bits (0xbf) ONLY when
+  csblob_get_platform_binary(blob) is true, csblob_get_identity(blob) starts
+  with "com.apple.", and the PID was authorized by kern_exec.c.
+- Leaves native adid Anisette and opd2404-music-bridge-inject.patch untouched.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-31 15:16:36.720854801 +0800
++++ b/bsd/kern/kern_exec.c	2026-12-31 15:16:36.721278003 +0800
+@@ -7316,6 +7316,92 @@
+ 	}
+ #endif
+ 
++#if XNU_TARGET_OS_OSX
++	/*
++	 * Controlled owner BAA fallback compatibility dylib injection for
++	 * allowlisted Apple AuthKit/APNs/Store daemons (baa-compat=1 default;
++	 * baa-compat=0 disables). External DYLD_* variables suppress injection
++	 * and prevent AMFI insertion policy exemption.
++	 */
++	extern void opd2404_baa_compat_set_pid(int pid, bool allow);
++	const proc_t cur_proc = vfs_context_proc(imgp->ip_vfs_context);
++	const int cur_pid = (cur_proc != PROC_NULL) ? proc_pid(cur_proc) : 0;
++	bool baa_compat_pending = false;
++	{
++		static const char kBaaArg[] __attribute__((section("__DATA_CONST,__const"))) = "baa-compat";
++		static const char kBaaInsert[] __attribute__((section("__DATA_CONST,__const"))) =
++		    "DYLD_INSERT_LIBRARIES=/usr/lib/libunixnu_baa_compat.dylib";
++		static const char *const kBaaNames[] = {
++		    "akd",
++		    "FeatureAccessAgent",
++		    "apsd",
++		    "amsaccountsd",
++		    "appstored",
++		    "accountsd",
++		    "appleaccountd",
++		};
++		static int baa_compat_enabled = -1;
++		const char *exec_path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		if (cur_pid > 0) {
++			opd2404_baa_compat_set_pid(cur_pid, false);
++		}
++		if (cur_pid > 0 &&
++		    (strncmp(exec_path, "/System/Library/", 16) == 0 ||
++		    strncmp(exec_path, "/usr/libexec/", 13) == 0) &&
++		    strnstr(exec_path, "/..", strlen(exec_path)) == NULL) {
++			const char *slash = strrchr(exec_path, '/');
++			const char *base_name = slash != NULL ? slash + 1 : exec_path;
++			bool matched = false;
++			for (size_t i = 0; i < sizeof(kBaaNames) / sizeof(kBaaNames[0]); ++i) {
++				if (strcmp(base_name, kBaaNames[i]) == 0) {
++					matched = true;
++					break;
++				}
++			}
++			if (matched) {
++				int enabled = __atomic_load_n(&baa_compat_enabled, __ATOMIC_RELAXED);
++				if (enabled < 0) {
++					int v = 1;
++					PE_parse_boot_argn(kBaaArg, &v, sizeof(v));
++					enabled = (v != 0) ? 1 : 0;
++					__atomic_store_n(&baa_compat_enabled, enabled, __ATOMIC_RELAXED);
++				}
++				if (enabled != 0) {
++					const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
++					bool has_external_dyld = false;
++					for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++						size_t slen = strlen(cur);
++						if (strncmp(cur, "DYLD_", 5) == 0) {
++							has_external_dyld = true;
++							break;
++						}
++						cur += slen + 1;
++					}
++					vnode_t dvp = NULLVP;
++					if (!has_external_dyld &&
++					    vnode_lookup(kBaaInsert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
++						bool is_reg = vnode_isreg(dvp);
++						vnode_put(dvp);
++						if (is_reg) {
++							error = exec_add_user_string(imgp, CAST_USER_ADDR_T(kBaaInsert), UIO_SYSSPACE, TRUE);
++							if (error) {
++								goto bad;
++							}
++							if (imgp->ip_argspace < new_ptr_size) {
++								error = E2BIG;
++								goto bad;
++							}
++							imgp->ip_argspace -= new_ptr_size;
++							imgp->ip_envc++;
++							baa_compat_pending = true;
++						}
++					}
++				}
++			}
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+@@ -7337,6 +7423,13 @@
+ 	/* Note where the envv ends and applev begins. */
+ 	imgp->ip_endenvv = imgp->ip_strendp;
+ 
++#if XNU_TARGET_OS_OSX
++	/* The envv terminator and alignment checks can no longer fail. */
++	if (baa_compat_pending && error == 0) {
++		opd2404_baa_compat_set_pid(cur_pid, true);
++	}
++#endif
++
+ 	/*
+ 	 * From now on, we are no longer charging argument
+ 	 * space to ip_argspace.
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c	2026-12-31 15:16:36.721656313 +0800
++++ b/security/mac_base.c	2026-12-31 15:16:36.721743259 +0800
+@@ -154,6 +154,56 @@
+ 	}
+ 	return false;
+ }
++
++static int opd2404_baa_compat_pids[64];
++static unsigned opd2404_baa_compat_next;
++void opd2404_baa_compat_set_pid(int pid, bool allow);
++
++/* Claim and clear together so no second caller can use the same slot. */
++static bool
++opd2404_baa_compat_consume_pid(int pid)
++{
++	if (pid <= 0) {
++		return false;
++	}
++	for (unsigned i = 0; i < 64; ++i) {
++		if (__atomic_load_n(&opd2404_baa_compat_pids[i], __ATOMIC_ACQUIRE) != pid) {
++			continue;
++		}
++		int expected = pid;
++		if (__atomic_compare_exchange_n(&opd2404_baa_compat_pids[i], &expected, 0,
++		    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++void
++opd2404_baa_compat_set_pid(int pid, bool allow)
++{
++	if (pid <= 0) {
++		return;
++	}
++	if (!allow) {
++		(void)opd2404_baa_compat_consume_pid(pid);
++		return;
++	}
++	for (unsigned i = 0; i < 64; ++i) {
++		if (__atomic_load_n(&opd2404_baa_compat_pids[i], __ATOMIC_ACQUIRE) == pid) {
++			return;
++		}
++	}
++	for (unsigned i = 0; i < 64; ++i) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(&opd2404_baa_compat_pids[i], &expected, pid,
++		    false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++			return;
++		}
++	}
++	unsigned slot = __atomic_fetch_add(&opd2404_baa_compat_next, 1u, __ATOMIC_RELAXED) & 63u;
++	__atomic_store_n(&opd2404_baa_compat_pids[slot], pid, __ATOMIC_RELEASE);
++}
+ #endif
+ #include <sys/codesign.h>
+ #include <pexpert/pexpert.h>
+@@ -1788,6 +1838,39 @@
+ 			}
+ 		}
+ 	}
++#if XNU_TARGET_OS_OSX
++	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
++		static const char kBaaArg[] __attribute__((section("__DATA_CONST,__const"))) = "baa-compat";
++		static const char kBaaIdPrefix[] __attribute__((section("__DATA_CONST,__const"))) = "com.apple.";
++		static int baa_amfi_enabled = -1;
++		struct cs_blob *blob = csproc_get_blob(p);
++		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
++		if (blob != NULL && csblob_get_platform_binary(blob) &&
++		    csid != NULL && strncmp(csid, kBaaIdPrefix, 10) == 0 &&
++		    opd2404_baa_compat_consume_pid(proc_pid(p))) {
++			int enabled = __atomic_load_n(&baa_amfi_enabled, __ATOMIC_RELAXED);
++			if (enabled < 0) {
++				int v = 1;
++				PE_parse_boot_argn(kBaaArg, &v, sizeof(v));
++				enabled = (v != 0) ? 1 : 0;
++				__atomic_store_n(&baa_amfi_enabled, enabled, __ATOMIC_RELAXED);
++			}
++			if (enabled != 0) {
++				struct {
++					uint64_t in_flags;
++					user_addr_t out_ptr;
++				} req = {0};
++				uint64_t flags = 0;
++				if (copyin(uap->arg, &req, sizeof(req)) == 0 &&
++				    req.out_ptr != USER_ADDR_NULL &&
++				    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
++					flags |= 0xbfULL;
++					(void)copyout(&flags, req.out_ptr, sizeof(flags));
++				}
++			}
++		}
++	}
++#endif
+ 	return error;
+ }
+ 

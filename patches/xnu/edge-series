@@ -6,6 +6,7 @@ opd2404-edge-scheduler.patch
 opd2404-bindfs-mount-label.patch
 opd2404-assets-staging-reclaim.patch
 opd2404-strip-dev-ubsan.patch
+opd2404-strip-dev-hygiene.patch
 opd2404-armv9-specres-and-pmuv3.patch
 opd2404-cpu-deep-idle.patch
 opd2404-platform-sleep.patch

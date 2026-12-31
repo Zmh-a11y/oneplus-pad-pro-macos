@@ -78,11 +78,15 @@ class Wave3UxDocsCompanionTests(unittest.TestCase):
             "重装 / 升级维护指引",
             "当前已安装版本",
             "操作步骤：",
-            "/private/var/ngpu/bin/pad-companion",
+            "启用本控制面板的辅助功能权限",
             "PadCompanion",
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         ):
             self.assertIn(token, src)
+        # 用户可见弹窗与面板文案不得外露底层路径或内部命令
+        self.assertNotIn("/private/var/ngpu/bin/pad-companion", src)
+        self.assertNotIn("sudo sysctl -w", src)
+        self.assertNotIn("EFI/PREV", src)
 
     def test_bilingual_install_and_audience_layering(self):
         install_zh = (ROOT / "docs/INSTALL.md").read_text(encoding="utf-8")

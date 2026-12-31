@@ -297,11 +297,27 @@ class ReleaseTests(TempCase):
             self.put("boot/" + name + ".vroot")
         for tool in ("mkapfs", "apfsck", "lzfse"):
             self.put("host/" + tool, mode=0o755)
-        from tests.synthetic_fixtures import make_gpu_bundle
-        cd_list = ["ab" * 20, make_gpu_bundle(self.root / "addon")]
+        from tests.synthetic_fixtures import make_baa_compat_libs, make_gpu_bundle
+        cd_list = ["ab" * 20, make_gpu_bundle(self.root / "addon"), *make_baa_compat_libs(self.root / "addon")]
         for module, folder in ((switch, "boot-switch"), (companion, "pad-companion"),
                                (osk, "pad-osk"), (wifi_svc, "wifi-service")):
             cd_list.append(signed_package(module, self.root / folder))
+        import hashlib as _hl, io as _io, zipfile as _zf
+        comp_dir = self.root / "pad-companion"
+        upd_buf = _io.BytesIO()
+        upd_buf.write(b"#!/usr/bin/env python3\n")
+        with _zf.ZipFile(upd_buf, "w", compression=_zf.ZIP_DEFLATED) as zf:
+            zf.writestr("__main__.py", b"print('ok')\n")
+            zf.writestr("VERSION", b"1.2.3\n")
+        upd_bytes = upd_buf.getvalue()
+        upd_path = comp_dir / "bin/pad-update"
+        upd_path.parent.mkdir(parents=True, exist_ok=True)
+        upd_path.write_bytes(upd_bytes)
+        upd_path.chmod(0o755)
+        comp_report = json.loads((comp_dir / "report.json").read_text(encoding="utf-8"))
+        comp_report["project_version"] = "1.2.3"
+        comp_report["files"]["bin/pad-update"] = _hl.sha256(upd_bytes).hexdigest()
+        (comp_dir / "report.json").write_text(json.dumps(comp_report), encoding="utf-8")
         img = self.root / "installer.img"
         image.build_installer_img(self.put("Image"), img, extra_bin=installer_tools(self.root), gzip_overlay=True, version="1.2.3")
         self.output = self.root / "release"
@@ -386,6 +402,47 @@ class ReleaseTests(TempCase):
             release.build_release(**dict(self.args, output=self.root / "bad-ver", installer_img=stale_img))
         with self.assertRaisesRegex(prebuilt.ComplianceError, "wifi-service"):
             release.build_release(**dict(self.args, output=self.root / "no-wifi-svc", wifi_service=None))
+        # BAA/IDS 兼容动态库强制门禁：缺任一 dylib 或缺 CDHash 必须被拦截
+        baa_file = self.root / "addon" / prebuilt.BAA_COMPAT_LIBS[0]
+        baa_backup = baa_file.read_bytes()
+        baa_file.unlink()
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "libunixnu_baa_compat.dylib"):
+            release.build_release(**dict(self.args, output=self.root / "no-baa-dylib"))
+        baa_file.write_bytes(baa_backup)
+        baa_file.chmod(0o755)
+        cd_path = self.root / "cdhashes.json"
+        orig_cds = cd_path.read_text(encoding="utf-8")
+        from scripts import build_pad_baa_compat as baa_mod
+        baa_hash = baa_mod.verify_dylib_and_cdhash(baa_file, "org.unixnu.baa-compat")["cdhash"]
+        filtered_cds = [h for h in json.loads(orig_cds) if h.lower() != baa_hash.lower()]
+        cd_path.write_text(json.dumps(filtered_cds), encoding="utf-8")
+        with self.assertRaisesRegex(prebuilt.ComplianceError, "CDHash"):
+            release.build_release(**dict(self.args, output=self.root / "no-baa-cdhash"))
+        cd_path.write_text(orig_cds, encoding="utf-8")
+        # 显式传入 --baa-compat 目录应通过（即使原 addon 不含或旧版缺 CDHash）
+        baa_pkg = self.root / "baa-compat-pkg"
+        (baa_pkg / "lib").mkdir(parents=True)
+        baa_metas = {}
+        for rel, ident in prebuilt.BAA_COMPAT_SPECS:
+            src_lib = self.root / "addon" / rel
+            dst_lib = baa_pkg / rel
+            shutil.copyfile(src_lib, dst_lib)
+            dst_lib.chmod(0o755)
+            baa_metas[rel] = baa_mod.verify_dylib_and_cdhash(dst_lib, ident)
+        p_rel, s_rel = prebuilt.BAA_COMPAT_LIBS
+        (baa_pkg / "report.json").write_text(json.dumps({
+            "built": True,
+            "cdhash": baa_metas[p_rel]["cdhash"],
+            "sha256": baa_metas[p_rel]["sha256"],
+            "extra_cdhashes": [baa_metas[s_rel]["cdhash"]],
+            "files": {rel: m["sha256"] for rel, m in baa_metas.items()},
+        }), encoding="utf-8")
+        baa_file.unlink()
+        cd_path.write_text(json.dumps(filtered_cds), encoding="utf-8")
+        release.build_release(**dict(self.args, output=self.root / "with-baa-pkg", baa_compat=baa_pkg))
+        baa_file.write_bytes(baa_backup)
+        baa_file.chmod(0o755)
+        cd_path.write_text(orig_cds, encoding="utf-8")
         self.put("release/test.dmg")
         with self.assertRaises(prebuilt.ComplianceError):
             release.verify_release(self.output)
@@ -449,7 +506,14 @@ class ReleaseTests(TempCase):
                 patch.object(release, "_publish") as publish:
             with self.assertRaises(prebuilt.ComplianceError):
                 release.build_release(**self.args, publish=True)
-            audit.assert_called_once_with(self.output, audit=True)
+            audit.assert_called_once()
+            staged_dir = audit.call_args.args[0]
+            self.assertNotEqual(staged_dir, self.output)
+            self.assertEqual(
+                audit.call_args.kwargs,
+                dict(audit=True, public_keys=None, require_signature=False, require_all_packages=True),
+            )
+            self.assertFalse(self.output.exists())
             publish.assert_not_called()
 
     def test_structured_adt_property_offset_and_residue_audit(self):

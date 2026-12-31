@@ -127,7 +127,7 @@ class OptionalUserlandE2ETests(unittest.TestCase):
                 check=True,
             )
 
-            env = dict(os.environ, MOCK_TORCH_STATE=str(state))
+            env = dict(os.environ, MOCK_TORCH_STATE=str(state), OPD2404_TORCH_STATE_DIR=str(work))
 
             # 1. 基础 on / status / toggle / off
             subprocess.run([str(exe), "on", "75"], env=env, check=True, stdout=subprocess.PIPE)
@@ -201,10 +201,11 @@ class OptionalUserlandE2ETests(unittest.TestCase):
             (old_app / "PadCompanion").write_bytes(b"legacy")
             (addon_src / companion.PLIST).parent.mkdir(parents=True)
             (addon_src / companion.PLIST).write_bytes(b"legacy")
-            from tests.synthetic_fixtures import make_gpu_bundle
+            from tests.synthetic_fixtures import make_baa_compat_libs, make_gpu_bundle
             gpu_hash = make_gpu_bundle(addon_src)
+            baa_hashes = make_baa_compat_libs(addon_src)
             cdhashes_in = root / "cdhashes-in.json"
-            cdhashes_in.write_text(json.dumps([supplicant_hash, gpu_hash]), encoding="utf-8")
+            cdhashes_in.write_text(json.dumps([supplicant_hash, gpu_hash, *baa_hashes]), encoding="utf-8")
 
             pkg_dirs = {}
             pkg_hashes = {}

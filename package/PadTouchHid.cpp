@@ -10,6 +10,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "PadTouchRotation.h"
+#include "PadTouchTrackpadPolicy.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void padHidClassInit(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
@@ -17,6 +18,12 @@ extern "C" IOService *opd2404_touch_digitizer_allocate(void);
 extern "C" void opd2404_pogo_start(IOService *);
 extern "C" void opd2404_als_start(IOService *);
 extern "C" void opd2404_sensor_hid_start(IOService *);
+extern "C" void opd2404_screen_trackpad_register_provider(IOService *);
+extern "C" void opd2404_screen_trackpad_ensure_started(void);
+extern "C" void opd2404_screen_trackpad_request_start(void);
+extern "C" void opd2404_screen_trackpad_start(IOService *);
+extern "C" bool opd2404_screen_trackpad_mt_enabled(void);
+extern "C" bool opd2404_screen_trackpad_report(const uint8_t *, size_t);
 extern "C" IOService *opd2404_pointer_start(IOService *);
 extern "C" void opd2404_pen_start(IOService *);
 extern "C" void opd2404_pen_reset();
@@ -24,6 +31,7 @@ extern "C" void opd2404_pen_stats(unsigned *, unsigned *);
 extern "C" IOReturn opd2404_pointer_send(bool, unsigned, unsigned);
 extern "C" IOReturn opd2404_touch_wake_send(bool);
 extern "C" bool opd2404_gop_asleep();
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" {
@@ -44,6 +52,7 @@ int pointerId;
 unsigned pointerX, pointerY;
 bool waitForLift;
 bool wakeContact;
+bool waitWakeLift;
 uint64_t wakeDeadline;
 uint32_t touchWakes, wakeReleases, touchResets;
 unsigned stationaryFrames;
@@ -51,6 +60,12 @@ uint64_t heldReportDeadline;
 int32_t startResult;
 PadTouchRotationState touchRot = {0u, 0u, 0u};
 int kernelTouchRotateMask = -1;
+volatile int touchMode = OPD2404_TOUCH_MODE_DIRECT;
+int activeTouchMode = OPD2404_TOUCH_MODE_DIRECT;
+PadTouchTpState screenTpState = {};
+uint32_t screenTpFrames = 0;
+volatile int touchWakeEnabled = 1;
+uint32_t lidTouchDrops = 0;
 
 // macOS 27 SkyLight 已根据 displayUUID 与 CGDisplayRotation 原生旋转 DisplayIntegrated
 // 触控坐标；内核侧二次旋转默认关闭（0），支持 opd2404-kernel-touch-rotate=1（全角度）
@@ -80,6 +95,38 @@ extern "C" int opd2404_touch_set_rotation(int degrees)
     if (degrees < 0 || !opd2404_touch_rot_request(&touchRot, static_cast<uint32_t>(degrees))) {
         return EINVAL;
     }
+    return 0;
+}
+
+extern "C" int opd2404_touch_get_mode(void)
+{
+    return __atomic_load_n(&touchMode, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_touch_set_mode(int mode)
+{
+    if (mode != OPD2404_TOUCH_MODE_DIRECT && mode != OPD2404_TOUCH_MODE_TRACKPAD) {
+        return EINVAL;
+    }
+    /* 先以 SEQ_CST 发布目标模式，再异步唤醒虚拟触控板启动，避免在持 sysctl 锁的用户线程同步挂载 HID 服务。 */
+    __atomic_store_n(&touchMode, mode, __ATOMIC_SEQ_CST);
+    if (mode == OPD2404_TOUCH_MODE_TRACKPAD) {
+        opd2404_screen_trackpad_request_start();
+    }
+    return 0;
+}
+
+extern "C" int opd2404_touch_get_wake(void)
+{
+    return __atomic_load_n(&touchWakeEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_touch_set_wake(int enable)
+{
+    if (enable != 0 && enable != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&touchWakeEnabled, enable, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -167,6 +214,10 @@ extern "C" void opd2404_hid_start(bool pogo)
     bool attached = digitizer && digitizer->init() && digitizer->attach(provider);
     if (attached && digitizer->start(provider)) {
         activitySource = digitizer;
+        opd2404_screen_trackpad_register_provider(provider);
+        if (__atomic_load_n(&touchMode, __ATOMIC_SEQ_CST) == OPD2404_TOUCH_MODE_TRACKPAD) {
+            opd2404_screen_trackpad_ensure_started();
+        }
         opd2404_pen_start(provider);
         __atomic_store_n(&pointerSource, opd2404_pointer_start(provider), __ATOMIC_RELEASE);
         __atomic_store_n(&hidStage, 3u, __ATOMIC_RELEASE);
@@ -190,7 +241,10 @@ extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_impor
 extern "C" bool opd2404_digitizer_wake_gesture(void)
 {
     auto *power = IOService::getPMRootDomain();
-    if (opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress()) return false;
+    const bool lidClosed = &opd2404_sensors_hall_closed && opd2404_sensors_hall_closed() != 0;
+    const bool wakeEn = __atomic_load_n(&touchWakeEnabled, __ATOMIC_ACQUIRE) != 0;
+    const bool sleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+    if (!opd2404_touch_wake_allowed(lidClosed, wakeEn, sleeping)) return false;
     if (!activitySource || !power || !opd2404_gop_asleep()) return false;
     power->requestUserActive(activitySource, "TouchScreen");
     return true;
@@ -199,34 +253,49 @@ extern "C" bool opd2404_digitizer_wake_gesture(void)
 static bool handleTouchWake(unsigned count, uint64_t now)
 {
     const bool asleep = opd2404_gop_asleep();
+    const bool lidClosed = &opd2404_sensors_hall_closed && opd2404_sensors_hall_closed() != 0;
+    const bool wakeEn = __atomic_load_n(&touchWakeEnabled, __ATOMIC_ACQUIRE) != 0;
+    const bool sleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+    const bool wakeAllowed = opd2404_touch_wake_allowed(lidClosed, wakeEn, sleeping);
     // A new contact on a sleeping display is a physical wake gesture. Release
     // it cleanly once the finger lifts, the display finishes waking, or after
-    // a bounded timeout so a missed lift can never wedge touch input.
-    if (!wakeContact && !pointerId && !native_touch_count && count && asleep) {
+    // a bounded timeout, and swallow the wake contact until all fingers lift.
+    if (wakeAllowed && !wakeContact && !waitWakeLift && !pointerId && !native_touch_count &&
+        !screenTpState.count && !screenTpState.mt_count && count && asleep) {
         if (opd2404_touch_wake_send(true) == kIOReturnSuccess) {
             wakeContact = true;
+            waitWakeLift = true;
             clock_interval_to_deadline(1500, kMillisecondScale, &wakeDeadline);
             __atomic_fetch_add(&touchWakes, 1u, __ATOMIC_RELAXED);
         }
     }
     if (wakeContact) {
-        if (!count || !asleep || now >= wakeDeadline) {
+        if (!count || !asleep || now >= wakeDeadline || lidClosed || sleeping) {
             if (opd2404_touch_wake_send(false) == kIOReturnSuccess) {
                 wakeContact = false;
                 wakeDeadline = 0;
                 __atomic_fetch_add(&wakeReleases, 1u, __ATOMIC_RELAXED);
             }
-            if (asleep || !count) return true;
-        } else {
+            if (!count) waitWakeLift = false;
             return true;
         }
+        return true;
+    }
+    if (asleep) {
+        // 熄屏态下无论 touchWakeEnabled 开关状态，一律拦截并提前返回，绝不落入后半段亮屏或穿透注入点击/多指事件。
+        if (!count) waitWakeLift = false;
+        else if (!wakeAllowed) waitWakeLift = true;
+        return true;
+    }
+    if (waitWakeLift) {
+        if (!count) waitWakeLift = false;
+        return true;
     }
     return false;
 }
 
 static void trackPointer(unsigned count, const int *ids, const int *xs, const int *ys, uint64_t now)
 {
-    if (handleTouchWake(count, now)) return;
     if (!__atomic_load_n(&pointerSource, __ATOMIC_ACQUIRE)) return;
     if (waitForLift) {
         waitForLift = count != 0;
@@ -263,6 +332,35 @@ static void trackPointer(unsigned count, const int *ids, const int *xs, const in
     } else sendPointer(true, x, y);
 }
 
+static void resetScreenTrackpad(uint64_t nowMs)
+{
+    if (!screenTpState.count && !screenTpState.mt_count &&
+        !screenTpState.have_prev1 && !screenTpState.fallback_tap_candidate &&
+        !screenTpState.fallback_button_down) {
+        return;
+    }
+    PadTouchTpState pendingTp = screenTpState;
+    PadTouchTpOutput out;
+    const bool mtEnabled = opd2404_screen_trackpad_mt_enabled();
+    opd2404_touch_tp_reset(&pendingTp, nowMs, mtEnabled, &out);
+    bool committed = (out.frame_count == 0u);
+    for (unsigned i = 0; i < out.frame_count; ++i) {
+        if (opd2404_screen_trackpad_report(out.frames[i], out.lens[i])) {
+            __atomic_fetch_add(&screenTpFrames, 1u, __ATOMIC_RELAXED);
+            committed = true;
+        } else if (i == 0u) {
+            break;
+        }
+    }
+    if (committed) {
+        screenTpState = pendingTp;
+    } else {
+        screenTpState.have_prev1 = false;
+        screenTpState.fallback_tap_candidate = false;
+        screenTpState.fallback_tap_moved = false;
+    }
+}
+
 extern "C" void opd2404_digitizer_reset(void)
 {
     __atomic_fetch_add(&touchResets, 1u, __ATOMIC_RELAXED);
@@ -273,6 +371,7 @@ extern "C" void opd2404_digitizer_reset(void)
         wakeDeadline = 0;
         __atomic_fetch_add(&wakeReleases, 1u, __ATOMIC_RELAXED);
     }
+    waitWakeLift = false;
     if (pointerId) {
         if (sendPointer(false, pointerX, pointerY)) {
             __atomic_store_n(&lastPointerUp, mach_absolute_time(), __ATOMIC_RELAXED);
@@ -288,6 +387,13 @@ extern "C" void opd2404_digitizer_reset(void)
         heldReportDeadline = 0;
         if (auto notify = __atomic_load_n(&touchSink, __ATOMIC_ACQUIRE))
             notify(touchContext);
+    }
+    if (screenTpState.count || screenTpState.mt_count ||
+        screenTpState.have_prev1 || screenTpState.fallback_tap_candidate ||
+        screenTpState.fallback_button_down) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        resetScreenTrackpad(ns / 1000000ULL);
     }
 }
 
@@ -320,7 +426,130 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
     }
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
-    const uint32_t shown = opd2404_touch_rot_latch(&touchRot, !pointerId && !native_touch_count);
+    const bool lidClosed = &opd2404_sensors_hall_closed && opd2404_sensors_hall_closed() != 0;
+    const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+    if (opd2404_touch_lid_blocks_input(lidClosed) || sysSleeping) {
+        if (lidClosed && count > 0) __atomic_fetch_add(&lidTouchDrops, 1u, __ATOMIC_RELAXED);
+        if (wakeContact) {
+            opd2404_touch_wake_send(false);
+            wakeContact = false;
+            wakeDeadline = 0;
+            __atomic_fetch_add(&wakeReleases, 1u, __ATOMIC_RELAXED);
+        }
+        if (pointerId) {
+            if (sendPointer(false, pointerX, pointerY)) {
+                __atomic_store_n(&lastPointerUp, now, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&pointerUps, 1u, __ATOMIC_RELAXED);
+                pointerId = 0;
+            }
+        }
+        waitForLift = false;
+        if (native_touch_count) {
+            __atomic_fetch_add(&native_touch_seq, 1u, __ATOMIC_ACQ_REL);
+            native_touch_count = 0;
+            __atomic_fetch_add(&native_touch_seq, 1u, __ATOMIC_RELEASE);
+            heldReportDeadline = 0;
+            if (auto notify = __atomic_load_n(&touchSink, __ATOMIC_ACQUIRE))
+                notify(touchContext);
+        }
+        if (screenTpState.count || screenTpState.mt_count ||
+            screenTpState.have_prev1 || screenTpState.fallback_tap_candidate ||
+            screenTpState.fallback_button_down) {
+            uint64_t lns = 0;
+            absolutetime_to_nanoseconds(now, &lns);
+            resetScreenTrackpad(lns / 1000000ULL);
+        }
+        return;
+    }
+    const uint32_t shown = opd2404_touch_rot_latch(
+        &touchRot, !pointerId && !native_touch_count &&
+                   !screenTpState.count && !screenTpState.mt_count &&
+                   !screenTpState.fallback_button_down);
+    const int desiredMode = __atomic_load_n(&touchMode, __ATOMIC_ACQUIRE);
+    if (desiredMode != activeTouchMode) {
+        bool drained = true;
+        if (activeTouchMode == OPD2404_TOUCH_MODE_DIRECT) {
+            if (pointerId) {
+                if (sendPointer(false, pointerX, pointerY)) {
+                    __atomic_store_n(&lastPointerUp, now, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&pointerUps, 1u, __ATOMIC_RELAXED);
+                    pointerId = 0;
+                } else {
+                    drained = false;
+                }
+            }
+            if (drained) waitForLift = false;
+            if (native_touch_count) {
+                __atomic_fetch_add(&native_touch_seq, 1u, __ATOMIC_ACQ_REL);
+                native_touch_count = 0;
+                __atomic_fetch_add(&native_touch_seq, 1u, __ATOMIC_RELEASE);
+                heldReportDeadline = 0;
+                if (auto notify = __atomic_load_n(&touchSink, __ATOMIC_ACQUIRE))
+                    notify(touchContext);
+            }
+        } else if (activeTouchMode == OPD2404_TOUCH_MODE_TRACKPAD &&
+                   (screenTpState.count || screenTpState.mt_count ||
+                    screenTpState.have_prev1 || screenTpState.fallback_tap_candidate ||
+                    screenTpState.fallback_button_down)) {
+            uint64_t rns = 0;
+            absolutetime_to_nanoseconds(now, &rns);
+            resetScreenTrackpad(rns / 1000000ULL);
+            if (screenTpState.count || screenTpState.mt_count || screenTpState.fallback_button_down) {
+                drained = false;
+            }
+        }
+        if (!drained) {
+            return;
+        }
+        activeTouchMode = desiredMode;
+        if (activeTouchMode == OPD2404_TOUCH_MODE_TRACKPAD) {
+            opd2404_touch_tp_init(&screenTpState);
+            opd2404_screen_trackpad_request_start();
+        }
+    }
+    if (handleTouchWake(count, now)) return;
+    if (activeTouchMode == OPD2404_TOUCH_MODE_TRACKPAD) {
+        const unsigned prevTpCount = screenTpState.count;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now, &ns);
+        const bool mtEnabled = opd2404_screen_trackpad_mt_enabled();
+        PadTouchTpState pendingTp = screenTpState;
+        PadTouchTpOutput tpOut;
+        opd2404_touch_tp_step(&pendingTp, shown, count, ids, xs, ys, ws,
+                              ns / 1000000ULL, mtEnabled, &tpOut);
+        if (pendingTp.count > 0) {
+            __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
+            const bool sleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+            if (!sleeping) {
+                if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 0);
+                if (!prevTpCount && activitySource) {
+                    if (auto *power = IOService::getPMRootDomain())
+                        power->requestUserActive(activitySource, "TouchScreen");
+                }
+            }
+        }
+        unsigned sentFrames = 0u;
+        for (unsigned i = 0; i < tpOut.frame_count; ++i) {
+            if (opd2404_screen_trackpad_report(tpOut.frames[i], tpOut.lens[i])) {
+                __atomic_fetch_add(&screenTpFrames, 1u, __ATOMIC_RELAXED);
+                ++sentFrames;
+            } else if (i == 0u) {
+                break;
+            }
+        }
+        // 仅在 HID 报告成功发送后提交接触状态（无帧待发或首帧 LIFT/主帧已送达时提交），
+        // 防止首帧 STATE_MAKE 失败却污染 MT 接触生命周期；若兼容鼠标短按首帧按下成功
+        // 而释放帧失败，则提交状态并保留 fallback_button_down 以便下一帧优先补发 btn=0。
+        if (tpOut.frame_count == 0u || sentFrames == tpOut.frame_count ||
+            (mtEnabled && sentFrames > 0u && tpOut.frame_count == 2u && pendingTp.mt_count == 0u)) {
+            screenTpState = pendingTp;
+        } else if (!mtEnabled && sentFrames == 1u && tpOut.frame_count == 2u &&
+                   tpOut.frames[0][0] == 0x02u && (tpOut.frames[0][1] & 0x01u) != 0u) {
+            screenTpState = pendingTp;
+            screenTpState.fallback_button_down = true;
+        }
+        return;
+    }
     const uint32_t kernelRotateMask = kernelTouchRotateEnabledMask();
     const bool kernelRotate = opd2404_touch_rot_mask_matches(kernelRotateMask, shown) != 0;
     if (shown != 0u && kernelRotate) {
@@ -398,7 +627,7 @@ extern "C" unsigned opd2404_digitizer_report(char *text, size_t size)
     };
     unsigned penReports, penErrors;
     opd2404_pen_stats(&penReports, &penErrors);
-    int n = snprintf(text,size," hid=%u hid_rc=%08x accepted=%u rejected=%u consumers=%x pointer=%u ptr_clients=%x ptr_reports=%u ptr_errors=%u ptr_down=%u ptr_up=%u touch_wakes=%u wake_releases=%u resets=%u asleep=%u wake_held=%u ptr_id=%d malformed=%u stationary_skips=%u frame_ms=%llu contact_ms=%llu down_ms=%llu up_ms=%llu pen_reports=%u pen_errors=%u",
+    int n = snprintf(text,size," hid=%u hid_rc=%08x accepted=%u rejected=%u consumers=%x pointer=%u ptr_clients=%x ptr_reports=%u ptr_errors=%u ptr_down=%u ptr_up=%u touch_wakes=%u wake_releases=%u resets=%u asleep=%u wake_held=%u ptr_id=%d malformed=%u stationary_skips=%u frame_ms=%llu contact_ms=%llu down_ms=%llu up_ms=%llu pen_reports=%u pen_errors=%u touch_mode=%d tp_frames=%u tp_mt=%u wake_en=%d lid_drops=%u",
         __atomic_load_n(&hidStage,__ATOMIC_ACQUIRE), static_cast<unsigned>(startResult),
         __atomic_load_n(&accepted,__ATOMIC_RELAXED), __atomic_load_n(&rejected,__ATOMIC_RELAXED),
         __atomic_load_n(&consumerClasses,__ATOMIC_RELAXED),
@@ -410,6 +639,11 @@ extern "C" unsigned opd2404_digitizer_report(char *text, size_t size)
         opd2404_gop_asleep() ? 1u : 0u, wakeContact ? 1u : 0u, pointerId,
         __atomic_load_n(&malformedFrames,__ATOMIC_RELAXED),
         __atomic_load_n(&stationaryFrames,__ATOMIC_RELAXED),
-        uptimeMs(&lastValidFrame), uptimeMs(&lastContact), uptimeMs(&lastPointerDown), uptimeMs(&lastPointerUp), penReports, penErrors);
+        uptimeMs(&lastValidFrame), uptimeMs(&lastContact), uptimeMs(&lastPointerDown), uptimeMs(&lastPointerUp), penReports, penErrors,
+        __atomic_load_n(&touchMode,__ATOMIC_RELAXED),
+        __atomic_load_n(&screenTpFrames,__ATOMIC_RELAXED),
+        opd2404_screen_trackpad_mt_enabled() ? 1u : 0u,
+        __atomic_load_n(&touchWakeEnabled,__ATOMIC_ACQUIRE),
+        __atomic_load_n(&lidTouchDrops,__ATOMIC_RELAXED));
     return n > 0 && static_cast<size_t>(n) < size ? n : 0;
 }

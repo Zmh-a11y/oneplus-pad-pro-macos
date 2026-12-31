@@ -147,13 +147,18 @@ def parse_nvram_panic(raw: bytes) -> dict | None:
     # 扇区 4..7: PADBTMSG (16 KiB msgbuf 环形内核日志)
     msg_hdr = struct.Struct("<8sII")
     msg_chunks = []
+    zero_sector = b"\x00" * 4096
     for idx, slot in enumerate(range(4, 8)):
         if slot not in sectors:
-            continue
+            break
         sec = sectors[slot]
+        if sec == zero_sector:
+            break
         m, chunk_idx, chunk_len = msg_hdr.unpack_from(sec, 0)
         if m == b"PADBTMSG" and chunk_idx == idx and 0 < chunk_len <= 4096 - msg_hdr.size:
             msg_chunks.append(sec[msg_hdr.size:msg_hdr.size + chunk_len].decode("utf-8", errors="replace"))
+        else:
+            break
     if msg_chunks:
         result["msgbuf"] = "".join(msg_chunks)
 

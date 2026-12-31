@@ -32,6 +32,7 @@ extern "C" {
 extern "C" {
 void sheng_wifi_wake(void);
 void opd2404_wifi_country(char cc[3]);
+int  opd2404_wifi_get_ready(void) __attribute__((weak_import));
 int  opd2404_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 // KERNEL_PRIVATE declarations in <net/kpi_interface.h>.
 errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
@@ -372,6 +373,7 @@ int awdlOutput(void *mbufPtr) {
 __attribute__((noinline))
 int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelBuf, uint32_t kernelLen) {
     if (!gAwdlLock || !gAwdlState) return ENXIO;
+    if (opd2404_wifi_get_ready && !opd2404_wifi_get_ready()) return ENETDOWN;
     if (!rq || (cmd != OPD_AWDL_SIOCSA80211 && cmd != OPD_AWDL_SIOCGA80211)) return EINVAL;
     const bool isSet = (cmd == OPD_AWDL_SIOCSA80211);
     constexpr uint32_t kMaxBuf = 0x3c00u;
@@ -690,8 +692,13 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
     if (!channel && !gRunning) channel = e.masterChan;
     const uint32_t freq = chanToFreqMhz(channel);
     if (channel && (freq != gFrequency || !gRunning)) {
-        if (!freq || opd2404_ath12k_awdl_start(mac, freq)) {
+        const int startRc = freq ? opd2404_ath12k_awdl_start(mac, freq) : -EINVAL;
+        if (startRc) {
             stopRadio(true);
+            if (startRc == -EOPNOTSUPP) {
+                resetRadioIntent();
+                return false;
+            }
             gRetryAt = now + 250;
             return false;
         }

@@ -361,6 +361,11 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
         (uint64_t)vm.compressor_page_count,
         swapUsed,
         rawPressure);
+    int availLevel = -1;
+    if (CaihongReadSysctlInt("kern.memorystatus_level", &availLevel)) {
+        metrics = opd2404_apply_memorystatus_level(metrics, availLevel);
+        metrics.used_bytes = opd2404_memory_display_used_bytes(metrics);
+    }
     metrics.has_swap_usage = hasSwap;
     return metrics;
 }

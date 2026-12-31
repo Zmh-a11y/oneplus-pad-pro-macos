@@ -25,15 +25,16 @@ import tempfile
 import time
 from types import SimpleNamespace
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
 from . import _toml as tomllib
 from . import apple_inputs, assemble, device_firmware, prebuilt, root_policy
 from .layout import BOARD
-from .state import file_sha256, work_lock
+from .state import MACOS_UPDATE_LOCK_PATH, ensure_macos_update_dir, file_sha256, macos_update_lock, work_lock
 
-DEFAULT_CACHE_DIR = Path("/private/var/db/opd2404-update")
+DEFAULT_CACHE_DIR = MACOS_UPDATE_LOCK_PATH.parent
 DEFAULT_GITHUB_REPO = "xin1104/oneplus-pad-pro-macos"
 BOOT_SWITCH_BIN = Path("/private/var/ngpu/bin/boot-switch")
 _DISKUTIL = "/usr/sbin/diskutil"
@@ -62,6 +63,11 @@ def _emit_detail(detail_cb: DetailCallback | None, **fields) -> None:
         return
     try:
         detail_cb(**fields)
+    except UnicodeEncodeError as exc:
+        # pad-update 已组装好协议行。窄编码终端只需补转义，保留已有的 %XX 和字段分隔符。
+        if exc.object.startswith("PROGRESS_DETAIL "):
+            with suppress(Exception):
+                print(urllib.parse.quote(exc.object, safe=" %="), flush=True)
     except Exception:
         pass
 
@@ -120,8 +126,30 @@ _INHERITED_CHOSEN_EXACT = (
 _INHERITED_BT_PROPS = ("local-mac-address",)
 
 
+def _safe_text(text: str, stream) -> str:
+    enc = getattr(stream, "encoding", None)
+    if not isinstance(enc, str) or not enc:
+        enc = "ascii"
+    return text.encode(enc, errors="replace").decode(enc, errors="replace")
+
+
+def _safe_print(msg: str, *, file=None, flush: bool = False) -> None:
+    stream = sys.stdout if file is None else file
+    try:
+        print(msg, file=stream, flush=flush)
+    except UnicodeEncodeError:
+        print(_safe_text(msg, stream), file=stream, flush=flush)
+
+
+def _safe_input(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except UnicodeEncodeError:
+        return input(_safe_text(prompt, sys.stdout))
+
+
 def _log(msg: str) -> None:
-    print(msg, flush=True)
+    _safe_print(msg, flush=True)
 
 
 def parse_ngpuadd2_entries(addon_path: Path) -> dict[str, tuple[int, bytes]]:
@@ -370,16 +398,44 @@ def resolve_latest_release_version(
     raise ValueError("未找到可用的远端发布版本")
 
 
-def _payload_dir(unixnu: Path, *, discovery: bool = False) -> Path | None:
+def _payload_dir(unixnu: Path, *, discovery: bool = False, require_complete: bool = True) -> Path | None:
     """一次选择一整套载荷，避免混用不同版本的文件。"""
     if unixnu.is_symlink() or unixnu.parent.is_symlink():
         return None
-    required = _OLD_PAYLOADS[:1] if discovery else _OLD_PAYLOADS
-    for directory in (unixnu / "Payloads", unixnu):
-        if not directory.is_symlink() and all(
-            (directory / name).is_file() and not (directory / name).is_symlink() for name in required
-        ):
+    if discovery:
+        for directory in (unixnu / "Payloads", unixnu):
+            if not directory.is_symlink() and all(
+                (directory / name).is_file() and not (directory / name).is_symlink()
+                for name in _OLD_PAYLOADS[:1]
+            ):
+                return directory
+        return None
+
+    candidates = [unixnu / "Payloads", unixnu]
+    cfg_path = unixnu / "unixnu.toml"
+    if cfg_path.is_file() and not cfg_path.is_symlink():
+        with suppress(Exception):
+            entry_paths = _resolve_xnu_entry_paths(
+                cfg_path.read_bytes().decode("utf-8"),
+                unixnu,
+                error_message="unixnu.toml 入口路径无效",
+            )
+            if entry_paths == {"kernel.macho"}:
+                candidates = [unixnu, unixnu / "Payloads"]
+            elif entry_paths == {"Payloads/kernel.macho"}:
+                candidates = [unixnu / "Payloads", unixnu]
+    for directory in candidates:
+        if _has_complete_payloads(directory):
             return directory
+    # 仅离线预览允许不含引导配置和内核的旧版配套文件目录。
+    if (not require_complete and not os.path.lexists(cfg_path)
+            and not any(os.path.lexists(d / "kernel.macho") for d in candidates)):
+        for directory in candidates:
+            if not directory.is_symlink() and all(
+                (directory / name).is_file() and not (directory / name).is_symlink()
+                for name in _OLD_PAYLOADS
+            ):
+                return directory
     return None
 
 
@@ -452,13 +508,32 @@ def locate_macos_esp_mount() -> tuple[Path, str | None, bool]:
                 mount = _disk_info(dev).get("MountPoint")
             if not mount or not Path(mount).is_absolute():
                 continue
-            if _payload_dir(Path(mount) / "EFI/UniXNU", discovery=True):
+            mount_path = Path(mount)
+            if _payload_dir(mount_path / "EFI/UniXNU", discovery=True):
                 owned, mounted = mounted, False  # 由调用者在升级结束时卸载
-                return Path(mount), dev, owned
+                return mount_path, dev, owned
+            efi_dir = mount_path / "EFI"
+            if (not efi_dir.is_symlink() and efi_dir.is_dir()
+                    and not os.path.lexists(efi_dir / "UniXNU")
+                    and _payload_dir(efi_dir / "PREV/UniXNU", discovery=True)
+                    and any(p.is_dir() and not p.is_symlink() for p in efi_dir.glob(".rollback-*"))):
+                owned, mounted = mounted, False
+                return mount_path, dev, owned
         finally:
             if mounted:
                 _unmount(dev)
     raise RuntimeError("未找到含 EFI/UniXNU/[Payloads/]kernel.macho.adt 的 unixnu-boot 启动分区")
+
+
+def _prepare_cache_dir(cache_dir: Path) -> Path:
+    path = Path(cache_dir)
+    root = path.resolve()
+    # 保留系统目录末级供 lstat 核验，避免跟随符号链接修改其他目录的权限。
+    if root == DEFAULT_CACHE_DIR or path.parent.resolve() / path.name == DEFAULT_CACHE_DIR:
+        ensure_macos_update_dir(DEFAULT_CACHE_DIR)
+        return DEFAULT_CACHE_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def ensure_decompressed_kernelcache(
@@ -472,7 +547,7 @@ def ensure_decompressed_kernelcache(
     """获取并核验与当前板级版本匹配的明文 KernelCache（优先复用本地缓存，否则按需 Range 拉取单个成员）。"""
     spec = BOARD["kernel"]["prelink"]
     expected_sha = spec["kernelcache_sha256"].lower()
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = _prepare_cache_dir(cache_dir)
     cached_dec = cache_dir / "kernelcache.decompressed"
 
     def _try_candidate(cand: Path) -> Path | None:
@@ -725,16 +800,34 @@ def _publish_boot(candidate: Path, current: Path, *, verify_fn: Callable[[], Non
 
 def _verify_committed_boot(esp: Path, expected_hashes: dict[str, str], config_bytes: bytes,
                            *, expected_prev_hashes: dict[str, str] | None = None,
-                           require_prev_payloads: bool = True) -> None:
+                           require_prev_payloads: bool = True,
+                           allow_flat_prev: bool = False,
+                           require_prev_config: bool = False) -> None:
     """提交后从 EFI/UniXNU 与固件实际回退路径 EFI/PREV/UniXNU/Payloads 回读校验全部五载荷摘要。"""
     current = esp / "EFI/UniXNU"
     previous = esp / "EFI/PREV/UniXNU"
     if not previous.is_dir():
         raise ValueError("回退槽 EFI/PREV/UniXNU 备份缺失")
+    if require_prev_config:
+        prev_cfg = previous / "unixnu.toml"
+        if prev_cfg.is_symlink() or not prev_cfg.is_file():
+            raise ValueError("回退槽 EFI/PREV/UniXNU 缺少 unixnu.toml")
+        prev_cfg_text = prev_cfg.read_bytes().decode("utf-8")
+        prebuilt.audit_boot_config(prev_cfg_text, allow_legacy_rollback=True)
+        prev_paths = _resolve_xnu_entry_paths(
+            prev_cfg_text, previous, error_message="回退槽 XNU 引导入口的载荷路径无效或不一致"
+        )
+        if prev_paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
+            raise ValueError("回退槽 XNU 引导入口的载荷路径无效或不一致")
     if require_prev_payloads:
-        prev_payload_dir = previous / "Payloads"
-        if not prev_payload_dir.is_dir():
-            raise ValueError("回退槽 EFI/PREV/UniXNU/Payloads 备份目录缺失")
+        if allow_flat_prev:
+            prev_payload_dir = _payload_dir(previous)
+            if prev_payload_dir is None:
+                raise ValueError("回退槽 EFI/PREV/UniXNU 载荷目录缺失")
+        else:
+            prev_payload_dir = previous / "Payloads"
+            if not prev_payload_dir.is_dir():
+                raise ValueError("回退槽 EFI/PREV/UniXNU/Payloads 备份目录缺失")
         if expected_prev_hashes:
             for name, old_sha in expected_prev_hashes.items():
                 old_file = prev_payload_dir / name
@@ -759,6 +852,99 @@ def _verify_committed_boot(esp: Path, expected_hashes: dict[str, str], config_by
             raise ValueError(f"提交后载荷摘要不匹配: {name}")
 
 
+def _has_complete_payloads(directory: Path) -> bool:
+    """确认目录本身非符号链接且包含全部五份非空启动载荷。"""
+    return (
+        not directory.is_symlink()
+        and directory.is_dir()
+        and all(
+            (directory / name).is_file()
+            and not (directory / name).is_symlink()
+            and (directory / name).stat().st_size > 0
+            for name in _BOOT_FIVE_PAYLOADS
+        )
+    )
+
+
+def _resolve_xnu_entry_paths(config_text: str, base_dir: Path, *, error_message: str) -> set[str]:
+    """对 XNU 引导入口路径做 resolve() 规范化后比对，防止相对路径别名或路径穿越。"""
+    base = base_dir.resolve()
+    payload_target = (base / "Payloads/kernel.macho").resolve()
+    flat_target = (base / "kernel.macho").resolve()
+    normalized: set[str] = set()
+    for entry in tomllib.loads(config_text).get("entry", []):
+        if not isinstance(entry, dict) or entry.get("type") != "xnu":
+            continue
+        raw = entry.get("path", "Payloads/kernel.macho")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(error_message)
+        rel = raw.lstrip("/\\").replace("\\", "/")
+        resolved = (base / rel).resolve()
+        if resolved == payload_target:
+            normalized.add("Payloads/kernel.macho")
+        elif resolved == flat_target:
+            normalized.add("kernel.macho")
+        else:
+            raise ValueError(error_message)
+    return normalized
+
+
+def _swap_directories_fallback(first: Path, second: Path, tmp_slot: Path) -> None:
+    """同卷三步目录交换兜底（用于不支持 RENAME_SWAP 或发生 EXDEV/ENOTSUP 的场景）。"""
+    first.replace(tmp_slot)
+    try:
+        second.replace(first)
+    except BaseException:
+        tmp_slot.replace(first)
+        raise
+    try:
+        tmp_slot.replace(second)
+    except BaseException:
+        first.replace(second)
+        tmp_slot.replace(first)
+        raise
+
+
+def _validate_existing_slot_config(slot_dir: Path, payload_dir: Path | None) -> bool:
+    """校验现存槽位 unixnu.toml（若存在）是否可通过回滚预检；存在且有效返回 True，缺失返回 False，非法抛异常。"""
+    cfg_path = slot_dir / "unixnu.toml"
+    if not os.path.lexists(cfg_path):
+        return False
+    if cfg_path.is_symlink() or not cfg_path.is_file():
+        raise ValueError("当前启动分区 unixnu.toml 无效")
+    try:
+        cfg_text = cfg_path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("当前启动分区 unixnu.toml 编码无效") from exc
+    prebuilt.audit_boot_config(cfg_text, allow_legacy_rollback=True)
+    entry_paths = _resolve_xnu_entry_paths(
+        cfg_text, slot_dir, error_message="当前启动分区 XNU 引导入口的载荷路径无效或不一致"
+    )
+    if entry_paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
+        raise ValueError("当前启动分区 XNU 引导入口的载荷路径无效或不一致")
+    if payload_dir is not None:
+        wants_flat = (entry_paths == {"kernel.macho"})
+        expected_dir = slot_dir if wants_flat else (slot_dir / "Payloads")
+        if payload_dir.resolve() != expected_dir.resolve():
+            raise ValueError("当前启动分区 unixnu.toml 指向的载荷布局与实际载荷不一致")
+    return True
+
+
+def _synthesize_prev_config_bytes(config_text: str, base_dir: Path) -> bytes:
+    """为缺失 unixnu.toml 的旧槽生成指向 Payloads/kernel.macho 的合规回滚配置。"""
+    candidate = config_text
+    if _resolve_xnu_entry_paths(candidate, base_dir, error_message="引导配置无效") == {"kernel.macho"}:
+        candidate = re.sub(
+            r'(?m)^(\s*path\s*=\s*)(["\'])[^"\']*\2',
+            r'\1"Payloads/kernel.macho"',
+            candidate,
+        )
+    prebuilt.audit_boot_config(candidate, allow_legacy_rollback=True)
+    if _resolve_xnu_entry_paths(candidate, base_dir, error_message="回滚配置入口路径无效") != {"Payloads/kernel.macho"}:
+        raise ValueError("无法为缺失 unixnu.toml 的旧槽生成合规回滚配置")
+    return candidate.encode("utf-8")
+
+
 def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress,
                 detail_cb: DetailCallback | None = None,
                 *, require_prev_payloads: bool | None = None) -> None:
@@ -766,8 +952,7 @@ def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress,
     current = efi / "UniXNU"
     if efi.is_symlink() or current.is_symlink() or any(p.is_symlink() for p in current.rglob("*")):
         raise ValueError("旧 EFI 树包含链接")
-    paths = {entry.get("path", "Payloads/kernel.macho") for entry in tomllib.loads(config)["entry"]
-             if entry.get("type") == "xnu"}
+    paths = _resolve_xnu_entry_paths(config, current, error_message="新版 XNU 引导入口的载荷路径无效或不一致")
     if paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
         raise ValueError("新版 XNU 引导入口的载荷路径无效或不一致")
     files = {
@@ -782,6 +967,10 @@ def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress,
     if require_prev_payloads is True:
         if prev_dir is None or not all((prev_dir / n).is_file() and (prev_dir / n).stat().st_size > 0 for n in _BOOT_FIVE_PAYLOADS):
             raise ValueError("当前启动分区缺少完整旧五载荷（含 kernel.macho），中止覆盖")
+    has_prev_cfg = _validate_existing_slot_config(current, prev_dir)
+    synth_prev_cfg_bytes: bytes | None = None
+    if prev_had_payloads and not has_prev_cfg:
+        synth_prev_cfg_bytes = _synthesize_prev_config_bytes(config, current)
     expected_prev_hashes: dict[str, str] | None = None
     if prev_dir is not None and all((prev_dir / n).is_file() and (prev_dir / n).stat().st_size > 0 for n in _BOOT_FIVE_PAYLOADS):
         expected_prev_hashes = {n: file_sha256(prev_dir / n) for n in _BOOT_FIVE_PAYLOADS}
@@ -810,10 +999,11 @@ def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress,
             expected_hashes[name] = src_sha
 
         # 固件的 PAD_DARWIN_PREV_KERNEL 固定指向 PREV/UniXNU/Payloads。
-        # 仅旧版平铺且有完整旧内核时，额外准备该入口，保留所有原始路径。
+        # 当激活态为平铺布局（即使旁侧残留历史 Payloads/ 目录），同步将当前生效平铺五载荷写入兼容目录并备份旧目录。
         compat = Path(tmp) / "fallback"
+        orphan_backup = Path(tmp) / "orphan-payloads"
         old_payloads = current / "Payloads"
-        flat = (not old_payloads.exists() and (current / "kernel.macho").is_file())
+        flat = (prev_dir is not None and prev_dir.resolve() == current.resolve())
         if flat:
             compat.mkdir()
             for name in files:
@@ -834,18 +1024,36 @@ def _stage_boot(esp: Path, stage: Path, config: str, progress: Progress,
                 config.encode(),
                 expected_prev_hashes=expected_prev_hashes,
                 require_prev_payloads=prev_had_payloads,
+                require_prev_config=prev_had_payloads,
             )
 
         global _IN_COMMIT_CRITICAL
         _IN_COMMIT_CRITICAL = True
+        moved_orphan = False
+        installed_compat = False
+        synthesized_prev_cfg = False
         try:
-            if flat:
-                compat.replace(old_payloads)
             try:
+                if flat:
+                    if os.path.lexists(old_payloads):
+                        old_payloads.replace(orphan_backup)
+                        moved_orphan = True
+                    compat.replace(old_payloads)
+                    installed_compat = True
+                if synth_prev_cfg_bytes is not None:
+                    (current / "unixnu.toml").write_bytes(synth_prev_cfg_bytes)
+                    synthesized_prev_cfg = True
                 _publish_boot(candidate, current, verify_fn=_do_verify)
             except BaseException:
-                if flat and candidate.exists() and old_payloads.is_dir():
-                    old_payloads.replace(compat)
+                if candidate.exists():
+                    if synthesized_prev_cfg:
+                        with suppress(OSError):
+                            (current / "unixnu.toml").unlink(missing_ok=True)
+                    if flat:
+                        if installed_compat and old_payloads.is_dir():
+                            old_payloads.replace(compat)
+                        if moved_orphan and os.path.lexists(orphan_backup) and not os.path.lexists(old_payloads):
+                            orphan_backup.replace(old_payloads)
                 raise
         finally:
             _IN_COMMIT_CRITICAL = False
@@ -868,6 +1076,8 @@ def perform_online_update(
     detail_cb: DetailCallback | None = None,
     max_retries: int = 8,
     retry_base_delay: float = 1.0,
+    public_keys=None,
+    require_signature: bool = False,
 ) -> dict:
     """执行免退回 Android 的 macOS 在线无损升级：备份 EFI/PREV 后原子替换 EFI/UniXNU 并回读校验。"""
     progress = progress_cb or (lambda percent, stage: None)
@@ -882,13 +1092,16 @@ def perform_online_update(
             _log(f"  -> 检测到系统代理，自动使用 {effective_proxy}")
             _emit_detail(detail_cb, phase="release", exact=2, msg="已继承系统代理配置")
     _emit_detail(detail_cb, phase="release", exact=2, msg="正在解析目标发布版本")
-    cache_root = Path(cache_dir).resolve()
-    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_root = _prepare_cache_dir(cache_dir)
 
     # 1. 获取并严格校验发布包（本地目录或在线 GitHub Release）
     if release_dir is not None:
         rel_path = Path(release_dir).resolve()
-        manifest = prebuilt.verify_update_dir(rel_path)
+        manifest = prebuilt.verify_update_dir(
+            rel_path,
+            public_keys=public_keys,
+            require_signature=require_signature,
+        )
         target_version = manifest["version"]
         _emit_detail(detail_cb, phase="release", version=target_version, exact=34, msg="已校验本地更新包")
     else:
@@ -1007,6 +1220,8 @@ def perform_online_update(
                     retry_cb=download_retry,
                     max_retries=max_retries,
                     retry_base_delay=retry_base_delay,
+                    public_keys=public_keys,
+                    require_signature=require_signature,
                 )
             except Exception as exc:
                 if auto_proxy_used and prebuilt._is_retryable_download_error(exc):
@@ -1024,6 +1239,8 @@ def perform_online_update(
                         retry_cb=download_retry,
                         max_retries=max_retries,
                         retry_base_delay=retry_base_delay,
+                        public_keys=public_keys,
+                        require_signature=require_signature,
                     )
                 else:
                     raise
@@ -1043,9 +1260,10 @@ def perform_online_update(
         esp_root, mounted_dev, mounted_by_us = locate_macos_esp_mount()
 
     try:
-        prev_payloads = _payload_dir(esp_root / "EFI/UniXNU")
+        prev_payloads = _payload_dir(esp_root / "EFI/UniXNU", require_complete=True)
         if prev_payloads is None:
-            raise ValueError("当前启动分区缺少完整的 ADT、gpuaddon、trustcache 或 vroot 载荷")
+            raise ValueError("当前启动分区缺少完整的 kernel.macho、ADT、gpuaddon、trustcache 或 vroot 载荷")
+        _validate_existing_slot_config(esp_root / "EFI/UniXNU", prev_payloads)
         if dry_run:
             progress(100, "dry_run")
             _emit_detail(detail_cb, phase="complete", version=target_version, exact=100, msg="预检通过")
@@ -1185,7 +1403,7 @@ def migrate_esp_identity_if_needed(
     dry_run: bool = False,
 ) -> dict:
     """幂等原子迁移当前 ESP 内的旧格式 ADT 至 10 位序列号 / 17 位 MLB / 64 KiB V3 NVRAM。"""
-    Path(cache_dir).resolve().mkdir(parents=True, exist_ok=True)
+    _prepare_cache_dir(cache_dir)
     mounted_dev: str | None = None
     mounted_by_us = False
     if esp_dir is not None:
@@ -1243,6 +1461,279 @@ def migrate_esp_identity_if_needed(
             _unmount(mounted_dev)
 
 
+def _read_adt_project_version(adt_bytes: bytes) -> str | None:
+    """安全解析 ADT /chosen 节点下的 opd2404-project-version，异常或缺失时返回 None。"""
+    nodes: dict = {}
+    try:
+        if assemble._walk_adt(adt_bytes, 0, (), nodes)[0] != len(adt_bytes):
+            return None
+    except Exception:
+        return None
+    chosen = nodes.get(("chosen",))
+    if not chosen:
+        return None
+    meta = chosen[3].get("opd2404-project-version")
+    if not meta:
+        return None
+    off, length = meta
+    raw = adt_bytes[off:off + length].rstrip(b"\x00")
+    if not raw:
+        return None
+    try:
+        return raw.decode("utf-8").strip() or None
+    except UnicodeDecodeError:
+        return None
+
+
+def rollback_to_previous_boot(
+    *,
+    esp_dir: Path | None = None,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    dry_run: bool = False,
+) -> dict:
+    """双向安全交换 EFI/UniXNU 与 EFI/PREV/UniXNU，并执行严格回读校验与失败自动恢复。"""
+    global _IN_COMMIT_CRITICAL
+    _prepare_cache_dir(cache_dir)
+    mounted_dev: str | None = None
+    mounted_by_us = False
+    if esp_dir is not None:
+        esp_root = Path(esp_dir).resolve()
+    else:
+        esp_root, mounted_dev, mounted_by_us = locate_macos_esp_mount()
+
+    try:
+        efi = esp_root / "EFI"
+        current = efi / "UniXNU"
+        prev_root = efi / "PREV"
+        previous = prev_root / "UniXNU"
+        if (efi.is_symlink() or not efi.is_dir()
+                or prev_root.is_symlink() or not prev_root.is_dir()
+                or previous.is_symlink() or not previous.is_dir()):
+            raise ValueError("当前启动分区缺少有效的 EFI/UniXNU 或 EFI/PREV/UniXNU 目录（或存在符号链接）")
+
+        interrupted_tmp: Path | None = None
+        if current.is_symlink():
+            raise ValueError("当前启动分区缺少有效的 EFI/UniXNU 或 EFI/PREV/UniXNU 目录（或存在符号链接）")
+        if not current.is_dir():
+            if os.path.lexists(current):
+                raise ValueError("当前启动分区 EFI/UniXNU 不是有效目录")
+            rollback_slots = sorted(efi.glob(".rollback-*"))
+            if (len(rollback_slots) == 1
+                    and not rollback_slots[0].is_symlink()
+                    and rollback_slots[0].is_dir()):
+                interrupted_tmp = rollback_slots[0]
+            else:
+                raise ValueError("当前启动分区缺少有效的 EFI/UniXNU 或 EFI/PREV/UniXNU 目录（或存在符号链接）")
+
+        cur_source = interrupted_tmp if interrupted_tmp is not None else current
+        if (any(p.is_symlink() for p in cur_source.rglob("*"))
+                or any(p.is_symlink() for p in previous.rglob("*"))):
+            raise ValueError("EFI 引导树包含非法符号链接，已中止回滚")
+
+        prev_cfg_path = previous / "unixnu.toml"
+        if not prev_cfg_path.is_file():
+            raise ValueError("回退槽缺少 unixnu.toml")
+        prev_cfg_bytes = prev_cfg_path.read_bytes()
+        prev_cfg_text = prev_cfg_bytes.decode("utf-8")
+        prebuilt.audit_boot_config(prev_cfg_text, allow_legacy_rollback=True)
+        prev_entry_paths = _resolve_xnu_entry_paths(
+            prev_cfg_text, previous, error_message="回退槽 XNU 引导入口的载荷路径无效或不一致"
+        )
+        if prev_entry_paths not in ({"Payloads/kernel.macho"}, {"kernel.macho"}):
+            raise ValueError("回退槽 XNU 引导入口的载荷路径无效或不一致")
+        prev_wants_flat = (prev_entry_paths == {"kernel.macho"})
+        prev_payloads = previous if prev_wants_flat else (previous / "Payloads")
+        if not prev_payloads.is_dir() or not all(
+            (prev_payloads / n).is_file() and (prev_payloads / n).stat().st_size > 0
+            for n in _BOOT_FIVE_PAYLOADS
+        ):
+            raise ValueError("回退槽 EFI/PREV/UniXNU 引导配置指向的载荷布局不完整，已中止回滚")
+
+        prev_adt_bytes = (prev_payloads / "kernel.macho.adt").read_bytes()
+        prev_nodes: dict = {}
+        if assemble._walk_adt(prev_adt_bytes, 0, (), prev_nodes)[0] != len(prev_adt_bytes):
+            raise ValueError("回退槽 kernel.macho.adt 结构损坏")
+        ecid_meta = prev_nodes.get(("chosen",), (0, 0, 0, {}))[3].get("unique-chip-id")
+        if not ecid_meta or ecid_meta[1] != 8 or not any(prev_adt_bytes[ecid_meta[0]:ecid_meta[0] + 8]):
+            raise ValueError("回退槽 ADT 缺少有效的 unique-chip-id")
+        _verify_root_policy(prev_payloads / "kernel.macho.vroot", prev_payloads / "kernel.macho")
+
+        prev_ver = _read_adt_project_version(prev_adt_bytes)
+        cur_wants_flat = False
+        cur_cfg_path = cur_source / "unixnu.toml"
+        if cur_cfg_path.is_file():
+            with suppress(Exception):
+                cur_entry_paths = _resolve_xnu_entry_paths(
+                    cur_cfg_path.read_bytes().decode("utf-8"),
+                    cur_source,
+                    error_message="当前槽位 XNU 引导入口的载荷路径无效",
+                )
+                cur_wants_flat = (cur_entry_paths == {"kernel.macho"})
+        cur_payloads = (cur_source if (cur_wants_flat and _has_complete_payloads(cur_source))
+                        else _payload_dir(cur_source))
+        cur_ver = None
+        old_cur_complete = False
+        old_cur_hashes: dict[str, str] | None = None
+        if cur_payloads is not None:
+            cur_adt_path = cur_payloads / "kernel.macho.adt"
+            if cur_adt_path.is_file():
+                cur_ver = _read_adt_project_version(cur_adt_path.read_bytes())
+            if _has_complete_payloads(cur_payloads):
+                old_cur_complete = True
+                old_cur_hashes = {n: file_sha256(cur_payloads / n) for n in _BOOT_FIVE_PAYLOADS}
+
+        expected_hashes = {n: file_sha256(prev_payloads / n) for n in _BOOT_FIVE_PAYLOADS}
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "rolled_back": False,
+                "esp_dir": str(esp_root),
+                "target_version": prev_ver,
+                "current_version": cur_ver,
+            }
+
+        prev_in_critical = _IN_COMMIT_CRITICAL
+        _IN_COMMIT_CRITICAL = True
+        swapped = False
+        committed = False
+        resumed_step2 = False
+        resumed_step3 = False
+        cur_is_flat = (
+            old_cur_complete
+            and cur_payloads is not None
+            and cur_payloads.resolve() == cur_source.resolve()
+            and (cur_wants_flat or not _has_complete_payloads(cur_source / "Payloads"))
+        )
+        moved_cur_compat = False
+        added_flat_compat = False
+        tmp_slot = efi / (".rollback-" + secrets.token_hex(8))
+        retired_cur_compat = efi / f".CurPayloads.retire.{os.getpid()}.{secrets.token_hex(4)}"
+        retired_prev_payloads = efi / f".Payloads.retire.{os.getpid()}.{secrets.token_hex(4)}"
+        compat_ctx = tempfile.TemporaryDirectory(prefix=".rb-compat-", dir=efi) if cur_is_flat else None
+        try:
+            if cur_is_flat and compat_ctx is not None:
+                compat_dir = Path(compat_ctx.name) / "Payloads"
+                compat_dir.mkdir()
+                for name in _BOOT_FIVE_PAYLOADS:
+                    shutil.copyfile(cur_source / name, compat_dir / name)
+                    if file_sha256(compat_dir / name) != file_sha256(cur_source / name):
+                        raise ValueError(f"旧版平铺回退兼容载荷回读不一致: {name}")
+                if os.path.lexists(cur_source / "Payloads"):
+                    os.replace(cur_source / "Payloads", retired_cur_compat)
+                    moved_cur_compat = True
+                compat_dir.replace(cur_source / "Payloads")
+                added_flat_compat = True
+            if interrupted_tmp is not None:
+                previous.replace(current)
+                resumed_step2 = True
+                interrupted_tmp.replace(previous)
+                resumed_step3 = True
+                committed = True
+            else:
+                if sys.platform == "darwin":
+                    swapped = _swap_dirs(previous, current)
+                    if swapped:
+                        committed = True
+                if not swapped:
+                    _swap_directories_fallback(current, previous, tmp_slot)
+                    committed = True
+            if sys.platform == "darwin":
+                os.sync()
+            # 若待激活目标原本为旧版平铺布局，先在同 ESP 卷原子暂存其历史兼容 Payloads/，待提交回读校验通过后再清理。
+            if prev_wants_flat and (current / "Payloads").is_dir():
+                os.replace(current / "Payloads", retired_prev_payloads)
+            _verify_committed_boot(
+                esp_root,
+                expected_hashes,
+                prev_cfg_bytes,
+                expected_prev_hashes=old_cur_hashes,
+                require_prev_payloads=old_cur_complete,
+                allow_flat_prev=False,
+            )
+            if retired_prev_payloads.exists():
+                shutil.rmtree(retired_prev_payloads, ignore_errors=True)
+            if moved_cur_compat:
+                if retired_cur_compat.is_dir() and not retired_cur_compat.is_symlink():
+                    shutil.rmtree(retired_cur_compat, ignore_errors=True)
+                else:
+                    with suppress(OSError):
+                        retired_cur_compat.unlink()
+        except BaseException as orig_exc:
+            rollback_errors: list[BaseException] = []
+            reverted = not committed
+            if interrupted_tmp is not None:
+                if resumed_step3 and previous.exists() and not interrupted_tmp.exists():
+                    try:
+                        previous.replace(interrupted_tmp)
+                    except BaseException as rb_exc:
+                        rollback_errors.append(rb_exc)
+                if resumed_step2 and current.exists() and not previous.exists():
+                    try:
+                        current.replace(previous)
+                    except BaseException as rb_exc:
+                        rollback_errors.append(rb_exc)
+                reverted = not rollback_errors and not current.exists() and previous.exists() and interrupted_tmp.exists()
+            elif committed:
+                if swapped and sys.platform == "darwin":
+                    try:
+                        reverted = _swap_dirs(previous, current)
+                    except OSError:
+                        reverted = False
+                if not reverted:
+                    try:
+                        _swap_directories_fallback(current, previous, tmp_slot)
+                        reverted = True
+                    except BaseException as rb_exc:
+                        rollback_errors.append(rb_exc)
+            if retired_prev_payloads.exists():
+                restore_target = (previous / "Payloads") if reverted else (current / "Payloads")
+                if not restore_target.exists():
+                    try:
+                        os.replace(retired_prev_payloads, restore_target)
+                    except BaseException as rb_exc:
+                        rollback_errors.append(rb_exc)
+            if reverted and not rollback_errors:
+                if added_flat_compat and (cur_source / "Payloads").is_dir():
+                    with suppress(OSError):
+                        shutil.rmtree(cur_source / "Payloads")
+                if moved_cur_compat and not os.path.lexists(cur_source / "Payloads"):
+                    try:
+                        os.replace(retired_cur_compat, cur_source / "Payloads")
+                    except BaseException as rb_exc:
+                        rollback_errors.append(rb_exc)
+            if rollback_errors:
+                raise RuntimeError(
+                    f"回滚校验失败且自动恢复异常（原异常: {orig_exc}; 恢复异常: {rollback_errors[0]}）"
+                ) from orig_exc
+            raise
+        finally:
+            if compat_ctx is not None:
+                compat_ctx.cleanup()
+            _IN_COMMIT_CRITICAL = prev_in_critical
+
+        if sys.platform == "darwin":
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["/bin/sync"], check=False)
+            if mounted_dev and BOOT_SWITCH_BIN.is_file():
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run([str(BOOT_SWITCH_BIN), "clear-attempts"], check=False)
+
+        _log(f"已安全回滚至上一版本（{prev_ver or 'unknown'}），原版本（{cur_ver or 'unknown'}）已保留在 EFI/PREV，重启后生效。")
+        return {
+            "ok": True,
+            "dry_run": False,
+            "rolled_back": True,
+            "esp_dir": str(esp_root),
+            "target_version": prev_ver,
+            "previous_version": cur_ver,
+        }
+    finally:
+        if mounted_by_us and mounted_dev:
+            _unmount(mounted_dev)
+
+
 def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
          detail_cb: DetailCallback | None = None) -> int:
     ap = argparse.ArgumentParser(description="一加平板 Pro macOS 免退回 Android 在线无损升级工具")
@@ -1259,44 +1750,83 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
     ap.add_argument("--no-proxy", action="store_true", help="强制直连，不使用系统代理")
     ap.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="本地缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅检查版本与启动分区，不写入")
+    ap.add_argument("--public-key", action="append", type=Path, dest="public_keys",
+                    help="受信 Ed25519 公钥 PEM 路径（可重复指定）")
+    ap.add_argument("--require-signature", action="store_true",
+                    help="强制要求并验证发布清单 Ed25519 签名")
     ap.add_argument("--migrate-esp-identity", action="store_true",
                     help="幂等检查并将旧格式 ESP ADT 原地原子迁移为新版身份与 64 KiB V3 NVRAM")
+    ap.add_argument("--rollback", action="store_true",
+                    help="双向安全交换 EFI/UniXNU 与 EFI/PREV/UniXNU 以回滚至上一版本")
     ap.add_argument("--yes", action="store_true", help="跳过交互确认直接执行")
     ap.add_argument("--reboot", action="store_true", help="升级完成后自动重启进入新版本")
     args = ap.parse_args(argv)
 
-    if args.migrate_esp_identity:
-        try:
-            with work_lock(args.cache_dir):
-                migrate_esp_identity_if_needed(
-                    esp_dir=args.esp_dir,
-                    cache_dir=args.cache_dir,
-                    dry_run=args.dry_run,
-                )
-        except Exception as exc:
-            print(f"ESP 身份迁移失败: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    if not args.dry_run and not args.yes:
-        ans = input("即将在线无损升级当前 macOS 驱动与内核（保留所有数据并备份旧版到 EFI/PREV），继续？[y/N]: ")
-        if ans.strip().lower() not in ("y", "yes"):
-            print("已取消。")
-            return 0
-
     global _CANCEL_REQUESTED
     _CANCEL_REQUESTED = False
     prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
 
     def _handle_sigterm(_signum, _frame):
         global _CANCEL_REQUESTED
         _CANCEL_REQUESTED = True
         # 提交临界区内绝不抛出异常打断目录切换与回读校验。
 
+    def _handle_sigint(signum, frame):
+        global _CANCEL_REQUESTED
+        _CANCEL_REQUESTED = True
+        if _IN_COMMIT_CRITICAL:
+            return
+        if callable(prev_int):
+            prev_int(signum, frame)
+        else:
+            raise KeyboardInterrupt
+
     signal.signal(signal.SIGTERM, _handle_sigterm)
-    effective_proxy = "direct" if args.no_proxy else args.proxy
+    signal.signal(signal.SIGINT, _handle_sigint)
     try:
-        with work_lock(args.cache_dir):
+        if args.rollback:
+            if not args.dry_run and not args.yes:
+                ans = _safe_input("即将双向交换 EFI/UniXNU 与 EFI/PREV/UniXNU 以回滚至上一版本，继续？[y/N]: ")
+                if ans.strip().lower() not in ("y", "yes"):
+                    _safe_print("已取消。")
+                    return 0
+            try:
+                with macos_update_lock(args.cache_dir):
+                    rollback_to_previous_boot(
+                        esp_dir=args.esp_dir,
+                        cache_dir=args.cache_dir,
+                        dry_run=args.dry_run,
+                    )
+            except Exception as exc:
+                _emit_detail(detail_cb, phase="failed", msg=str(exc))
+                _safe_print(f"启动回滚失败: {exc}", file=sys.stderr)
+                return 1
+            if args.reboot and not args.dry_run and sys.platform == "darwin":
+                subprocess.run(["/sbin/shutdown", "-r", "now"], check=False)
+            return 0
+
+        if args.migrate_esp_identity:
+            try:
+                with macos_update_lock(args.cache_dir):
+                    migrate_esp_identity_if_needed(
+                        esp_dir=args.esp_dir,
+                        cache_dir=args.cache_dir,
+                        dry_run=args.dry_run,
+                    )
+            except Exception as exc:
+                _safe_print(f"ESP 身份迁移失败: {exc}", file=sys.stderr)
+                return 1
+            return 0
+
+        if not args.dry_run and not args.yes:
+            ans = _safe_input("即将在线无损升级当前 macOS 驱动与内核（保留所有数据并备份旧版到 EFI/PREV），继续？[y/N]: ")
+            if ans.strip().lower() not in ("y", "yes"):
+                _safe_print("已取消。")
+                return 0
+
+        effective_proxy = "direct" if args.no_proxy else args.proxy
+        with macos_update_lock(args.cache_dir):
             perform_online_update(
                 release_dir=args.release_dir,
                 version=args.version,
@@ -1311,18 +1841,21 @@ def main(argv: list[str] | None = None, *, progress_cb: Progress | None = None,
                 dry_run=args.dry_run,
                 progress_cb=progress_cb,
                 detail_cb=detail_cb,
+                public_keys=args.public_keys or None,
+                require_signature=args.require_signature,
             )
     except UpdateCancelledError as exc:
         _emit_detail(detail_cb, phase="cancelled", msg=str(exc))
-        print(str(exc), file=sys.stderr)
+        _safe_print(str(exc), file=sys.stderr)
         return 130
     except Exception as exc:
         reason = str(exc).replace("\r", " ").replace("\n", " ").strip()[:160]
         _emit_detail(detail_cb, phase="failed", msg=reason or exc.__class__.__name__)
-        print(f"在线升级失败: {exc}", file=sys.stderr)
+        _safe_print(f"在线升级失败: {exc}", file=sys.stderr)
         return 1
     finally:
         signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
 
     if args.reboot and not args.dry_run and sys.platform == "darwin":
         subprocess.run(["/sbin/shutdown", "-r", "now"], check=False)

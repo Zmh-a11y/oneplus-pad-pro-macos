@@ -14,17 +14,24 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <libproc.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <net/if.h>
 #include <notify.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "CompanionPolicy.h"
@@ -160,9 +167,11 @@ static NSString *PadL(NSString *zh, NSString *en) {
     return PadPrefersChinese() ? zh : en;
 }
 
-static NSString *PadLocalizedOtaStage(NSString *stage, int percent) {
+static NSString *PadLocalizedOtaStageForJob(NSString *stage, int percent, BOOL isRollback) {
     if ([stage isEqualToString:@"python_check"] || [stage isEqualToString:@"starting"]) {
-        return PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
+        return isRollback
+            ? PadL(@"正在准备回退运行环境…", @"Preparing rollback runtime…")
+            : PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
     }
     if ([stage isEqualToString:@"python_download"]) {
         return PadL(@"正在下载官方更新运行时…", @"Downloading update runtime…");
@@ -195,26 +204,118 @@ static NSString *PadLocalizedOtaStage(NSString *stage, int percent) {
     if ([stage isEqualToString:@"compose"]) {
         return PadL(@"正在封装驱动与信任清单…", @"Packaging drivers & trust manifest…");
     }
+    if ([stage isEqualToString:@"rollback"]) {
+        return PadL(@"正在校验并回退至上一引导版本…", @"Verifying & rolling back previous boot…");
+    }
     if ([stage isEqualToString:@"backup"] || [stage isEqualToString:@"switch"] ||
         [stage isEqualToString:@"commit"] || [stage isEqualToString:@"committing_esp"]) {
-        return [NSString stringWithFormat:PadL(@"正在备份旧版并写入启动分区 (%d%%)…", @"Backing up & writing boot files (%d%%)…"), percent];
+        return isRollback
+            ? PadL(@"正在切换上一版本启动文件…", @"Swapping previous boot files…")
+            : [NSString stringWithFormat:PadL(@"正在备份旧版并写入启动分区 (%d%%)…", @"Backing up & writing boot files (%d%%)…"), percent];
     }
     if ([stage isEqualToString:@"verify_commit"]) {
-        return PadL(@"正在回读校验新系统载荷…", @"Verifying committed system…");
+        return isRollback
+            ? PadL(@"正在回读校验回退后的启动分区…", @"Verifying restored boot partition…")
+            : PadL(@"正在回读校验新系统载荷…", @"Verifying committed system…");
     }
     if ([stage isEqualToString:@"done"] || [stage isEqualToString:@"complete"]) {
-        return PadL(@"新版本已写入并校验通过，重启后生效", @"Update verified. Restart to apply.");
+        return isRollback
+            ? PadL(@"已切换至上一引导版本，校验通过，重启后生效", @"Rolled back and verified. Restart to apply.")
+            : PadL(@"新版本已写入并校验通过，重启后生效", @"Update verified. Restart to apply.");
     }
     if ([stage isEqualToString:@"cancelled"]) {
-        return PadL(@"更新已暂停，已下载进度已保存", @"Update paused. Progress saved.");
+        return isRollback
+            ? PadL(@"版本回退未完成，当前系统不受影响", @"Rollback did not complete.")
+            : PadL(@"更新已暂停，已下载进度已保存", @"Update paused. Progress saved.");
     }
     if ([stage isEqualToString:@"failed"]) {
-        return PadL(@"更新未能完成，可点击重试续传", @"Update stopped. Retry to resume.");
+        return isRollback
+            ? PadL(@"版本回退未完成，请稍后重试", @"Rollback did not complete. Please retry.")
+            : PadL(@"更新未能完成，可点击重试续传", @"Update stopped. Retry to resume.");
+    }
+    if (isRollback) {
+        return percent > 0
+            ? [NSString stringWithFormat:PadL(@"正在回退至上一引导版本 (%d%%)…", @"Rolling back (%d%%)…"), percent]
+            : PadL(@"正在回退至上一引导版本…", @"Rolling back previous boot…");
     }
     if (percent > 0) {
         return [NSString stringWithFormat:PadL(@"正在更新系统 (%d%%)…", @"Updating system (%d%%)…"), percent];
     }
     return PadL(@"正在更新系统…", @"Updating system…");
+}
+
+static BOOL PadHasOtaErrorCategory(NSString *category) {
+    return category.length > 0 && ![category isEqualToString:@"none"];
+}
+
+static BOOL PadOtaSnapshotIndicatesRollback(CaihongOtaSnapshot *snap) {
+    return [snap.stage isEqualToString:@"rollback"] || [snap.failedStage isEqualToString:@"rollback"] ||
+           [snap.errorCategory isEqualToString:@"no_backup"] || [snap.errorCategory isEqualToString:@"rollback_failed"];
+}
+
+static NSString *PadSanitizedOtaUserMessage(NSString *rawMsg, NSString *errorCategory, BOOL isRollback) {
+    NSString *trimmed = [rawMsg isKindOfClass:[NSString class]]
+        ? [rawMsg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    BOOL diagnostic = CaihongOtaStringHasRawTechDetail(trimmed);
+    if (diagnostic) {
+        NSLog(@"[PadCompanion] OTA diagnostic detail (job=%@ category=%@): %@",
+              isRollback ? @"rollback" : @"update",
+              errorCategory.length > 0 ? errorCategory : @"none",
+              trimmed);
+    }
+    /* 弹窗和菜单没有更新窗口的提示横幅，保留必要的操作提示。 */
+    if ([errorCategory isEqualToString:@"recovery_failed"]) {
+        return PadL(@"启动文件未能自动恢复，请保持供电，暂勿重启。",
+                    @"Boot files could not be restored. Keep the device powered on and do not restart.");
+    }
+    if ([errorCategory isEqualToString:@"no_backup"]) {
+        return PadL(@"未找到可用的上一版本备份。", @"No usable backup of the previous version was found.");
+    }
+    if ([errorCategory isEqualToString:@"runtime"]) {
+        return isRollback ? PadL(@"无法准备回退，请稍后重试。", @"Could not prepare for rollback. Try again later.")
+                          : PadL(@"无法准备更新，请稍后重试。", @"Could not prepare the update. Try again later.");
+    }
+    if ([errorCategory isEqualToString:@"rollback_failed"]) {
+        return PadL(@"回退未完成，请先检查启动文件。", @"Rollback did not complete. Check the boot files.");
+    }
+    if ([errorCategory isEqualToString:@"cancelled"] && !isRollback) {
+        return PadL(@"更新已暂停，下载进度已保存。", @"Update paused. Download progress saved.");
+    }
+    /* 服务端的友好消息也可能是固定中文。按类别复用更新窗口的双语映射。 */
+    if (PadHasOtaErrorCategory(errorCategory) || trimmed.length == 0 || diagnostic) {
+        return CaihongOtaFriendlyErrorText(errorCategory, isRollback, PadPrefersChinese());
+    }
+    return trimmed;
+}
+
+static NSString *PadOtaDaemonMessage(CaihongOtaSnapshot *snap, NSString *rawMsg) {
+    NSString *category = snap.errorCategory;
+    if (snap.state == CaihongOtaCancelled) category = @"cancelled";
+    if (snap.state == CaihongOtaError && !PadHasOtaErrorCategory(category)) {
+        category = snap.isRollback ? @"rollback_failed" : @"update_failed";
+    }
+    if (PadHasOtaErrorCategory(category)) {
+        return PadSanitizedOtaUserMessage(rawMsg, category, snap.isRollback);
+    }
+    if (snap.state == CaihongOtaIdle) return @"";
+    if (snap.state == CaihongOtaDone) return PadLocalizedOtaStageForJob(@"done", 100, snap.isRollback);
+    /* 暂停请求生效前，服务仍报告原下载阶段。 */
+    if ([rawMsg isEqualToString:@"正在安全暂停并保存已下载进度"]) {
+        return PadL(@"正在暂停并保存下载进度…", @"Pausing and saving progress…");
+    }
+    if (snap.retry > 0) {
+        return snap.maxRetry > 0
+            ? [NSString stringWithFormat:PadL(@"正在重试 %d/%d…", @"Retry %d of %d…"), snap.retry, snap.maxRetry]
+            : [NSString stringWithFormat:PadL(@"正在第 %d 次重试…", @"Retry %d…"), snap.retry];
+    }
+    return PadLocalizedOtaStageForJob(snap.stage ?: @"", snap.percent, snap.isRollback);
+}
+
+static void PadSetOtaSnapshotJob(CaihongOtaSnapshot *snap, BOOL isRollback) {
+    if (snap.isRollback == isRollback) return;
+    snap.isRollback = isRollback;
+    snap.message = PadOtaDaemonMessage(snap, nil);
 }
 
 static BOOL PadReadSysctlInt(const char *name, int *outVal) {
@@ -332,6 +433,75 @@ static NSString *PadBootdRequest(NSString *command, NSString **errorOut) {
         return nil;
     }
     return reply;
+}
+
+static NSString *PadLocalizedBootdError(NSString *rawErr) {
+    NSString *trimmed = [rawErr isKindOfClass:[NSString class]]
+        ? [rawErr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    if ([trimmed hasPrefix:@"ERR "]) {
+        trimmed = [[trimmed substringFromIndex:4]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    } else if ([trimmed isEqualToString:@"ERR"]) {
+        trimmed = @"";
+    }
+    if ([trimmed isEqualToString:@"busy"] || [trimmed isEqualToString:@"updating"]) {
+        return PadL(@"已有更新或回退任务正在进行中，请等待当前任务完成。",
+                    @"An update or rollback task is already in progress.");
+    }
+    if ([trimmed isEqualToString:@"committing"] || [trimmed isEqualToString:@"critical_stage"]) {
+        return PadL(@"已进入关键写入或回退阶段，无法取消。",
+                    @"Cannot cancel during a critical write or rollback stage.");
+    }
+    if ([trimmed isEqualToString:@"ota-rollback"]) {
+        return PadL(@"无法启动版本回退，请确认存在可用的上一版本备份。",
+                    @"Unable to start rollback. Verify a valid previous backup exists.");
+    }
+    if ([trimmed isEqualToString:@"ota-start"]) {
+        return PadL(@"无法启动在线更新，请稍后重试。",
+                    @"Unable to start the online update. Please try again.");
+    }
+    if ([trimmed isEqualToString:@"invalid version"]) {
+        return PadL(@"目标版本号无效，请重新检查更新后再试。",
+                    @"The target version is invalid. Please check for updates again.");
+    }
+    if ([trimmed isEqualToString:@"unauthorized"]) {
+        return PadL(@"当前会话无权执行此操作，请重新登录后重试。",
+                    @"Current session is not authorized for this operation.");
+    }
+    if ([trimmed isEqualToString:@"set-next"]) {
+        return PadL(@"未能写入下次启动目标，请稍后重试。",
+                    @"Failed to set the next boot target. Please try again.");
+    }
+    if ([trimmed isEqualToString:@"status"] || [trimmed isEqualToString:@"ota-detail"] ||
+        [trimmed isEqualToString:@"invalid command"]) {
+        return PadL(@"后台引导服务暂不可用，请稍后重试。",
+                    @"The boot service is temporarily unavailable. Please try again.");
+    }
+    if (trimmed.length == 0) {
+        return PadL(@"操作未能完成，请稍后重试。", @"The operation could not be completed. Please try again.");
+    }
+    if (CaihongOtaStringHasRawTechDetail(trimmed)) {
+        NSLog(@"[PadCompanion] bootd diagnostic detail: %@", trimmed);
+        return PadL(@"后台引导服务返回异常，请稍后重试。",
+                    @"The boot service reported an error. Please try again.");
+    }
+    /* 隐藏未识别的错误码和英文界面下未翻译的服务消息。 */
+    BOOL hasNonAscii = NO;
+    for (NSUInteger i = 0; i < trimmed.length; ++i) {
+        if ([trimmed characterAtIndex:i] > 0x7F) {
+            hasNonAscii = YES;
+            break;
+        }
+    }
+    if ((hasNonAscii && !PadPrefersChinese()) ||
+        (!hasNonAscii && ([trimmed rangeOfString:@"_"].location != NSNotFound ||
+                          [trimmed rangeOfString:@"ota-"].location != NSNotFound ||
+                          [trimmed rangeOfString:@" "].location == NSNotFound))) {
+        return PadL(@"后台引导服务返回异常，请稍后重试。",
+                    @"The boot service reported an error. Please try again.");
+    }
+    return trimmed;
 }
 
 static PadBatteryMetrics PadReadBatteryMetrics(void) {
@@ -729,6 +899,572 @@ static void PadMigrateDockThreeFingerGesturesOnce(void) {
     }
 }
 
+static int64_t PadMonotonicNowMs(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void PadTerminateTaskWithGrace(NSTask *task, dispatch_semaphore_t exitSem) {
+    if (!task) return;
+    if (task.isRunning) {
+        [task terminate];
+        if (dispatch_semaphore_wait(exitSem,
+                                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC))) != 0) {
+            pid_t pid = task.processIdentifier;
+            if (pid > 0 && task.isRunning) {
+                kill(pid, SIGKILL);
+                (void)dispatch_semaphore_wait(exitSem,
+                                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)));
+            }
+        }
+    }
+}
+
+/*
+ * 带单调时钟超时与有界流式扫描的子进程执行器（防止管道满死锁或内存膨胀）。
+ * 仅当子进程正常读取至 EOF（如需扫描）且以退出码 0 正常结束时返回 YES。
+ */
+static BOOL PadRunBoundedTaskScan(NSString *execPath,
+                                  NSArray<NSString *> *args,
+                                  int64_t timeoutMs,
+                                  size_t maxScanBytes,
+                                  const char *needle,
+                                  BOOL *outMatched) {
+    if (outMatched) *outMatched = NO;
+    if (execPath.length == 0 || timeoutMs <= 0) return NO;
+    if (access(execPath.fileSystemRepresentation, X_OK) != 0) return NO;
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:execPath];
+    task.arguments = args ?: @[];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+
+    NSPipe *pipe = nil;
+    if (needle != NULL && needle[0] != '\0') {
+        pipe = [NSPipe pipe];
+        task.standardOutput = pipe;
+    } else {
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    }
+
+    dispatch_semaphore_t exitSem = dispatch_semaphore_create(0);
+    task.terminationHandler = ^(NSTask *terminatedTask) {
+        (void)terminatedTask;
+        dispatch_semaphore_signal(exitSem);
+    };
+
+    NSError *launchErr = nil;
+    if (![task launchAndReturnError:&launchErr]) {
+        task.terminationHandler = nil;
+        return NO;
+    }
+    if (pipe) {
+        (void)[pipe.fileHandleForWriting closeAndReturnError:nil];
+    }
+
+    const int64_t deadlineMs = PadMonotonicNowMs() + timeoutMs;
+    BOOL matched = NO;
+
+    if (pipe) {
+        int fd = pipe.fileHandleForReading.fileDescriptor;
+        if (fd < 0) {
+            PadTerminateTaskWithGrace(task, exitSem);
+            return NO;
+        }
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        }
+
+        const size_t needleLen = strlen(needle);
+        const size_t overlapCap = (needleLen > 1) ? (needleLen - 1) : 0;
+        if (overlapCap > 256) {
+            (void)[pipe.fileHandleForReading closeAndReturnError:nil];
+            PadTerminateTaskWithGrace(task, exitSem);
+            return NO;
+        }
+
+        char buf[8192 + 256];
+        size_t carryLen = 0;
+        size_t totalBytes = 0;
+        BOOL eofReached = NO;
+        BOOL failed = NO;
+
+        for (;;) {
+            int64_t remMs = deadlineMs - PadMonotonicNowMs();
+            if (remMs <= 0) {
+                failed = YES;
+                break;
+            }
+            int pollMs = (remMs > 1000) ? 1000 : (int)remMs;
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+
+            int prc = poll(&pfd, 1, pollMs);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                failed = YES;
+                break;
+            }
+            if (prc == 0) continue;
+
+            if (pfd.revents & (POLLIN | POLLHUP)) {
+                ssize_t n = read(fd, buf + carryLen, 8192);
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN) continue;
+                    failed = YES;
+                    break;
+                }
+                if (n == 0) {
+                    eofReached = YES;
+                    break;
+                }
+                size_t chunk = (size_t)n;
+                if (maxScanBytes > 0 && chunk > maxScanBytes - totalBytes) {
+                    failed = YES;
+                    break;
+                }
+                totalBytes += chunk;
+
+                size_t avail = carryLen + chunk;
+                if (!matched && avail >= needleLen) {
+                    if (memmem(buf, avail, needle, needleLen) != NULL) {
+                        matched = YES;
+                    }
+                }
+                size_t keep = (overlapCap > 0) ? ((avail < overlapCap) ? avail : overlapCap) : 0;
+                if (keep > 0) {
+                    memmove(buf, buf + avail - keep, keep);
+                }
+                carryLen = keep;
+            } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+                failed = YES;
+                break;
+            }
+        }
+
+        (void)[pipe.fileHandleForReading closeAndReturnError:nil];
+        if (failed || !eofReached) {
+            PadTerminateTaskWithGrace(task, exitSem);
+            return NO;
+        }
+    }
+
+    int64_t waitRemMs = deadlineMs - PadMonotonicNowMs();
+    dispatch_time_t waitUntil = (waitRemMs > 0)
+        ? dispatch_time(DISPATCH_TIME_NOW, waitRemMs * (int64_t)NSEC_PER_MSEC)
+        : DISPATCH_TIME_NOW;
+    if (dispatch_semaphore_wait(exitSem, waitUntil) != 0) {
+        PadTerminateTaskWithGrace(task, exitSem);
+        return NO;
+    }
+
+    if (task.terminationReason != NSTaskTerminationReasonExit || task.terminationStatus != 0) {
+        return NO;
+    }
+    if (outMatched) *outMatched = matched;
+    return YES;
+}
+
+/* 校验缓存根目录是否属于白名单（~/Library/Caches 或 Darwin 用户临时缓存目录），显式拒绝跨应用容器路径。 */
+static BOOL PadIsAllowedCacheRootPath(NSString *cacheRoot, BOOL *outIsDarwinTemp) {
+    if (outIsDarwinTemp) *outIsDarwinTemp = NO;
+    if (cacheRoot.length <= 1 || ![cacheRoot hasPrefix:@"/"]) return NO;
+    if ([cacheRoot containsString:@"/../"] || [cacheRoot hasSuffix:@"/.."]) return NO;
+    if ([cacheRoot containsString:@"/Library/Containers/"] ||
+        [cacheRoot containsString:@"/Library/Group Containers/"]) {
+        return NO;
+    }
+    if ([cacheRoot hasSuffix:@"/Library/Caches"] &&
+        ![cacheRoot isEqualToString:@"/Library/Caches"]) {
+        return YES;
+    }
+    if ([cacheRoot hasPrefix:@"/private/var/folders/"] || [cacheRoot hasPrefix:@"/var/folders/"]) {
+        if (outIsDarwinTemp) *outIsDarwinTemp = YES;
+        return YES;
+    }
+    return NO;
+}
+
+/* 逐级 lstat 校验目标子目录：每一级均为真实目录（S_ISDIR）且非符号链接，拒绝路径穿越。 */
+static NSString *PadResolveVerifiedSubdir(NSString *baseDir,
+                                          NSArray<NSString *> *components,
+                                          BOOL *outExists) {
+    if (outExists) *outExists = NO;
+    if (baseDir.length <= 1 || ![baseDir hasPrefix:@"/"] || components.count == 0) {
+        return nil;
+    }
+
+    struct stat st;
+    if (lstat(baseDir.fileSystemRepresentation, &st) != 0) {
+        if (outExists) *outExists = (errno != ENOENT);
+        return nil;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (outExists) *outExists = YES;
+        return nil;
+    }
+
+    NSString *cur = baseDir;
+    for (NSString *comp in components) {
+        if (comp.length == 0 ||
+            [comp containsString:@"/"] ||
+            [comp isEqualToString:@"."] ||
+            [comp isEqualToString:@".."]) {
+            if (outExists) *outExists = YES;
+            return nil;
+        }
+        cur = [cur stringByAppendingPathComponent:comp];
+        if (lstat(cur.fileSystemRepresentation, &st) != 0) {
+            if (outExists) *outExists = (errno != ENOENT);
+            return nil;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            if (outExists) *outExists = YES;
+            return nil;
+        }
+    }
+
+    if (outExists) *outExists = YES;
+    return cur;
+}
+
+/* 解析并逐级校验当前用户的 Darwin 临时缓存目录（/var/folders/... 或 /private/var/folders/...，且属主为当前 UID）。 */
+static NSString *PadResolveDarwinUserCacheDir(BOOL *outExists) {
+    if (outExists) *outExists = NO;
+    char rawBuf[PATH_MAX];
+    size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, rawBuf, sizeof(rawBuf));
+    if (len == 0 || len >= sizeof(rawBuf)) {
+        return nil;
+    }
+
+    size_t slen = strlen(rawBuf);
+    while (slen > 1 && rawBuf[slen - 1] == '/') {
+        rawBuf[--slen] = '\0';
+    }
+    NSString *rawPath = [NSString stringWithUTF8String:rawBuf];
+    if (rawPath.length == 0 || [rawPath containsString:@".."]) {
+        return nil;
+    }
+
+    NSString *relTail = nil;
+    if ([rawPath hasPrefix:@"/private/var/folders/"]) {
+        relTail = [rawPath substringFromIndex:[@"/private/var/folders/" length]];
+    } else if ([rawPath hasPrefix:@"/var/folders/"]) {
+        relTail = [rawPath substringFromIndex:[@"/var/folders/" length]];
+    } else {
+        return nil;
+    }
+    if (relTail.length == 0) {
+        return nil;
+    }
+
+    NSArray<NSString *> *parts = [relTail componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *components = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *part in parts) {
+        if (part.length == 0 || [part isEqualToString:@"."] || [part isEqualToString:@".."]) {
+            return nil;
+        }
+        [components addObject:part];
+    }
+    if (components.count == 0) {
+        return nil;
+    }
+
+    BOOL exists = NO;
+    NSString *verified = PadResolveVerifiedSubdir(@"/private/var/folders", components, &exists);
+    if (outExists) *outExists = exists;
+    if (!verified) {
+        return nil;
+    }
+
+    struct stat st;
+    if (lstat(verified.fileSystemRepresentation, &st) != 0) {
+        if (outExists) *outExists = (errno != ENOENT);
+        return nil;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+        return nil;
+    }
+    return verified;
+}
+
+static BOOL PadIsIgnorableCacheErrno(int errnum) {
+    return (errnum == ENOENT || errnum == EPERM || errnum == EACCES);
+}
+
+static BOOL PadIsIgnorableCacheRemovalError(NSError *err) {
+    if (!err) return NO;
+    if ([err.domain isEqualToString:NSCocoaErrorDomain]) {
+        if (err.code == NSFileNoSuchFileError ||
+            err.code == NSFileWriteNoPermissionError ||
+            err.code == NSFileReadNoPermissionError) {
+            return YES;
+        }
+    } else if ([err.domain isEqualToString:NSPOSIXErrorDomain]) {
+        if (err.code >= 0 && err.code <= INT_MAX && PadIsIgnorableCacheErrno((int)err.code)) {
+            return YES;
+        }
+    }
+    id underlying = err.userInfo[NSUnderlyingErrorKey];
+    if ([underlying isKindOfClass:[NSError class]]) {
+        NSError *uerr = (NSError *)underlying;
+        if ([uerr.domain isEqualToString:NSPOSIXErrorDomain] &&
+            uerr.code >= 0 && uerr.code <= INT_MAX &&
+            PadIsIgnorableCacheErrno((int)uerr.code)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/* 仅清理已校验缓存根下指定单段 com.apple.* 瞬态缓存项（拒绝路径穿越与符号链接跳转；不存在或权限被拒按非致命跳过）。 */
+static BOOL PadRemoveUserCacheEntry(NSString *cachesDir, NSString *entryName) {
+    BOOL isDarwinTemp = NO;
+    if (!PadIsAllowedCacheRootPath(cachesDir, &isDarwinTemp)) {
+        return NO;
+    }
+    if (entryName.length == 0 ||
+        [entryName containsString:@"/"] ||
+        [entryName isEqualToString:@"."] ||
+        [entryName isEqualToString:@".."] ||
+        ![entryName hasPrefix:@"com.apple."]) {
+        return NO;
+    }
+
+    struct stat cachesSt;
+    if (lstat(cachesDir.fileSystemRepresentation, &cachesSt) != 0) {
+        return PadIsIgnorableCacheErrno(errno);
+    }
+    if (!S_ISDIR(cachesSt.st_mode)) {
+        return NO;
+    }
+    if (isDarwinTemp && cachesSt.st_uid != getuid()) {
+        return NO;
+    }
+
+    NSString *target = [cachesDir stringByAppendingPathComponent:entryName];
+    struct stat st;
+    if (lstat(target.fileSystemRepresentation, &st) != 0) {
+        return PadIsIgnorableCacheErrno(errno);
+    }
+    if (S_ISLNK(st.st_mode)) {
+        return (unlink(target.fileSystemRepresentation) == 0 || PadIsIgnorableCacheErrno(errno));
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *err = nil;
+    if ([fm removeItemAtPath:target error:&err]) {
+        return YES;
+    }
+    return PadIsIgnorableCacheRemovalError(err);
+}
+
+/*
+ * 仅在前台 App Store 未运行时，向当前用户会话下 6 个商店地区配置后台守护进程发送温和 SIGTERM，
+ * 由 launchd 按需以干净内存重新拉起，不触碰系统登录守护、正在运行的前台商店会话或活动下载上下文。
+ */
+static void PadRefreshAppStoreDaemonsOnce(void) {
+    if ([NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.AppStore"].count > 0) {
+        return;
+    }
+    static const char *const kStoreDaemons[] = {
+        "appstoreagent",
+        "appstorecomponentsd",
+        "amsaccountsd",
+        "amsengagementd",
+        "commerce",
+        "storeaccountd",
+    };
+    const uid_t myUid = getuid();
+    const pid_t myPid = getpid();
+
+    int bytesNeeded = proc_listpids(PROC_UID_ONLY, (uint32_t)myUid, NULL, 0);
+    if (bytesNeeded <= 0) return;
+    size_t count = (size_t)bytesNeeded / sizeof(pid_t) + 64u;
+    if (count > 32768u) count = 32768u;
+    pid_t *pids = (pid_t *)calloc(count, sizeof(pid_t));
+    if (!pids) return;
+
+    int filledBytes = proc_listpids(PROC_UID_ONLY, (uint32_t)myUid, pids, (int)(count * sizeof(pid_t)));
+    if (filledBytes > 0) {
+        size_t actual = (size_t)filledBytes / sizeof(pid_t);
+        if (actual > count) actual = count;
+        for (size_t i = 0; i < actual; ++i) {
+            pid_t pid = pids[i];
+            if (pid <= 1 || pid == myPid) continue;
+
+            struct proc_bsdinfo bsdInfo;
+            memset(&bsdInfo, 0, sizeof(bsdInfo));
+            if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, (int)sizeof(bsdInfo)) != (int)sizeof(bsdInfo)) {
+                continue;
+            }
+            if (bsdInfo.pbi_uid != myUid) continue;
+
+            char pathBuf[PROC_PIDPATHINFO_MAXSIZE];
+            int pathLen = proc_pidpath(pid, pathBuf, (uint32_t)sizeof(pathBuf));
+            if (pathLen <= 0 || (size_t)pathLen >= sizeof(pathBuf)) continue;
+            pathBuf[pathLen] = '\0';
+
+            if (strncmp(pathBuf, "/System/Library/", 16) != 0 &&
+                strncmp(pathBuf, "/usr/libexec/", 13) != 0) {
+                continue;
+            }
+            const char *slash = strrchr(pathBuf, '/');
+            const char *base = slash ? (slash + 1) : pathBuf;
+            if (base[0] == '\0') continue;
+
+            for (size_t k = 0; k < sizeof(kStoreDaemons) / sizeof(kStoreDaemons[0]); ++k) {
+                if (strcmp(base, kStoreDaemons[k]) == 0) {
+                    (void)kill(pid, SIGTERM);
+                    break;
+                }
+            }
+        }
+    }
+    free(pids);
+}
+
+/*
+ * 校验 DiskImageMounter 通过 LaunchServices 解析出的应用包路径位于
+ * /System/Library/CoreServices/ 下、不含 /System/Library/coreos/ 且目录真实存在。
+ */
+static BOOL PadIsDiskImageMounterInCoreServices(void) {
+    NSURL *url = [[NSWorkspace sharedWorkspace]
+        URLForApplicationWithBundleIdentifier:@"com.apple.DiskImageMounter"];
+    NSString *path = url.path;
+    if (path.length == 0 ||
+        ![path hasPrefix:@"/System/Library/CoreServices/"] ||
+        [path containsString:@"/System/Library/coreos/"]) {
+        return NO;
+    }
+    BOOL isDir = NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir;
+}
+
+/*
+ * 升级残留缓存一次性后台自愈：
+ * 1) LaunchServicesCoreosHealedV3：延迟 20 秒避开登录高峰，仅对 /System/Library/CoreServices/ 下
+ *    固定 5 个核心系统应用包定向执行轻量 lsregister -f 注册（杜绝全盘递归扫描风暴），复核
+ *    DiskImageMounter 落于 CoreServices 后清理图标缓存并落盘标记；
+ * 2) AppStoreRegionCacheHealedV3：若旧键 AppStoreRegionCacheHealedV2 已完成则直接迁移跳过；否则仅清理
+ *    2 类已校验缓存根（~/Library/Caches 与 Darwin 用户临时缓存目录）下 9 项商店瞬态缓存（保留
+ *    com.apple.appstoreagent 与 com.apple.storedownloadd 以保护活动下载数据库），并在前台 App Store
+ *    未运行时温和刷新后台守护进程。
+ */
+static void PadHealUpgradeCachesOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        static NSString *const kLsHealKey = @"LaunchServicesCoreosHealedV3";
+        static NSString *const kAppStoreHealKey = @"AppStoreRegionCacheHealedV3";
+        static NSString *const kAppStoreHealLegacyKey = @"AppStoreRegionCacheHealedV2";
+        static NSString *const kLsRegisterPath =
+            @"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        BOOL lsHealed = [defaults boolForKey:kLsHealKey];
+        BOOL storeHealed = [defaults boolForKey:kAppStoreHealKey];
+        if (!storeHealed && [defaults boolForKey:kAppStoreHealLegacyKey]) {
+            [defaults setBool:YES forKey:kAppStoreHealKey];
+            storeHealed = YES;
+        }
+        if (lsHealed && storeHealed) return;
+
+        dispatch_queue_attr_t attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        dispatch_queue_t healQueue = dispatch_queue_create("org.opd2404.companion.upgrade-heal", attr);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)), healQueue, ^{
+            @autoreleasepool {
+                NSUserDefaults *bgDefaults = [NSUserDefaults standardUserDefaults];
+                NSString *homeDir = NSHomeDirectory();
+                BOOL validHome = (homeDir.length > 1 && [homeDir hasPrefix:@"/"]);
+                BOOL userCachesExists = NO;
+                NSString *userCachesDir = validHome
+                    ? PadResolveVerifiedSubdir(homeDir, @[ @"Library", @"Caches" ], &userCachesExists)
+                    : nil;
+
+                if (![bgDefaults boolForKey:kLsHealKey] || !PadIsDiskImageMounterInCoreServices()) {
+                    NSArray<NSString *> *coreApps = @[
+                        @"/System/Library/CoreServices/DiskImageMounter.app",
+                        @"/System/Library/CoreServices/ArchiveUtility.app",
+                        @"/System/Library/CoreServices/Installer.app",
+                        @"/System/Library/CoreServices/CoreServicesUIAgent.app",
+                        @"/System/Library/CoreServices/Finder.app",
+                    ];
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    BOOL allTargetedOk = YES;
+                    for (NSString *appPath in coreApps) {
+                        BOOL isDir = NO;
+                        if (![fm fileExistsAtPath:appPath isDirectory:&isDir] || !isDir) {
+                            continue;
+                        }
+                        if (!PadRunBoundedTaskScan(kLsRegisterPath,
+                                                   @[ @"-f", appPath ],
+                                                   15000,
+                                                   0,
+                                                   NULL,
+                                                   NULL)) {
+                            allTargetedOk = NO;
+                        }
+                    }
+                    if (allTargetedOk && PadIsDiskImageMounterInCoreServices()) {
+                        if (userCachesDir.length > 0) {
+                            (void)PadRemoveUserCacheEntry(userCachesDir, @"com.apple.iconservices.store");
+                        }
+                        [bgDefaults setBool:YES forKey:kLsHealKey];
+                    }
+                }
+
+                if (![bgDefaults boolForKey:kAppStoreHealKey]) {
+                    if ([bgDefaults boolForKey:kAppStoreHealLegacyKey]) {
+                        [bgDefaults setBool:YES forKey:kAppStoreHealKey];
+                    } else if (validHome) {
+                        NSMutableArray<NSString *> *cacheRoots = [NSMutableArray array];
+                        if (userCachesDir.length > 0) {
+                            [cacheRoots addObject:userCachesDir];
+                        }
+
+                        BOOL darwinExists = NO;
+                        NSString *darwinCaches = PadResolveDarwinUserCacheDir(&darwinExists);
+                        if (darwinCaches.length > 0) {
+                            [cacheRoots addObject:darwinCaches];
+                        }
+
+                        NSArray<NSString *> *storeCacheEntries = @[
+                            @"com.apple.appstore",
+                            @"com.apple.AppStore",
+                            @"com.apple.appstorecomponentsd",
+                            @"com.apple.amsaccountsd",
+                            @"com.apple.amsengagementd",
+                            @"com.apple.AppleMediaServices",
+                            @"com.apple.commerce",
+                            @"com.apple.storeaccountd",
+                            @"com.apple.storeuid",
+                        ];
+
+                        BOOL allCleaned = YES;
+                        for (NSString *rootDir in cacheRoots) {
+                            for (NSString *entry in storeCacheEntries) {
+                                if (!PadRemoveUserCacheEntry(rootDir, entry) &&
+                                    !PadRemoveUserCacheEntry(rootDir, entry)) {
+                                    allCleaned = NO;
+                                }
+                            }
+                        }
+                        PadRefreshAppStoreDaemonsOnce();
+                        if (allCleaned) {
+                            [bgDefaults setBool:YES forKey:kAppStoreHealKey];
+                        }
+                    }
+                }
+            }
+        });
+    });
+}
+
 static BOOL PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
     CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
                              locked ? kCFBooleanTrue : kCFBooleanFalse,
@@ -928,6 +1664,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) IOPMAssertionID keepAwakeAssertion;
 @property (nonatomic, assign) BOOL showLiveTelemetry;
 @property (nonatomic, assign) BOOL expandDetails;
+@property (nonatomic, assign) int touchMode;
+@property (nonatomic, assign) int pogoPalmMs;
+@property (nonatomic, assign) BOOL touchWakeEnabled;
+@property (nonatomic, assign) int perfProfile;
+@property (nonatomic, assign) int autoSleepDelaySec;
+@property (nonatomic, assign) BOOL powerdInitialSyncDone;
+@property (nonatomic, assign) int powerdSyncRetries;
+@property (nonatomic, assign) uint64_t powerdMutationSeq;
+@property (nonatomic, strong) dispatch_queue_t powerdQueue;
 @property (nonatomic, assign) double refreshIntervalSec;
 @property (nonatomic, assign) BOOL displayAsleep;
 @property (nonatomic, assign) PadCpuTicks lastCpuTicks;
@@ -945,6 +1690,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) BOOL otaPollInFlight;
 @property (nonatomic, assign) BOOL bootPollInFlight;
 @property (nonatomic, assign) BOOL otaCommandPending;
+@property (nonatomic, assign) BOOL otaJobIsRollback;
 @property (nonatomic, assign) NSUInteger otaGeneration;
 @property (nonatomic, assign) PadUpdateState lastUpdateState;
 @property (nonatomic, copy) NSString *lastCheckedTag;
@@ -956,10 +1702,20 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, strong) dispatch_queue_t axQueue;
 @end
 
+typedef NS_ENUM(NSUInteger, PadPowerdSettingKey) {
+    PadPowerdSettingTouchMode = 0,
+    PadPowerdSettingPogoPalm = 1,
+    PadPowerdSettingTouchWake = 2,
+    PadPowerdSettingPerfProfile = 3,
+    PadPowerdSettingAutoSleep = 4,
+    PadPowerdSettingCount = 5,
+};
+
 @implementation PadCompanionController {
     PadScrollTapContext _scrollCtx;
     CaihongTelemetrySnapshot _latestSnapshot;
     CaihongBarDisplayPrefs _barPrefs;
+    uint64_t _powerdKeySeq[PadPowerdSettingCount];
 }
 
 - (void)loadBarDisplayPreferences {
@@ -1034,6 +1790,195 @@ static NSImage *PadCreateMenuBarIcon(void) {
     });
 }
 
+static BOOL PadPowerdRequest(NSString *command, NSString **replyOut) {
+    if (!command.length) return NO;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+
+    int noSigPipe = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+    /* 覆盖服务端 200 ms 排队和 800 ms 提交等待，并为回包留出余量。 */
+    const struct timeval receiveTimeout = { .tv_sec = 1, .tv_usec = 500000 };
+    const struct timeval sendTimeout = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, sizeof(receiveTimeout));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_len = sizeof(addr);
+    strlcpy(addr.sun_path, OPD2404_POWERD_SOCKET_PATH, sizeof(addr.sun_path));
+
+    while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return NO;
+    }
+
+    NSString *line = [command stringByAppendingString:@"\n"];
+    NSData *payload = [line dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *bytes = (const uint8_t *)payload.bytes;
+    size_t sent = 0;
+    while (sent < payload.length) {
+        ssize_t n = write(fd, bytes + sent, payload.length - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return NO;
+        }
+        if (n == 0) {
+            close(fd);
+            return NO;
+        }
+        sent += (size_t)n;
+    }
+
+    char buf[256];
+    size_t used = 0;
+    BOOL sawNewline = NO;
+    while (used < sizeof(buf) - 1) {
+        ssize_t n = read(fd, buf + used, sizeof(buf) - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        used += (size_t)n;
+        if (memchr(buf, '\n', used) != NULL) {
+            sawNewline = YES;
+            break;
+        }
+    }
+    close(fd);
+    if (!sawNewline) return NO;
+    buf[used] = '\0';
+    NSString *reply = [[NSString stringWithUTF8String:buf]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (replyOut) *replyOut = reply;
+    return [reply hasPrefix:@"OK"];
+}
+
+typedef NS_ENUM(NSInteger, PadPowerdSendResult) {
+    PadPowerdSendOK = 0,
+    PadPowerdSendApplyFailed = 1,
+    PadPowerdSendServiceUnavailable = 2,
+    PadPowerdSendTimeout = 3,
+    PadPowerdSendPending = 4,
+};
+
+static PadPowerdSendResult PadPowerdSendSet(NSString *command, const char *notifyName, uint64_t notifyState) {
+    NSString *reply = nil;
+    if (PadPowerdRequest(command, &reply)) {
+        return PadPowerdSendOK;
+    }
+    if (reply.length > 0) {
+        if ([reply isEqualToString:@"ERR pending"]) {
+            return PadPowerdSendPending;
+        }
+        NSLog(@"[PadCompanion] powerd rejected '%@': %@", command, reply);
+        if ([reply isEqualToString:@"ERR timeout"] || [reply hasPrefix:@"ERR timeout "]) {
+            return PadPowerdSendTimeout;
+        }
+        if ([reply isEqualToString:@"ERR apply_failed"] || [reply hasPrefix:@"ERR apply_failed "]) {
+            return PadPowerdSendApplyFailed;
+        }
+        return PadPowerdSendServiceUnavailable;
+    }
+    if (notifyName && notifyName[0] != '\0') {
+        int token = NOTIFY_TOKEN_INVALID;
+        if (notify_register_check(notifyName, &token) == NOTIFY_STATUS_OK &&
+            token != NOTIFY_TOKEN_INVALID) {
+            (void)notify_set_state(token, notifyState);
+            (void)notify_post(notifyName);
+            (void)notify_cancel(token);
+        }
+    }
+    return PadPowerdSendServiceUnavailable;
+}
+
+static void PadBroadcastAutoSleepDelay(int sec) {
+    NSString *cmd = [NSString stringWithFormat:@"set auto_sleep %d", opd2404_auto_sleep_bucket_sec(sec)];
+    (void)PadPowerdSendSet(cmd, OPD2404_AUTO_SLEEP_NOTIFY_NAME, opd2404_auto_sleep_pack_notify_state(sec));
+}
+
+static void PadBroadcastPerfProfile(int profile) {
+    NSString *cmd = [NSString stringWithFormat:@"set perf %d", opd2404_perf_profile_bucket(profile)];
+    (void)PadPowerdSendSet(cmd, OPD2404_PERF_NOTIFY_NAME, opd2404_perf_pack_notify_state(profile));
+}
+
+static void PadBroadcastTouchMode(int mode) {
+    NSString *cmd = [NSString stringWithFormat:@"set touch_mode %d", opd2404_touch_mode_bucket(mode)];
+    (void)PadPowerdSendSet(cmd, OPD2404_TOUCH_MODE_NOTIFY_NAME, opd2404_touch_mode_pack_notify_state(mode));
+}
+
+static void PadBroadcastPogoPalmMs(int ms) {
+    NSString *cmd = [NSString stringWithFormat:@"set pogo_palm_ms %d", opd2404_pogo_palm_bucket_ms(ms)];
+    (void)PadPowerdSendSet(cmd, OPD2404_POGO_PALM_NOTIFY_NAME, opd2404_pogo_palm_pack_notify(ms));
+}
+
+static void PadBroadcastTouchWake(BOOL enabled) {
+    NSString *cmd = [NSString stringWithFormat:@"set touch_wake %d", enabled ? 1 : 0];
+    (void)PadPowerdSendSet(cmd, OPD2404_TOUCH_WAKE_NOTIFY_NAME, opd2404_touch_wake_pack_notify(enabled ? 1 : 0));
+}
+
+/* 启用纯平板虚拟触控板前确保 macOS 轻点点击与双指右键已开启，避免无物理按键时无法点击切回 */
+static void PadEnsureTrackpadTapToClickEnabled(void) {
+    BOOL changed = NO;
+    NSArray<NSString *> *domains = @[
+        @"com.apple.AppleMultitouchTrackpad",
+        @"com.apple.driver.AppleBluetoothMultitouch.trackpad",
+    ];
+    NSArray<NSString *> *keys = @[ @"Clicking", @"TrackpadRightClick" ];
+    for (NSString *domain in domains) {
+        CFStringRef cfDomain = (__bridge CFStringRef)domain;
+        CFPreferencesAppSynchronize(cfDomain);
+        BOOL domainChanged = NO;
+        for (NSString *key in keys) {
+            CFStringRef cfKey = (__bridge CFStringRef)key;
+            Boolean valid = false;
+            Boolean cur = CFPreferencesGetAppBooleanValue(cfKey, cfDomain, &valid);
+            if (!valid || !cur) {
+                CFPreferencesSetAppValue(cfKey, kCFBooleanTrue, cfDomain);
+                domainChanged = YES;
+            }
+        }
+        if (domainChanged) {
+            CFPreferencesAppSynchronize(cfDomain);
+            changed = YES;
+        }
+    }
+
+    CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+    Boolean tapValid = false;
+    CFIndex tapBehavior = CFPreferencesGetAppIntegerValue(CFSTR("com.apple.mouse.tapBehavior"),
+                                                          kCFPreferencesAnyApplication, &tapValid);
+    if (!tapValid || tapBehavior != 1) {
+        CFPreferencesSetAppValue(CFSTR("com.apple.mouse.tapBehavior"),
+                                 (__bridge CFNumberRef)@1,
+                                 kCFPreferencesAnyApplication);
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        changed = YES;
+    }
+
+    if (!changed) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static const char *const kActivate =
+            "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings";
+        if (access(kActivate, X_OK) != 0) return;
+        NSTask *task = [[NSTask alloc] init];
+        task.launchPath = [NSString stringWithUTF8String:kActivate];
+        task.arguments = @[ @"-u" ];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        @try {
+            [task launch];
+            [task waitUntilExit];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    });
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     PadLoadDynamicSymbols();
@@ -1046,6 +1991,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.metricsCollector = [[CaihongMetricsCollector alloc] init];
     self.barRenderer = [[CaihongMenuBarRenderer alloc] init];
     self.otaPollQueue = dispatch_queue_create("org.opd2404.companion.ota-poll", DISPATCH_QUEUE_SERIAL);
+    self.powerdQueue = dispatch_queue_create("org.opd2404.companion.powerd", DISPATCH_QUEUE_SERIAL);
     dispatch_queue_attr_t teleAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     self.telemetryQueue = dispatch_queue_create("org.opd2404.companion.telemetry", teleAttr);
 
@@ -1071,6 +2017,39 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if ([defaults boolForKey:@OPD2404_COMPANION_PREF_KEEP_AWAKE]) {
         [self setKeepAwakeEnabled:YES persist:NO];
     }
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_TOUCH_MODE] != nil) {
+        self.touchMode = opd2404_touch_mode_bucket(
+            (int)[defaults integerForKey:@OPD2404_COMPANION_PREF_TOUCH_MODE]);
+    } else {
+        self.touchMode = OPD2404_TOUCH_MODE_DEFAULT;
+    }
+    if (self.touchMode == 1) {
+        PadEnsureTrackpadTapToClickEnabled();
+    }
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS] != nil) {
+        self.pogoPalmMs = opd2404_pogo_palm_bucket_ms(
+            (int)[defaults integerForKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS]);
+    } else {
+        self.pogoPalmMs = OPD2404_POGO_PALM_DEFAULT_MS;
+    }
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE] != nil) {
+        self.touchWakeEnabled = [defaults boolForKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE];
+    } else {
+        self.touchWakeEnabled = (OPD2404_TOUCH_WAKE_DEFAULT != 0);
+    }
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_PERF_PROFILE] != nil) {
+        self.perfProfile = opd2404_perf_profile_bucket(
+            (int)[defaults integerForKey:@OPD2404_COMPANION_PREF_PERF_PROFILE]);
+    } else {
+        self.perfProfile = OPD2404_PERF_DEFAULT_PROFILE;
+    }
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC] != nil) {
+        self.autoSleepDelaySec = opd2404_auto_sleep_bucket_sec(
+            (int)[defaults integerForKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC]);
+    } else {
+        self.autoSleepDelaySec = OPD2404_AUTO_SLEEP_DEFAULT_SEC;
+    }
+    [self syncPreferencesWithPowerdAllowRetry:YES];
     [self loadBarDisplayPreferences];
     self.allowPrereleaseUpdates = [defaults boolForKey:@OPD2404_COMPANION_PREF_BETA_CHANNEL];
     if ([defaults objectForKey:@OPD2404_COMPANION_PREF_FIT_WINDOWS] != nil) {
@@ -1094,6 +2073,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
                name:@OPD2404_ROTATE_DID_CHANGE_NOTIFY
              object:nil];
     PadMigrateDockThreeFingerGesturesOnce();
+    PadHealUpgradeCachesOnce();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         PadReconcileICloudSyncAgents();
@@ -1194,15 +2174,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (gAxTrusted && !gAxTrusted()) {
         if (promptUser) {
             [NSApp activateIgnoringOtherApps:YES];
-            NSString *appPath = [NSProcessInfo processInfo].arguments.firstObject ?: @"/private/var/ngpu/bin/pad-companion";
             NSAlert *alert = [[NSAlert alloc] init];
             alert.alertStyle = NSAlertStyleInformational;
             alert.messageText = PadL(@"需要辅助功能权限以分别反转滚动方向",
                                      @"Accessibility Permission Required for Scroll Direction");
-            alert.informativeText = [NSString stringWithFormat:
-                PadL(@"独立控制外接鼠标与触控板滚轮方向需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 勾选列表中的 PadCompanion（若未出现，点左下角“+”添加：%@）；\n3. 授权完成后，重新点击状态栏中的反转滚动开关即可生效。",
-                     @"Controlling mouse and trackpad scroll directions independently requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable PadCompanion (if missing, click '+' and add: %@);\n3. Toggle Reverse Mouse/Trackpad Scroll again to activate."),
-                appPath];
+            alert.informativeText = PadL(
+                @"独立控制外接鼠标与触控板滚轮方向需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 启用本控制面板的辅助功能权限；\n3. 授权完成后，重新开启滚动方向开关即可生效。",
+                @"Controlling mouse and trackpad scroll directions independently requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable Accessibility access for this control panel;\n3. Toggle the scroll direction option again to activate.");
             [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
             [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
             if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -1245,8 +2223,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (!popoverOpen && !self.showLiveTelemetry) {
         return;
     }
-    /* 面板打开时 2.0s 刷新，关闭时降频至后台设定间隔省电 */
-    NSTimeInterval interval = popoverOpen ? 2.0 : fmax(1.0, self.refreshIntervalSec);
+    /* 面板打开时尊重用户刷新档位，关闭时后台轮询不低于 5.0s 以进一步降功耗 */
+    NSTimeInterval interval = popoverOpen ? fmax(1.0, self.refreshIntervalSec) : fmax(5.0, self.refreshIntervalSec);
     __weak typeof(self) weakSelf = self;
     self.liveTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                      repeats:YES
@@ -1363,8 +2341,14 @@ static NSImage *PadCreateMenuBarIcon(void) {
     ctrl.updatingOnline = self.updatingOnline;
     ctrl.otaPercent = self.otaPercent;
     ctrl.otaRunState = self.otaSnapshot ? (int)self.otaSnapshot.state : 0;
+    ctrl.isRollback = self.otaJobIsRollback || (self.otaSnapshot != nil && self.otaSnapshot.isRollback);
     ctrl.updateState = self.lastUpdateState;
     ctrl.expandDetails = self.expandDetails;
+    ctrl.touchMode = self.touchMode;
+    ctrl.pogoPalmMs = self.pogoPalmMs;
+    ctrl.touchWakeEnabled = self.touchWakeEnabled;
+    ctrl.perfProfile = self.perfProfile;
+    ctrl.autoSleepDelaySec = self.autoSleepDelaySec;
     ctrl.refreshIntervalSec = self.refreshIntervalSec;
     ctrl.barPrefs = _barPrefs;
     return ctrl;
@@ -1374,20 +2358,22 @@ static NSImage *PadCreateMenuBarIcon(void) {
     if (!self.popoverController) return;
     NSString *ver = PadCurrentProjectVersion();
     NSString *stageText = @"";
+    BOOL isRollback = self.otaJobIsRollback || (self.otaSnapshot != nil && self.otaSnapshot.isRollback);
     if (self.otaSnapshot && self.otaSnapshot.state != CaihongOtaIdle) {
-        if (self.otaSnapshot.message.length > 0 && self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.retry > 0) {
-            stageText = self.otaSnapshot.message;
-        } else if (self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.bps > 0) {
+        if (PadHasOtaErrorCategory(self.otaSnapshot.errorCategory) ||
+            (self.otaSnapshot.message.length > 0 && self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.retry > 0)) {
+            stageText = PadSanitizedOtaUserMessage(self.otaSnapshot.message, self.otaSnapshot.errorCategory, isRollback);
+        } else if (!isRollback && self.otaSnapshot.state == CaihongOtaRunning && self.otaSnapshot.bps > 0) {
             stageText = [NSString stringWithFormat:@"%@ · %@/s",
-                         PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent),
+                         PadLocalizedOtaStageForJob(self.otaStage ?: @"", self.otaPercent, NO),
                          CaihongFormatBytesMB(self.otaSnapshot.bps)];
+        } else if (self.otaSnapshot.message.length > 0) {
+            stageText = PadSanitizedOtaUserMessage(self.otaSnapshot.message, self.otaSnapshot.errorCategory, isRollback);
         } else {
-            stageText = self.otaSnapshot.message.length > 0
-                ? self.otaSnapshot.message
-                : PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent);
+            stageText = PadLocalizedOtaStageForJob(self.otaStage ?: @"", self.otaPercent, isRollback);
         }
     } else if (self.updatingOnline) {
-        stageText = PadLocalizedOtaStage(self.otaStage ?: @"", self.otaPercent);
+        stageText = PadLocalizedOtaStageForJob(self.otaStage ?: @"", self.otaPercent, isRollback);
     }
     BOOL pendingBoot = (self.currentNextTarget.length > 0 && ![self.currentNextTarget isEqualToString:@"none"]);
     [self.popoverController updateWithSnapshot:&_latestSnapshot
@@ -1417,7 +2403,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 }
 
 - (void)refreshPopoverAndBarAsync {
-    [self refreshBootStatus];
+    /* 滚动期间或每 2 秒轮询不再重复拉起 boot-switch 子进程；仅在打开面板、手动刷新或切换启动项后查询。 */
     if (self.telemetryInFlight || !self.telemetryQueue) return;
     self.telemetryInFlight = YES;
     BOOL includeExpanded = self.expandDetails;
@@ -1459,9 +2445,154 @@ static NSImage *PadCreateMenuBarIcon(void) {
     });
 }
 
+- (void)syncPreferencesWithPowerdAllowRetry:(BOOL)allowRetry {
+    dispatch_queue_t q = self.powerdQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    const uint64_t reqSeq = self.powerdMutationSeq;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(q, ^{
+        NSString *reply = nil;
+        PadPowerdStatus st;
+        memset(&st, 0, sizeof(st));
+        BOOL ok = PadPowerdRequest(@"get", &reply) &&
+                  opd2404_powerd_parse_status_reply(reply.UTF8String, &st);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner) return;
+            if (!ok) {
+                if (allowRetry && owner.powerdSyncRetries < 5) {
+                    owner.powerdSyncRetries += 1;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (weakSelf && !weakSelf.powerdInitialSyncDone) {
+                            [weakSelf syncPreferencesWithPowerdAllowRetry:YES];
+                        }
+                    });
+                }
+                return;
+            }
+            if (owner.powerdMutationSeq != reqSeq) {
+                owner.powerdInitialSyncDone = YES;
+                return;
+            }
+            owner.powerdInitialSyncDone = YES;
+            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+
+            BOOL pushTouchMode = NO, pushPogoPalm = NO, pushTouchWake = NO, pushPerf = NO, pushAutoSleep = NO;
+            int touchModeVal = owner.touchMode;
+            int pogoPalmVal = owner.pogoPalmMs;
+            BOOL touchWakeVal = owner.touchWakeEnabled;
+            int perfVal = owner.perfProfile;
+            int autoSleepVal = owner.autoSleepDelaySec;
+
+            if ([defaults objectForKey:@OPD2404_COMPANION_PREF_TOUCH_MODE] == nil && st.has_touch_mode) {
+                owner.touchMode = st.touch_mode;
+                [defaults setInteger:st.touch_mode forKey:@OPD2404_COMPANION_PREF_TOUCH_MODE];
+            } else if (st.has_touch_mode && st.touch_mode != owner.touchMode) {
+                pushTouchMode = YES;
+            }
+
+            if ([defaults objectForKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS] == nil && st.has_pogo_palm) {
+                owner.pogoPalmMs = st.pogo_palm_ms;
+                [defaults setInteger:st.pogo_palm_ms forKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS];
+            } else if (st.has_pogo_palm && st.pogo_palm_ms != owner.pogoPalmMs) {
+                pushPogoPalm = YES;
+            }
+
+            if ([defaults objectForKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE] == nil && st.has_touch_wake) {
+                owner.touchWakeEnabled = (st.touch_wake != 0);
+                [defaults setBool:owner.touchWakeEnabled forKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE];
+            } else if (st.has_touch_wake && (st.touch_wake != 0) != owner.touchWakeEnabled) {
+                pushTouchWake = YES;
+            }
+
+            if ([defaults objectForKey:@OPD2404_COMPANION_PREF_PERF_PROFILE] == nil && st.has_perf) {
+                owner.perfProfile = st.perf_profile;
+                [defaults setInteger:st.perf_profile forKey:@OPD2404_COMPANION_PREF_PERF_PROFILE];
+            } else if (st.has_perf && st.perf_profile != owner.perfProfile) {
+                pushPerf = YES;
+            }
+
+            if ([defaults objectForKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC] == nil && st.has_auto_sleep) {
+                owner.autoSleepDelaySec = st.auto_sleep_sec;
+                [defaults setInteger:st.auto_sleep_sec forKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC];
+            } else if (st.has_auto_sleep && st.auto_sleep_sec != owner.autoSleepDelaySec) {
+                pushAutoSleep = YES;
+            }
+
+            if (pushTouchMode || pushPogoPalm || pushTouchWake || pushPerf || pushAutoSleep) {
+                dispatch_async(q, ^{
+                    if (pushTouchMode) PadBroadcastTouchMode(touchModeVal);
+                    if (pushPogoPalm) PadBroadcastPogoPalmMs(pogoPalmVal);
+                    if (pushTouchWake) PadBroadcastTouchWake(touchWakeVal);
+                    if (pushPerf) PadBroadcastPerfProfile(perfVal);
+                    if (pushAutoSleep) PadBroadcastAutoSleepDelay(autoSleepVal);
+                });
+            }
+
+            if (owner.touchMode == 1) {
+                PadEnsureTrackpadTapToClickEnabled();
+            }
+            if (owner.popover.isShown) {
+                [owner pushSnapshotToPopover];
+            }
+        });
+    });
+}
+
+- (void)refreshPreferencesFromPowerd {
+    dispatch_queue_t q = self.powerdQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    const uint64_t reqSeq = self.powerdMutationSeq;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(q, ^{
+        NSString *reply = nil;
+        PadPowerdStatus st;
+        if (!PadPowerdRequest(@"get", &reply) ||
+            !opd2404_powerd_parse_status_reply(reply.UTF8String, &st)) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner || owner.powerdMutationSeq != reqSeq) return;
+            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+            int prevTouchMode = owner.touchMode;
+            if (st.has_touch_mode) {
+                owner.touchMode = st.touch_mode;
+                [defaults setInteger:st.touch_mode forKey:@OPD2404_COMPANION_PREF_TOUCH_MODE];
+            }
+            if (st.has_pogo_palm) {
+                owner.pogoPalmMs = st.pogo_palm_ms;
+                [defaults setInteger:st.pogo_palm_ms forKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS];
+            }
+            if (st.has_touch_wake) {
+                owner.touchWakeEnabled = (st.touch_wake != 0);
+                [defaults setBool:owner.touchWakeEnabled forKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE];
+            }
+            if (st.has_perf) {
+                owner.perfProfile = st.perf_profile;
+                [defaults setInteger:st.perf_profile forKey:@OPD2404_COMPANION_PREF_PERF_PROFILE];
+            }
+            if (st.has_auto_sleep) {
+                owner.autoSleepDelaySec = st.auto_sleep_sec;
+                [defaults setInteger:st.auto_sleep_sec forKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC];
+            }
+            if (prevTouchMode != 1 && owner.touchMode == 1) {
+                PadEnsureTrackpadTapToClickEnabled();
+            }
+            if (owner.popover.isShown && !owner.popoverController.isLiveScrolling) {
+                [owner pushSnapshotToPopover];
+            }
+        });
+    });
+}
+
 - (void)openPopoverInCustomizeMode:(BOOL)customize {
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
+    if (!self.powerdInitialSyncDone) {
+        [self syncPreferencesWithPowerdAllowRetry:NO];
+    } else {
+        [self refreshPreferencesFromPowerd];
+    }
     self.popoverController.transitioning = NO;
     [self.popoverController setCustomizeMode:customize];
     [self refreshPopoverAndBar];
@@ -1485,6 +2616,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)popoverDidShow:(NSNotification *)notification {
     (void)notification;
     self.popoverController.transitioning = NO;
+    [self.popoverController resetTransientLayoutStateAndRebuild:YES];
     [self updateLiveTimer];
 }
 
@@ -1496,6 +2628,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)popoverDidClose:(NSNotification *)notification {
     self.popoverController.transitioning = NO;
     (void)notification;
+    [self.popoverController resetTransientLayoutStateAndRebuild:NO];
     [self.popoverController setCustomizeMode:NO];
     [self updateLiveTimer];
 }
@@ -1551,8 +2684,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)sendPowerCommand:(NSString *)command {
     [self requestBootCommand:command completion:^(NSString *reply, NSString *error) {
         if (!reply) {
-            [self presentControlError:[error isEqualToString:@"updating"]
-                ? PadL(@"更新仍在运行，请等待更新结束。", @"Wait for the update to finish.") : error];
+            [self presentControlError:PadLocalizedBootdError(error)];
         }
         [self refreshBootStatus];
     }];
@@ -1605,15 +2737,13 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)promptAccessibilityForWindowFit {
     [NSApp activateIgnoringOtherApps:YES];
-    NSString *appPath = [NSProcessInfo processInfo].arguments.firstObject ?: @"/private/var/ngpu/bin/pad-companion";
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = PadL(@"旋屏后自动收拢越界窗口需要辅助功能权限",
                              @"Accessibility Permission Required for Window Auto-Fit");
-    alert.informativeText = [NSString stringWithFormat:
-        PadL(@"收拢超出屏幕边界的应用窗口需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 勾选列表中的 PadCompanion（若未出现，点左下角“+”添加：%@）；\n3. 授权完成后，每次旋屏将自动整理越界窗口。",
-             @"Fitting off-screen application windows after display rotation requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable PadCompanion (if missing, click '+' and add: %@);\n3. Off-screen windows will automatically fit on future rotations."),
-        appPath];
+    alert.informativeText = PadL(
+        @"收拢超出屏幕边界的应用窗口需要辅助功能权限。\n\n操作步骤：\n1. 点击下方“打开系统设置”进入“隐私与安全性 > 辅助功能”；\n2. 启用本控制面板的辅助功能权限；\n3. 授权完成后，每次旋屏将自动整理越界窗口。",
+        @"Fitting off-screen application windows after display rotation requires Accessibility permission.\n\nSteps:\n1. Click Open Settings to go to Privacy & Security > Accessibility;\n2. Enable Accessibility access for this control panel;\n3. Off-screen windows will automatically fit on future rotations.");
     [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
     [alert addButtonWithTitle:PadL(@"稍后", @"Later")];
     if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -1903,6 +3033,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
                        errText:(NSString *)errText
                       expected:(int)expected
                         actual:(int)actual {
+    (void)errText;
+    (void)expected;
+    (void)actual;
     [self refreshAfterControlChange];
     if (outcome == PAD_PRIV_OK) return;
 
@@ -1916,23 +3049,19 @@ static NSImage *PadCreateMenuBarIcon(void) {
                                      @"No hardware setting was changed.");
     } else if (outcome == PAD_PRIV_VERIFY_READ_FAILED) {
         alert.messageText = [NSString stringWithFormat:
-            PadL(@"无法回读确认“%@”状态", @"Unable to Verify %@ State"), label];
-        alert.informativeText = PadL(@"授权命令已执行，但无法从内核回读该参数，请检查驱动是否已就绪。",
-                                     @"The privileged command completed, but the kernel parameter could not be read back to confirm.");
+            PadL(@"无法确认“%@”状态", @"Unable to Verify %@ State"), label];
+        alert.informativeText = PadL(@"设置已提交，但暂时无法读取最新状态，请稍后刷新面板确认。",
+                                     @"The change was submitted, but the updated status could not be confirmed yet.");
     } else if (outcome == PAD_PRIV_VERIFY_MISMATCH) {
         alert.messageText = [NSString stringWithFormat:
             PadL(@"“%@”未生效", @"%@ Did Not Take Effect"), label];
-        alert.informativeText = [NSString stringWithFormat:
-            PadL(@"命令已执行，但回读内核状态仍为 %d（目标 %d），请检查驱动日志或稍后重试。",
-                 @"Command completed, but kernel readback is still %d (expected %d). Check driver logs and retry."),
-            actual, expected];
+        alert.informativeText = PadL(@"设置未能生效，请确认硬件驱动已就绪后稍后重试。",
+                                     @"The setting did not take effect. Please try again later.");
     } else {
         alert.messageText = [NSString stringWithFormat:
-            PadL(@"执行“%@”失败", @"Failed to Apply %@"), label];
-        alert.informativeText = (errText.length > 0)
-            ? errText
-            : PadL(@"管理员授权进程未能完成，请重试或在终端执行对应命令。",
-                   @"The privileged helper did not complete. Retry or run the command in Terminal.");
+            PadL(@"应用“%@”失败", @"Failed to Apply %@"), label];
+        alert.informativeText = PadL(@"管理员授权未能完成，请稍后重试。",
+                                     @"Administrator authorization did not complete. Please try again.");
     }
     [alert addButtonWithTitle:PadL(@"好", @"OK")];
     [alert runModal];
@@ -1990,11 +3119,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
-        alert.messageText = PadL(@"未检测到手电筒控制组件", @"Rear Torch Utility Not Installed");
-        alert.informativeText = [NSString stringWithFormat:
-            PadL(@"未找到可执行文件 %s，请确认已安装包含 pad-torch 的新版驱动包。",
-                 @"Executable %s was not found. Ensure the latest driver bundle with pad-torch is installed."),
-            OPD2404_TORCH_BIN_PATH];
+        alert.messageText = PadL(@"后置手电筒功能暂不可用", @"Rear Torch Unavailable");
+        alert.informativeText = PadL(@"当前系统未安装手电筒控制组件，请更新至最新系统版本后重试。",
+                                     @"The rear torch component is not installed. Update your system and try again.");
         [alert addButtonWithTitle:PadL(@"好", @"OK")];
         [alert runModal];
         return;
@@ -2040,14 +3167,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
             NSAlert *alert = [[NSAlert alloc] init];
             alert.alertStyle = NSAlertStyleInformational;
             if (permDenied) {
-                NSString *cmdHint = (clamped == 0)
-                    ? [NSString stringWithFormat:@"sudo %s off", OPD2404_TORCH_BIN_PATH]
-                    : [NSString stringWithFormat:@"sudo %s on %d", OPD2404_TORCH_BIN_PATH, clamped];
                 alert.messageText = PadL(@"调节后置手电筒需要管理员权限", @"Administrator Privileges Required for Torch");
-                alert.informativeText = [NSString stringWithFormat:
-                    PadL(@"内核闪光灯接口需要管理员授权。点击“授权并应用”立即执行，或在终端运行：\n%@",
-                         @"Writing to the kernel torch interface requires administrator privileges. Click Authorize to apply now, or run:\n%@"),
-                    cmdHint];
+                alert.informativeText = PadL(@"调节后置手电筒亮度需要管理员授权，点击“授权并应用”即可立即生效。",
+                                             @"Adjusting the rear torch requires administrator privileges. Click Authorize & Apply to continue.");
                 [alert addButtonWithTitle:PadL(@"授权并应用", @"Authorize & Apply")];
                 [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
                 if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -2061,9 +3183,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 }
             } else {
                 alert.messageText = PadL(@"无法调节后置手电筒", @"Unable to Control Rear Torch");
-                alert.informativeText = errText.length > 0
-                    ? errText
-                    : PadL(@"请确认板级相机与闪光灯驱动已加载。", @"Verify the rear camera and flash driver is loaded.");
+                alert.informativeText = PadL(@"暂时无法控制后置闪光灯，请确认硬件驱动已就绪后重试。",
+                                             @"Unable to control the rear flash right now. Please try again later.");
                 [alert addButtonWithTitle:PadL(@"好", @"OK")];
                 [alert runModal];
             }
@@ -2105,11 +3226,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = [NSString stringWithFormat:
-            PadL(@"切换“%@”需要管理员权限", @"Administrator Privileges Required for %@"), label];
+            PadL(@"调整“%@”需要管理员权限", @"Administrator Privileges Required for %@"), label];
         alert.informativeText = [NSString stringWithFormat:
-            PadL(@"修改内核参数 %s=%d 需要管理员授权。点击“授权并应用”立即生效，或在终端执行：\nsudo sysctl -w %s=%d",
-                 @"Updating kernel parameter %s=%d requires administrator privileges. Click Authorize to apply now, or run:\nsudo sysctl -w %s=%d"),
-            key, val, key, val];
+            PadL(@"更改“%@”设置需要管理员授权，点击“授权并应用”即可立即生效。",
+                 @"Changing %@ requires administrator privileges. Click Authorize & Apply to continue."),
+            label];
         [alert addButtonWithTitle:PadL(@"授权并应用", @"Authorize & Apply")];
         [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
         if ([alert runModal] == NSAlertFirstButtonReturn) {
@@ -2124,9 +3245,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *fail = [[NSAlert alloc] init];
     fail.alertStyle = NSAlertStyleInformational;
-    fail.messageText = [NSString stringWithFormat:PadL(@"无法切换“%@”", @"Unable to Toggle %@"), label];
-    fail.informativeText = PadL(@"当前内核驱动未启用该控制接口，请更新至新版内核后重试。",
-                                @"This control interface is not active in the running kernel.");
+    fail.messageText = [NSString stringWithFormat:PadL(@"无法调整“%@”", @"Unable to Change %@"), label];
+    fail.informativeText = PadL(@"当前系统版本暂不支持此项硬件调节，请更新至新版系统后重试。",
+                                @"This hardware control is not supported in the current system version.");
     [fail addButtonWithTitle:PadL(@"好", @"OK")];
     [fail runModal];
 }
@@ -2186,8 +3307,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = PadL(@"按需升降软键盘需要辅助功能权限",
                                  @"Accessibility Permission Needed for Focus Auto-Show");
-        alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许 pad-osk 读取当前输入框焦点；未授权时将自动保持原有常驻模式以防无法输入。",
-                                     @"Allow pad-osk in System Settings > Privacy & Security > Accessibility to detect focused text inputs. Without permission, it safely falls back to always-on mode.");
+        alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许屏幕键盘服务检测输入框焦点；未授权时将自动保持常驻模式以确保正常输入。",
+                                     @"Allow the on-screen keyboard service in System Settings > Privacy & Security > Accessibility to detect focused text inputs. Without permission, it stays in always-on mode.");
         [alert addButtonWithTitle:PadL(@"仍然启用", @"Enable Anyway")];
         [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
         NSModalResponse resp = [alert runModal];
@@ -2368,9 +3489,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
             [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:filePath]]];
         }
     } else {
+        NSLog(@"[PadCompanion] export diagnostics failed (%@): %@", filePath, writeErr);
         alert.alertStyle = NSAlertStyleWarning;
         alert.messageText = PadL(@"导出诊断报告失败", @"Failed to Export Diagnostics");
-        alert.informativeText = writeErr.localizedDescription ?: @"";
+        alert.informativeText = PadL(@"无法写入诊断报告文件，请检查桌面目录权限或磁盘空间后重试。",
+                                     @"Unable to save the diagnostics report. Check folder permissions and free space.");
         [alert runModal];
     }
 }
@@ -2407,7 +3530,11 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self pollOtaStatus];
 }
 
-- (CaihongOtaSnapshot *)fetchOtaSnapshotFromDaemon {
+- (CaihongOtaSnapshot *)fetchOtaSnapshotFromDaemonWithAllowPrerelease:(BOOL)allowPrerelease
+                                                        isRollbackOut:(BOOL *)isRollbackOut
+                                                   hasAuthoritativeJob:(BOOL *)hasAuthoritativeJobOut {
+    if (isRollbackOut) *isRollbackOut = NO;
+    if (hasAuthoritativeJobOut) *hasAuthoritativeJobOut = NO;
     NSString *err = nil;
     NSString *detailReply = PadBootdRequest(@"ota-detail", &err);
     if (detailReply && [detailReply hasPrefix:@"OK {"]) {
@@ -2429,12 +3556,12 @@ static NSImage *PadCreateMenuBarIcon(void) {
             snap.percent = [d[@"percent"] respondsToSelector:@selector(intValue)] ? [d[@"percent"] intValue] : 0;
             snap.exactPercent = [d[@"exact_percent"] respondsToSelector:@selector(intValue)] ? [d[@"exact_percent"] intValue] : snap.percent;
             snap.code = [d[@"code"] respondsToSelector:@selector(intValue)] ? [d[@"code"] intValue] : 0;
-            snap.allowPrerelease = [d[@"allow_prerelease"] respondsToSelector:@selector(boolValue)] ? [d[@"allow_prerelease"] boolValue] : self.allowPrereleaseUpdates;
+            snap.allowPrerelease = [d[@"allow_prerelease"] respondsToSelector:@selector(boolValue)] ? [d[@"allow_prerelease"] boolValue] : allowPrerelease;
             snap.stage = [d[@"stage"] isKindOfClass:[NSString class]] ? d[@"stage"] : @"";
             snap.failedStage = [d[@"failed_stage"] isKindOfClass:[NSString class]] ? d[@"failed_stage"] : @"";
+            snap.errorCategory = [d[@"error_category"] isKindOfClass:[NSString class]] ? d[@"error_category"] : @"";
             snap.version = [d[@"version"] isKindOfClass:[NSString class]] ? d[@"version"] : @"";
             snap.currentFile = [d[@"file"] isKindOfClass:[NSString class]] ? d[@"file"] : @"";
-            snap.message = [d[@"msg"] isKindOfClass:[NSString class]] ? d[@"msg"] : @"";
             snap.doneBytes = [d[@"done"] respondsToSelector:@selector(longLongValue)] ? [d[@"done"] longLongValue] : 0;
             snap.totalBytes = [d[@"total"] respondsToSelector:@selector(longLongValue)] ? [d[@"total"] longLongValue] : 0;
             snap.resumedBytes = [d[@"resumed"] respondsToSelector:@selector(longLongValue)] ? [d[@"resumed"] longLongValue] : 0;
@@ -2444,6 +3571,14 @@ static NSImage *PadCreateMenuBarIcon(void) {
             if (snap.exactPercent < snap.percent || snap.exactPercent > 100) snap.exactPercent = snap.percent;
             if (snap.doneBytes < 0 || snap.totalBytes < 0 || snap.resumedBytes < 0 || snap.bps < 0 ||
                 snap.retry < 0 || snap.maxRetry < 0 || snap.maxRetry > 1000 || snap.retry > 1000) return nil;
+            NSString *job = [d[@"job"] isKindOfClass:[NSString class]] ? d[@"job"] : @"";
+            BOOL isRb = [job isEqualToString:@"rollback"] || PadOtaSnapshotIndicatesRollback(snap);
+            if (snap.state == CaihongOtaIdle) isRb = NO;
+            snap.isRollback = isRb;
+            NSString *rawMsg = [d[@"msg"] isKindOfClass:[NSString class]] ? d[@"msg"] : @"";
+            snap.message = PadOtaDaemonMessage(snap, rawMsg);
+            if (isRollbackOut) *isRollbackOut = isRb;
+            if (hasAuthoritativeJobOut) *hasAuthoritativeJobOut = (job.length > 0);
             return snap;
         }
     }
@@ -2458,17 +3593,21 @@ static NSImage *PadCreateMenuBarIcon(void) {
         else if ([tok hasPrefix:@"stage="]) snap.stage = [tok substringFromIndex:6];
         else if ([tok hasPrefix:@"percent="]) snap.percent = [[tok substringFromIndex:8] intValue];
         else if ([tok hasPrefix:@"code="]) snap.code = [[tok substringFromIndex:5] intValue];
+        else if ([tok hasPrefix:@"error_category="]) snap.errorCategory = [tok substringFromIndex:@"error_category=".length];
     }
     if (snap.percent < 0 || snap.percent > 100 ||
         ![@[@"idle", @"running", @"done", @"error", @"cancelled"] containsObject:st]) return nil;
     snap.exactPercent = snap.percent;
-    snap.allowPrerelease = self.allowPrereleaseUpdates;
+    snap.allowPrerelease = allowPrerelease;
     if ([st isEqualToString:@"running"]) snap.state = CaihongOtaRunning;
     else if ([st isEqualToString:@"done"]) snap.state = CaihongOtaDone;
     else if ([st isEqualToString:@"cancelled"]) snap.state = CaihongOtaCancelled;
     else if ([st isEqualToString:@"error"]) snap.state = CaihongOtaError;
     else snap.state = CaihongOtaIdle;
-    snap.message = PadLocalizedOtaStage(snap.stage ?: @"", snap.percent);
+    BOOL legacyRollback = PadOtaSnapshotIndicatesRollback(snap);
+    snap.isRollback = legacyRollback;
+    snap.message = PadOtaDaemonMessage(snap, nil);
+    if (isRollbackOut) *isRollbackOut = legacyRollback;
     return snap;
 }
 
@@ -2485,11 +3624,17 @@ static NSImage *PadCreateMenuBarIcon(void) {
 
 - (void)pollOtaStatus {
     if (self.otaPollInFlight || self.otaCommandPending || !self.otaPollQueue) return;
+    /* 派发至后台串行队列前在主线程捕获渠道快照，避免跨线程直接读取属性 */
+    BOOL allowPrerelease = self.allowPrereleaseUpdates;
     NSUInteger generation = self.otaGeneration;
     self.otaPollInFlight = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.otaPollQueue, ^{
-        CaihongOtaSnapshot *snap = [weakSelf fetchOtaSnapshotFromDaemon];
+        BOOL daemonIsRollback = NO;
+        BOOL hasAuthoritativeJob = NO;
+        CaihongOtaSnapshot *snap = [weakSelf fetchOtaSnapshotFromDaemonWithAllowPrerelease:allowPrerelease
+                                                                             isRollbackOut:&daemonIsRollback
+                                                                        hasAuthoritativeJob:&hasAuthoritativeJob];
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
@@ -2508,22 +3653,43 @@ static NSImage *PadCreateMenuBarIcon(void) {
             }
 
             CaihongOtaRunState prevState = strongSelf.otaSnapshot ? strongSelf.otaSnapshot.state : CaihongOtaIdle;
+            if (snap.state == CaihongOtaIdle) {
+                /* 若上次仅为本地回退 IPC 启动失败且后台仍为空闲，保留本地回退失败终态供用户明确处理或清除 */
+                if (strongSelf.otaJobIsRollback && prevState == CaihongOtaError && !strongSelf.updatingOnline) {
+                    if (strongSelf.updateWindowController) {
+                        [strongSelf.updateWindowController applySnapshot:strongSelf.otaSnapshot currentVersion:PadCurrentProjectVersion()];
+                    }
+                    if (strongSelf.popover.isShown) [strongSelf pushSnapshotToPopover];
+                    return;
+                }
+                strongSelf.otaJobIsRollback = NO;
+                snap.isRollback = NO;
+            } else if (hasAuthoritativeJob) {
+                strongSelf.otaJobIsRollback = daemonIsRollback;
+                snap.isRollback = daemonIsRollback;
+            } else {
+                if (daemonIsRollback) {
+                    strongSelf.otaJobIsRollback = YES;
+                }
+                PadSetOtaSnapshotJob(snap, strongSelf.otaJobIsRollback);
+            }
             strongSelf.otaSnapshot = snap;
             strongSelf.otaPercent = snap.exactPercent > snap.percent ? snap.exactPercent : snap.percent;
             strongSelf.otaStage = snap.stage ?: @"";
             PadGhPart core[3];
             const char *pre = NULL;
-            if (snap.version.length > 0 && padGhVersion(snap.version.UTF8String, core, &pre)) {
+            if (!snap.isRollback && snap.version.length > 0 && padGhVersion(snap.version.UTF8String, core, &pre)) {
                 NSString *bare = [snap.version hasPrefix:@"v"] ? [snap.version substringFromIndex:1] : snap.version;
                 strongSelf.otaPendingTag = [@"v" stringByAppendingString:bare];
             }
-            if (snap.state != CaihongOtaIdle) {
+            if (!snap.isRollback && snap.state != CaihongOtaIdle) {
                 strongSelf.otaPendingPrerelease = snap.allowPrerelease;
             }
 
             if (snap.state == CaihongOtaIdle) {
                 if (strongSelf.updatingOnline || prevState != CaihongOtaIdle || strongSelf.updateWindowController.window.isVisible) {
                     strongSelf.updatingOnline = NO;
+                    strongSelf.otaJobIsRollback = NO;
                     [strongSelf.otaPollTimer invalidate];
                     strongSelf.otaPollTimer = nil;
                     [strongSelf refreshAfterControlChange];
@@ -2546,17 +3712,186 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 return;
             }
 
-            /* 完成、取消或失败：停止高频轮询，并在独立更新看板中直接呈现结果与一键重启/重试按钮 */
+            /* 完成、取消或失败：停止高频轮询，区分在线升级与版本回退并刷新引导槽状态 */
             [strongSelf.otaPollTimer invalidate];
             strongSelf.otaPollTimer = nil;
             strongSelf.updatingOnline = NO;
+            BOOL isRollback = snap.isRollback || strongSelf.otaJobIsRollback;
+            [strongSelf refreshBootStatus];
             [strongSelf refreshAfterControlChange];
+
+            if (isRollback) {
+                if (strongSelf.updateWindowController) {
+                    [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+                }
+                if (prevState == CaihongOtaRunning) {
+                    [NSApp activateIgnoringOtherApps:YES];
+                    NSAlert *res = [[NSAlert alloc] init];
+                    if (snap.state == CaihongOtaDone) {
+                        res.alertStyle = NSAlertStyleInformational;
+                        res.messageText = PadL(@"已切换至上一引导版本", @"Rolled Back to Previous Version");
+                        res.informativeText = PadSanitizedOtaUserMessage(
+                            snap.message.length > 0
+                                ? snap.message
+                                : PadL(@"启动文件校验通过，重启后即可进入上一版本。",
+                                       @"Boot files verified. Restart to boot the previous version."),
+                            snap.errorCategory, YES);
+                        [res addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
+                        [res addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
+                        if ([res runModal] == NSAlertFirstButtonReturn) {
+                            [strongSelf sendPowerCommand:@"restart macos"];
+                        }
+                    } else {
+                        res.alertStyle = NSAlertStyleWarning;
+                        res.messageText = PadL(@"回退未完成", @"Rollback Failed");
+                        res.informativeText = PadSanitizedOtaUserMessage(snap.message, snap.errorCategory, YES);
+                        [res addButtonWithTitle:PadL(@"好", @"OK")];
+                        [res runModal];
+                    }
+                }
+                return;
+            }
 
             [strongSelf ensureUpdateWindowController];
             [strongSelf.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
             if (prevState == CaihongOtaRunning) {
                 [strongSelf.updateWindowController showAndFocus];
             }
+        });
+    });
+}
+
+- (void)applySyncedDaemonOtaSnapshot:(CaihongOtaSnapshot *)snap
+                      daemonIsRollback:(BOOL)daemonIsRollback
+                   hasAuthoritativeJob:(BOOL)hasAuthoritativeJob
+                    defaultIsRollback:(BOOL)defaultIsRollback
+                         showRollbackUI:(BOOL)showRollbackUI {
+    BOOL effRollback = hasAuthoritativeJob ? daemonIsRollback : (daemonIsRollback || defaultIsRollback);
+    self.otaJobIsRollback = effRollback;
+    PadSetOtaSnapshotJob(snap, effRollback);
+    self.otaSnapshot = snap;
+    self.otaPercent = snap.exactPercent > snap.percent ? snap.exactPercent : snap.percent;
+    self.otaStage = snap.stage ?: @"";
+
+    if (snap.state == CaihongOtaRunning) {
+        self.updatingOnline = YES;
+        [self startOtaPolling];
+        if (!effRollback) [self ensureUpdateWindowController];
+        if (self.updateWindowController) {
+            [self.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+            if (!effRollback) [self.updateWindowController showAndFocus];
+        }
+        [self refreshAfterControlChange];
+        return;
+    }
+
+    [self.otaPollTimer invalidate];
+    self.otaPollTimer = nil;
+    self.updatingOnline = NO;
+    [self refreshBootStatus];
+    [self refreshAfterControlChange];
+
+    if (effRollback) {
+        if (self.updateWindowController) {
+            [self.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+        }
+        if (showRollbackUI) {
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *res = [[NSAlert alloc] init];
+            if (snap.state == CaihongOtaDone) {
+                res.alertStyle = NSAlertStyleInformational;
+                res.messageText = PadL(@"已切换至上一引导版本", @"Rolled Back to Previous Version");
+                res.informativeText = PadSanitizedOtaUserMessage(
+                    snap.message.length > 0
+                        ? snap.message
+                        : PadL(@"启动文件校验通过，重启后即可进入上一版本。",
+                               @"Boot files verified. Restart to boot the previous version."),
+                    snap.errorCategory, YES);
+                [res addButtonWithTitle:PadL(@"立即重启", @"Restart Now")];
+                [res addButtonWithTitle:PadL(@"稍后重启", @"Restart Later")];
+                if ([res runModal] == NSAlertFirstButtonReturn) {
+                    [self sendPowerCommand:@"restart macos"];
+                }
+            } else {
+                res.alertStyle = NSAlertStyleWarning;
+                res.messageText = PadL(@"回退未完成", @"Rollback Failed");
+                res.informativeText = PadSanitizedOtaUserMessage(snap.message, snap.errorCategory, YES);
+                [res addButtonWithTitle:PadL(@"好", @"OK")];
+                [res runModal];
+            }
+        }
+        return;
+    }
+
+    [self ensureUpdateWindowController];
+    [self.updateWindowController applySnapshot:snap currentVersion:PadCurrentProjectVersion()];
+    [self.updateWindowController showAndFocus];
+}
+
+- (void)reconcileOtaLaunchFailure:(NSString *)err
+                       isRollback:(BOOL)isRollback
+                          normTag:(NSString *)normTag
+                  allowPrerelease:(BOOL)allowPre
+                       generation:(NSUInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.otaPollQueue, ^{
+        BOOL daemonIsRollback = NO;
+        BOOL hasAuthoritativeJob = NO;
+        CaihongOtaSnapshot *snap = [weakSelf fetchOtaSnapshotFromDaemonWithAllowPrerelease:allowPre
+                                                                             isRollbackOut:&daemonIsRollback
+                                                                        hasAuthoritativeJob:&hasAuthoritativeJob];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || generation != strongSelf.otaGeneration) return;
+            strongSelf.otaCommandPending = NO;
+            if (snap && snap.state != CaihongOtaIdle) {
+                [strongSelf applySyncedDaemonOtaSnapshot:snap
+                                        daemonIsRollback:daemonIsRollback
+                                     hasAuthoritativeJob:hasAuthoritativeJob
+                                      defaultIsRollback:isRollback
+                                          showRollbackUI:YES];
+                return;
+            }
+
+            NSString *cleanMsg = PadLocalizedBootdError(err);
+            strongSelf.updatingOnline = NO;
+            if (isRollback) {
+                /* 保留 isRollback = YES 语义，防止失败状态误渲染为更新断点续传或误触发 ota-start */
+                strongSelf.otaJobIsRollback = YES;
+                strongSelf.otaStage = @"failed";
+                CaihongOtaSnapshot *failSnap = [[CaihongOtaSnapshot alloc] init];
+                failSnap.state = CaihongOtaError;
+                failSnap.isRollback = YES;
+                failSnap.stage = @"failed";
+                failSnap.failedStage = @"rollback";
+                failSnap.message = cleanMsg;
+                strongSelf.otaSnapshot = failSnap;
+                if (strongSelf.updateWindowController) {
+                    [strongSelf.updateWindowController applySnapshot:failSnap currentVersion:PadCurrentProjectVersion()];
+                }
+                [strongSelf refreshAfterControlChange];
+                [NSApp activateIgnoringOtherApps:YES];
+                NSAlert *res = [[NSAlert alloc] init];
+                res.alertStyle = NSAlertStyleWarning;
+                res.messageText = PadL(@"回退未完成", @"Rollback Failed");
+                res.informativeText = cleanMsg;
+                [res addButtonWithTitle:PadL(@"好", @"OK")];
+                [res runModal];
+                return;
+            }
+
+            CaihongOtaSnapshot *failSnap = [[CaihongOtaSnapshot alloc] init];
+            failSnap.state = CaihongOtaError;
+            failSnap.allowPrerelease = allowPre;
+            failSnap.stage = @"failed";
+            failSnap.failedStage = @"starting";
+            failSnap.version = normTag ? [normTag substringFromIndex:1] : @"";
+            failSnap.message = cleanMsg;
+            strongSelf.otaSnapshot = failSnap;
+            [strongSelf ensureUpdateWindowController];
+            [strongSelf.updateWindowController applySnapshot:failSnap currentVersion:PadCurrentProjectVersion()];
+            [strongSelf.updateWindowController showAndFocus];
+            [strongSelf refreshAfterControlChange];
         });
     });
 }
@@ -2576,8 +3911,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
         ? [NSString stringWithFormat:@"ota-start %@", normTag]
         : (allowPre ? @"ota-start --prerelease" : @"ota-start");
     /* 先显示准备状态，再异步发送指令。旧轮询结果不得覆盖新任务。 */
-    self.otaGeneration++;
+    NSUInteger generation = ++self.otaGeneration;
     self.otaCommandPending = YES;
+    self.otaJobIsRollback = NO;
     self.updatingOnline = YES;
     self.otaPercent = 0;
     self.otaStage = @"starting";
@@ -2598,33 +3934,28 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self.updateWindowController showAndFocus];
     [self refreshAfterControlChange];
     [self requestBootCommand:cmd completion:^(NSString *reply, NSString *err) {
-        self.otaCommandPending = NO;
-        if (!reply) {
-            CaihongOtaSnapshot *failSnap = [[CaihongOtaSnapshot alloc] init];
-            failSnap.state = CaihongOtaError;
-            failSnap.allowPrerelease = allowPre;
-            failSnap.stage = @"failed";
-            failSnap.failedStage = @"starting";
-            failSnap.version = normTag ? [normTag substringFromIndex:1] : @"";
-            failSnap.message = err ?: PadL(@"后台引导服务未就绪，请稍后重试。", @"Boot switch service is not ready.");
-            self.otaSnapshot = failSnap;
-            self.updatingOnline = NO;
-            [self ensureUpdateWindowController];
-            [self.updateWindowController applySnapshot:failSnap currentVersion:PadCurrentProjectVersion()];
-            [self.updateWindowController showAndFocus];
-            [self refreshAfterControlChange];
-            if ([err isEqualToString:@"busy"]) [self pollOtaStatus];
+        if (!reply || ![reply hasPrefix:@"OK"]) {
+            [self reconcileOtaLaunchFailure:err
+                                 isRollback:NO
+                                    normTag:normTag
+                            allowPrerelease:allowPre
+                                 generation:generation];
             return;
         }
-
+        self.otaCommandPending = NO;
         [self startOtaPolling];
         [self pollOtaStatus];
     }];
 }
 
 - (void)runOnlineUpdateWithTag:(NSString *)tag {
-    if (self.updatingOnline) {
-        [self actionShowUpdateWindow:nil];
+    if (self.updatingOnline || self.otaCommandPending) {
+        if (self.otaJobIsRollback) {
+            [self presentControlError:PadL(@"正在回退引导版本，请等待当前任务完成。",
+                                           @"A boot rollback is currently in progress. Please wait for it to finish.")];
+        } else {
+            [self actionShowUpdateWindow:nil];
+        }
         return;
     }
     if (access(PAD_UPDATE_BIN_PATH, X_OK) != 0) {
@@ -2632,9 +3963,9 @@ static NSImage *PadCreateMenuBarIcon(void) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
         alert.messageText = PadL(@"未检测到在线升级组件", @"Online Updater Not Installed");
-        alert.informativeText = PadL(@"当前系统未预装 macOS 内置在线升级工具，请前往项目 Releases 页面下载新版升级。",
-                                     @"The built-in macOS online updater is not installed yet. Open the Releases page to upgrade.");
-        [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
+        alert.informativeText = PadL(@"当前系统未预装内置在线升级工具，请前往项目发布页面下载新版升级。",
+                                     @"The built-in online updater is not installed yet. Open the project releases page to upgrade.");
+        [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
         [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
         if ([alert runModal] == NSAlertFirstButtonReturn) {
             [self actionOpenReleasesPage:nil];
@@ -2655,16 +3986,19 @@ static NSImage *PadCreateMenuBarIcon(void) {
     NSAlert *confirm = [[NSAlert alloc] init];
     confirm.alertStyle = NSAlertStyleInformational;
     confirm.messageText = cleanTag
-        ? [NSString stringWithFormat:PadL(@"从 GitHub 直接更新至 %@？", @"Update from GitHub to %@?"), cleanTag]
+        ? [NSString stringWithFormat:PadL(@"在线更新至 %@？", @"Update to %@?"), cleanTag]
         : (self.allowPrereleaseUpdates
-           ? PadL(@"从 GitHub 预览版渠道拉取并在线更新系统？", @"Update from GitHub Pre-release Channel?")
-           : PadL(@"从 GitHub 拉取并在线更新系统？", @"Update Directly from GitHub?"));
+           ? PadL(@"从预览版渠道在线更新系统？", @"Update from Pre-release Channel?")
+           : PadL(@"在线更新系统？", @"Update System Online?"));
     confirm.informativeText = PadL(
         @"更新将在本机直接完成并打开可视化进度看板，完整保留个人数据，旧版引导自动备份至回退槽。若网络波动会自动重试并从断点续传。\n\n通常约需 1~3 分钟。",
         @"Runs directly on this tablet with a live progress dashboard. Personal data is preserved and previous boot files are backed up. Network drops auto-retry and resume.\n\nTypically takes 1-3 minutes.");
     [confirm addButtonWithTitle:PadL(@"开始更新", @"Start Update")];
     [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
     if ([confirm runModal] != NSAlertFirstButtonReturn) {
+        return;
+    }
+    if (self.updatingOnline || self.otaCommandPending) {
         return;
     }
 
@@ -2678,14 +4012,14 @@ static NSImage *PadCreateMenuBarIcon(void) {
 }
 
 - (void)updateWindowRequestCancel {
+    if (self.otaJobIsRollback || self.otaSnapshot.isRollback) return;
     if (self.otaSnapshot.state != CaihongOtaRunning || self.otaCommandPending) return;
     self.otaCommandPending = YES;
     self.otaGeneration++;
     [self requestBootCommand:@"ota-cancel" completion:^(NSString *reply, NSString *error) {
         self.otaCommandPending = NO;
         if (!reply) {
-            [self presentControlError:[error isEqualToString:@"committing"]
-                ? PadL(@"已进入写入校验阶段，无法取消。", @"Cannot cancel during commit or verification.") : error];
+            [self presentControlError:PadLocalizedBootdError(error)];
         } else if ([reply isEqualToString:@"OK"]) {
             self.otaSnapshot.message = PadL(@"正在暂停并保存已下载进度…", @"Pausing and saving progress…");
             [self.updateWindowController applySnapshot:self.otaSnapshot currentVersion:PadCurrentProjectVersion()];
@@ -2695,8 +4029,72 @@ static NSImage *PadCreateMenuBarIcon(void) {
 }
 
 - (void)updateWindowRequestRetry {
+    if (self.otaJobIsRollback || self.otaSnapshot.isRollback) return;
     if (self.otaSnapshot.state != CaihongOtaError && self.otaSnapshot.state != CaihongOtaCancelled) return;
     [self launchOnlineUpdateCommandWithTag:self.otaPendingTag allowPrerelease:self.otaPendingPrerelease];
+}
+
+- (void)updateWindowRequestRetryRollback {
+    if (self.updatingOnline || self.otaCommandPending) return;
+    /* 重试回退前先同步一次后端真实状态，避免上次 IPC 超时后后台已运行或已完成回退却再次触发双向交换 */
+    NSUInteger generation = ++self.otaGeneration;
+    BOOL allowPre = self.allowPrereleaseUpdates;
+    self.otaCommandPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.otaPollQueue, ^{
+        BOOL daemonIsRollback = NO;
+        BOOL hasAuthoritativeJob = NO;
+        CaihongOtaSnapshot *snap = [weakSelf fetchOtaSnapshotFromDaemonWithAllowPrerelease:allowPre
+                                                                             isRollbackOut:&daemonIsRollback
+                                                                        hasAuthoritativeJob:&hasAuthoritativeJob];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || generation != strongSelf.otaGeneration) return;
+            strongSelf.otaCommandPending = NO;
+            if (!snap) {
+                [strongSelf presentControlError:PadL(@"引导切换服务未就绪，请稍后重试。",
+                                                     @"Boot switch service is not ready.")];
+                return;
+            }
+            if (snap.state == CaihongOtaRunning || snap.state == CaihongOtaDone) {
+                [strongSelf applySyncedDaemonOtaSnapshot:snap
+                                        daemonIsRollback:daemonIsRollback
+                                     hasAuthoritativeJob:hasAuthoritativeJob
+                                      defaultIsRollback:YES
+                                          showRollbackUI:YES];
+                return;
+            }
+            [strongSelf actionRollbackPreviousBoot:nil];
+        });
+    });
+}
+
+- (void)updateWindowRequestClear {
+    if (self.updatingOnline || self.otaCommandPending) return;
+    self.otaCommandPending = YES;
+    self.otaGeneration++;
+    [self requestBootCommand:@"ota-clear" completion:^(NSString *reply, NSString *error) {
+        self.otaCommandPending = NO;
+        if (!reply || (![reply isEqualToString:@"OK"] && ![reply hasPrefix:@"OK "])) {
+            [self presentControlError:PadLocalizedBootdError(error)];
+            [self pollOtaStatus];
+            return;
+        }
+        self.updatingOnline = NO;
+        self.otaJobIsRollback = NO;
+        self.otaPercent = 0;
+        self.otaStage = @"idle";
+        CaihongOtaSnapshot *idleSnap = [[CaihongOtaSnapshot alloc] init];
+        idleSnap.state = CaihongOtaIdle;
+        idleSnap.isRollback = NO;
+        idleSnap.stage = @"idle";
+        self.otaSnapshot = idleSnap;
+        if (self.updateWindowController) {
+            [self.updateWindowController applySnapshot:idleSnap currentVersion:PadCurrentProjectVersion()];
+            [self.updateWindowController.window orderOut:nil];
+        }
+        [self refreshAfterControlChange];
+    }];
 }
 
 - (void)updateWindowRequestRestartNow {
@@ -2746,18 +4144,92 @@ static NSImage *PadCreateMenuBarIcon(void) {
         preflightLine,
         PadL(
             @"操作步骤：\n"
-            @"1. 平板本机在线更新：在控制面板点击“检查 GitHub 更新”或“立即在线升级”，完整保留个人数据，旧版本自动备份至 EFI/PREV。\n\n"
-            @"2. Fastboot / USB 引导维护：进入 Fastboot 后通过 installer.img 或电脑端脚本无损升级或恢复原厂。\n\n"
-            @"提示：升级前请确保电量充足，并保留重要文件备份。",
+            @"1. 平板本机在线更新：在控制面板点击“检查更新”或“立即在线升级”，完整保留个人数据，旧版引导会自动备份至回退槽，需要时可随时一键回退。\n\n"
+            @"2. 引导恢复与维护：如需离线重装或恢复原厂系统，可重启进入启动菜单或 Fastboot 模式，配合电脑端安装工具完成维护。\n\n"
+            @"提示：升级前请确保电量充足，并提前备份重要文件。",
             @"Steps:\n"
-            @"1. On-Device Online Update: Click 'Check Updates' or 'Upgrade Now' in the panel to upgrade while preserving all data; previous boot files are backed up to EFI/PREV.\n\n"
-            @"2. Fastboot / USB Maintenance: Boot installer.img in Fastboot to upgrade or restore stock.\n\n"
-            @"Tip: Keep sufficient battery charge and maintain backups before upgrading.")];
-    [alert addButtonWithTitle:PadL(@"打开 Releases 页面", @"Open Releases Page")];
+            @"1. On-Device Online Update: Click 'Check Updates' or 'Upgrade Now' in the panel to upgrade while preserving all data; previous boot files are backed up automatically for one-click rollback.\n\n"
+            @"2. Offline Recovery & Maintenance: Restart into Boot Menu or Fastboot mode and use the desktop installer tool to upgrade or restore stock.\n\n"
+            @"Tip: Keep sufficient battery charge and back up important files before upgrading.")];
+    [alert addButtonWithTitle:PadL(@"打开发布页面", @"Open Releases Page")];
+    [alert addButtonWithTitle:PadL(@"回退至上一引导版本", @"Roll Back Previous Boot")];
     [alert addButtonWithTitle:PadL(@"关闭", @"Close")];
-    if ([alert runModal] == NSAlertFirstButtonReturn) {
+    NSModalResponse guideResp = [alert runModal];
+    if (guideResp == NSAlertFirstButtonReturn) {
         [self actionOpenReleasesPage:nil];
+    } else if (guideResp == NSAlertSecondButtonReturn) {
+        [self actionRollbackPreviousBoot:nil];
     }
+}
+
+- (void)actionRollbackPreviousBoot:(id)sender {
+    (void)sender;
+    if (self.updatingOnline || self.otaCommandPending) {
+        [self presentControlError:PadL(@"已有更新或回退任务正在进行中，请等待当前任务完成。",
+                                       @"An update or rollback task is already in progress.")];
+        return;
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    NSAlert *confirm = [[NSAlert alloc] init];
+    confirm.alertStyle = NSAlertStyleWarning;
+    confirm.messageText = PadL(@"确认回退至上一引导版本？", @"Roll back to the previous boot version?");
+    confirm.informativeText = PadL(
+        @"将交换当前与上一版本的启动文件，个人数据与软件保持不变，重启后生效。",
+        @"This swaps the active and previous boot files while keeping all personal data. Restart to take effect.");
+    [confirm addButtonWithTitle:PadL(@"确认回退", @"Roll Back")];
+    [confirm addButtonWithTitle:PadL(@"取消", @"Cancel")];
+    if ([confirm runModal] != NSAlertFirstButtonReturn) return;
+
+    /* 弹窗确认期间可能并发触发更新/回退，确认后执行二次互斥校验 */
+    if (self.updatingOnline || self.otaCommandPending) {
+        [self presentControlError:PadL(@"已有更新或回退任务正在进行中，请等待当前任务完成。",
+                                       @"An update or rollback task is already in progress.")];
+        return;
+    }
+
+    NSUInteger generation = ++self.otaGeneration;
+    BOOL allowPre = self.allowPrereleaseUpdates;
+    self.otaCommandPending = YES;
+    self.otaJobIsRollback = YES;
+    self.updatingOnline = YES;
+    self.otaPercent = 5;
+    self.otaStage = @"rollback";
+
+    CaihongOtaSnapshot *initSnap = [[CaihongOtaSnapshot alloc] init];
+    initSnap.state = CaihongOtaRunning;
+    initSnap.isRollback = YES;
+    initSnap.percent = 5;
+    initSnap.exactPercent = 5;
+    initSnap.stage = @"rollback";
+    initSnap.message = PadL(@"正在校验并回退至上一引导版本…", @"Verifying and rolling back previous boot…");
+    self.otaSnapshot = initSnap;
+    if (self.updateWindowController) {
+        [self.updateWindowController applySnapshot:initSnap currentVersion:PadCurrentProjectVersion()];
+    }
+    [self refreshAfterControlChange];
+
+    [self requestBootCommand:@"ota-rollback" completion:^(NSString *reply, NSString *err) {
+        if (!reply || ![reply hasPrefix:@"OK"]) {
+            [self reconcileOtaLaunchFailure:err
+                                 isRollback:YES
+                                    normTag:nil
+                            allowPrerelease:allowPre
+                                 generation:generation];
+            return;
+        }
+        self.otaCommandPending = NO;
+        [self startOtaPolling];
+        [self pollOtaStatus];
+    }];
+}
+
+static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
+    if (!currentVer.length || !remoteTag.length) return -2;
+    int order = 0;
+    if (PadGithubCompareVersions(currentVer.UTF8String, remoteTag.UTF8String, &order)) {
+        return order;
+    }
+    return opd2404_compare_release_tag(currentVer.UTF8String, remoteTag.UTF8String);
 }
 
 - (void)presentUpdateResultWithTag:(NSString *)tag
@@ -2768,19 +4240,20 @@ static NSImage *PadCreateMenuBarIcon(void) {
     self.lastCheckedTag = tag;
     self.lastCheckedUrl = htmlUrl;
     self.lastCheckedPrerelease = isPrerelease;
-    self.lastUpdateState = opd2404_classify_update_state(currentVer.UTF8String, tag ? tag.UTF8String : NULL);
+    int cmp = PadCompareUpdateVersions(currentVer, tag);
+    if (tag.length == 0) {
+        self.lastUpdateState = PAD_UPDATE_STATE_UNKNOWN;
+    } else if (cmp == -1) {
+        self.lastUpdateState = PAD_UPDATE_STATE_AVAILABLE;
+    } else if (cmp == 0 || cmp == 1) {
+        self.lastUpdateState = PAD_UPDATE_STATE_UP_TO_DATE;
+    } else {
+        self.lastUpdateState = opd2404_classify_update_state(currentVer.UTF8String, tag.UTF8String);
+    }
     [self refreshAfterControlChange];
 
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
-
-    int cmp = -2;
-    if (tag != nil) {
-        cmp = opd2404_compare_semver(currentVer.UTF8String, tag.UTF8String);
-        if (cmp == -2) {
-            cmp = opd2404_compare_release_tag(currentVer.UTF8String, tag.UTF8String);
-        }
-    }
 
     NSString *tagLabel = isPrerelease
         ? [NSString stringWithFormat:PadL(@"%@（预览版）", @"%@ (Pre-release)"), tag ?: @""]
@@ -2836,8 +4309,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = PadL(@"暂时无法获取最新版本信息", @"Unable to Check for Updates");
-    alert.informativeText = PadL(@"请检查网络连接或稍后访问项目 Releases 页面手动查看。",
-                                 @"Check your network connection or open the project Releases page manually.");
+    alert.informativeText = PadL(@"请检查网络连接或稍后访问项目发布页面手动查看。",
+                                 @"Check your network connection or open the project releases page manually.");
     [alert addButtonWithTitle:PadL(@"好", @"OK")];
     [alert runModal];
 }
@@ -2949,8 +4422,15 @@ static NSImage *PadCreateMenuBarIcon(void) {
                 strongSelf.lastCheckedTag = tag;
                 strongSelf.lastCheckedUrl = url;
                 strongSelf.lastCheckedPrerelease = pre;
-                strongSelf.lastUpdateState = [res[@"has_update"] boolValue]
-                    ? PAD_UPDATE_STATE_AVAILABLE : PAD_UPDATE_STATE_UP_TO_DATE;
+                int cmp = PadCompareUpdateVersions(currentVer, tag);
+                if (cmp == -1) {
+                    strongSelf.lastUpdateState = PAD_UPDATE_STATE_AVAILABLE;
+                } else if (cmp == 0 || cmp == 1) {
+                    strongSelf.lastUpdateState = PAD_UPDATE_STATE_UP_TO_DATE;
+                } else {
+                    strongSelf.lastUpdateState = [res[@"has_update"] boolValue]
+                        ? PAD_UPDATE_STATE_AVAILABLE : PAD_UPDATE_STATE_UP_TO_DATE;
+                }
                 [strongSelf refreshAfterControlChange];
             } else {
                 [strongSelf presentUpdateResultWithTag:tag htmlUrl:url prerelease:pre currentVer:currentVer];
@@ -2982,7 +4462,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)actionClearNext:(id)sender {
     (void)sender;
     [self requestBootCommand:@"set-next none" completion:^(NSString *reply, NSString *error) {
-        if (!reply) [self presentControlError:error];
+        if (!reply) [self presentControlError:PadLocalizedBootdError(error)];
         [self refreshBootStatus];
     }];
 }
@@ -3027,6 +4507,8 @@ static NSImage *PadCreateMenuBarIcon(void) {
 - (void)popoverCheckUpdatesNow { [self actionCheckUpdates:nil]; }
 - (void)popoverOnlineUpgradeNow { [self actionOnlineUpgradeNow:nil]; }
 - (void)popoverShowUpdateWindow { [self actionShowUpdateWindow:nil]; }
+- (void)popoverClearOtaState { [self updateWindowRequestClear]; }
+- (void)popoverRetryRollback { [self updateWindowRequestRetryRollback]; }
 - (void)popoverShowMaintenanceGuide { [self actionShowMaintenanceGuide:nil]; }
 - (void)popoverExportDiagnostics { [self actionExportDiagnostics:nil]; }
 - (void)popoverClearNextBootTarget { [self actionClearNext:nil]; }
@@ -3044,6 +4526,180 @@ static NSImage *PadCreateMenuBarIcon(void) {
     [self writeKernelIntSysctl:OPD2404_SYSCTL_CHARGE_LIMIT_PCT
                          value:percent
                   featureLabel:PadL(@"电池养护上限", @"Battery Charge Limit")];
+}
+
+- (void)applyPowerdSettingCommand:(NSString *)command
+                       notifyName:(const char *)notifyName
+                      notifyState:(uint64_t)notifyState
+                     featureLabel:(NSString *)featureLabel
+                       settingKey:(PadPowerdSettingKey)settingKey
+                           keySeq:(uint64_t)reqKeySeq
+                        onSuccess:(void (^)(void))onSuccess
+                        onFailure:(void (^)(void))onFailure {
+    dispatch_queue_t q = self.powerdQueue ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(q, ^{
+        PadPowerdSendResult res = PadPowerdSendSet(command, notifyName, notifyState);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner || settingKey >= PadPowerdSettingCount ||
+                owner->_powerdKeySeq[settingKey] != reqKeySeq) {
+                return;
+            }
+            if (res == PadPowerdSendOK) {
+                if (onSuccess) onSuccess();
+                [owner refreshAfterControlChange];
+                return;
+            }
+            if (res == PadPowerdSendPending) {
+                /* 主队列仍在提交，回读生效值，避免回滚或重复下发。 */
+                [owner refreshPreferencesFromPowerd];
+                return;
+            }
+            if (onFailure) onFailure();
+            [owner refreshAfterControlChange];
+            NSString *msg = nil;
+            if (res == PadPowerdSendApplyFailed) {
+                msg = [NSString stringWithFormat:
+                    PadL(@"“%@”暂时未能生效，后台服务将继续重试，请稍后确认。",
+                         @"%@ could not be applied right now. The background service will retry automatically."),
+                    featureLabel];
+            } else if (res == PadPowerdSendTimeout) {
+                msg = [NSString stringWithFormat:
+                    PadL(@"“%@”设置请求超时，未能生效，请稍后重试。",
+                         @"The request to update %@ timed out and was not applied. Please try again later."),
+                    featureLabel];
+            } else {
+                msg = [NSString stringWithFormat:
+                    PadL(@"电源管理服务未响应，“%@”设置未能生效，请稍后重试。",
+                         @"Power service did not respond. %@ could not be applied."),
+                    featureLabel];
+            }
+            [owner presentControlError:msg];
+        });
+    });
+}
+
+- (void)popoverSetTouchMode:(int)mode {
+    int normalized = opd2404_touch_mode_bucket(mode);
+    if (!opd2404_touch_mode_is_valid(normalized)) return;
+    int prev = self.touchMode;
+    self.touchMode = normalized;
+    ++self.powerdMutationSeq;
+    uint64_t keySeq = ++_powerdKeySeq[PadPowerdSettingTouchMode];
+    [self refreshAfterControlChange];
+    NSString *cmd = [NSString stringWithFormat:@"set touch_mode %d", normalized];
+    [self applyPowerdSettingCommand:cmd
+                         notifyName:OPD2404_TOUCH_MODE_NOTIFY_NAME
+                        notifyState:opd2404_touch_mode_pack_notify_state(normalized)
+                       featureLabel:PadL(@"触控模式", @"Touch Mode")
+                         settingKey:PadPowerdSettingTouchMode
+                             keySeq:keySeq
+                          onSuccess:^{
+        [[NSUserDefaults standardUserDefaults] setInteger:normalized
+                                                   forKey:@OPD2404_COMPANION_PREF_TOUCH_MODE];
+        if (normalized == 1) {
+            PadEnsureTrackpadTapToClickEnabled();
+        }
+    }
+                          onFailure:^{
+        self.touchMode = prev;
+    }];
+}
+
+- (void)popoverSetPogoPalmMs:(int)ms {
+    int normalized = opd2404_pogo_palm_bucket_ms(ms);
+    if (!opd2404_pogo_palm_is_valid_preset(normalized)) return;
+    int prev = self.pogoPalmMs;
+    self.pogoPalmMs = normalized;
+    ++self.powerdMutationSeq;
+    uint64_t keySeq = ++_powerdKeySeq[PadPowerdSettingPogoPalm];
+    [self refreshAfterControlChange];
+    NSString *cmd = [NSString stringWithFormat:@"set pogo_palm_ms %d", normalized];
+    [self applyPowerdSettingCommand:cmd
+                         notifyName:OPD2404_POGO_PALM_NOTIFY_NAME
+                        notifyState:opd2404_pogo_palm_pack_notify(normalized)
+                       featureLabel:PadL(@"打字防误触", @"Palm Reject")
+                         settingKey:PadPowerdSettingPogoPalm
+                             keySeq:keySeq
+                          onSuccess:^{
+        [[NSUserDefaults standardUserDefaults] setInteger:normalized
+                                                   forKey:@OPD2404_COMPANION_PREF_POGO_PALM_MS];
+    }
+                          onFailure:^{
+        self.pogoPalmMs = prev;
+    }];
+}
+
+- (void)popoverToggleTouchWake {
+    BOOL prev = self.touchWakeEnabled;
+    BOOL next = !prev;
+    self.touchWakeEnabled = next;
+    ++self.powerdMutationSeq;
+    uint64_t keySeq = ++_powerdKeySeq[PadPowerdSettingTouchWake];
+    [self refreshAfterControlChange];
+    NSString *cmd = [NSString stringWithFormat:@"set touch_wake %d", next ? 1 : 0];
+    [self applyPowerdSettingCommand:cmd
+                         notifyName:OPD2404_TOUCH_WAKE_NOTIFY_NAME
+                        notifyState:opd2404_touch_wake_pack_notify(next ? 1 : 0)
+                       featureLabel:PadL(@"息屏点触亮屏", @"Tap Screen to Wake")
+                         settingKey:PadPowerdSettingTouchWake
+                             keySeq:keySeq
+                          onSuccess:^{
+        [[NSUserDefaults standardUserDefaults] setBool:next
+                                                forKey:@OPD2404_COMPANION_PREF_TOUCH_WAKE];
+    }
+                          onFailure:^{
+        self.touchWakeEnabled = prev;
+    }];
+}
+
+- (void)popoverSetPerfProfile:(int)profile {
+    int normalized = opd2404_perf_profile_bucket(profile);
+    if (!opd2404_perf_profile_is_valid(normalized)) return;
+    int prev = self.perfProfile;
+    self.perfProfile = normalized;
+    ++self.powerdMutationSeq;
+    uint64_t keySeq = ++_powerdKeySeq[PadPowerdSettingPerfProfile];
+    [self refreshAfterControlChange];
+    NSString *cmd = [NSString stringWithFormat:@"set perf %d", normalized];
+    [self applyPowerdSettingCommand:cmd
+                         notifyName:OPD2404_PERF_NOTIFY_NAME
+                        notifyState:opd2404_perf_pack_notify_state(normalized)
+                       featureLabel:PadL(@"性能模式", @"Power Mode")
+                         settingKey:PadPowerdSettingPerfProfile
+                             keySeq:keySeq
+                          onSuccess:^{
+        [[NSUserDefaults standardUserDefaults] setInteger:normalized
+                                                   forKey:@OPD2404_COMPANION_PREF_PERF_PROFILE];
+    }
+                          onFailure:^{
+        self.perfProfile = prev;
+    }];
+}
+
+- (void)popoverSetAutoSleepDelaySec:(int)seconds {
+    int normalized = opd2404_auto_sleep_bucket_sec(seconds);
+    if (!opd2404_auto_sleep_is_valid_preset(normalized)) return;
+    int prev = self.autoSleepDelaySec;
+    self.autoSleepDelaySec = normalized;
+    ++self.powerdMutationSeq;
+    uint64_t keySeq = ++_powerdKeySeq[PadPowerdSettingAutoSleep];
+    [self refreshAfterControlChange];
+    NSString *cmd = [NSString stringWithFormat:@"set auto_sleep %d", normalized];
+    [self applyPowerdSettingCommand:cmd
+                         notifyName:OPD2404_AUTO_SLEEP_NOTIFY_NAME
+                        notifyState:opd2404_auto_sleep_pack_notify_state(normalized)
+                       featureLabel:PadL(@"息屏深睡", @"Auto Sleep")
+                         settingKey:PadPowerdSettingAutoSleep
+                             keySeq:keySeq
+                          onSuccess:^{
+        [[NSUserDefaults standardUserDefaults] setInteger:normalized
+                                                   forKey:@OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC];
+    }
+                          onFailure:^{
+        self.autoSleepDelaySec = prev;
+    }];
 }
 
 - (void)popoverRestartToTarget:(NSString *)target {

@@ -5,7 +5,7 @@
 
 using OriginalLegacySwapRequest = int;
 using Swap = const OriginalLegacySwapRequest *;
-static int head, nextHead, depth, queries, kicks, drops, armed, notifications;
+static int head, nextHead, depth, queries, kicks, drops, armed, notifications, latches, asyncHzChecks;
 static uint32_t panel, submitted, complete;
 static uint64_t now = 1;
 static bool busy, exact = true, live = true;
@@ -49,7 +49,8 @@ static void native_legacy_transfer_observed(int status, Swap req, int) {
 struct Display {
     bool padUseSlots = true, padReady = true, padVblankSource = true, padFenceSource = true;
     bool padHaveDirectCounter = true, padBlanked = false, padInFenceAction = false;
-    bool padPending = false, gpuRequest = false, latchRequest = false, transferred = true;
+    Swap padPending = nullptr;
+    bool gpuRequest = false, latchRequest = false, transferred = true;
     bool padWbArmed = false, padWbDeferredKick = false;
     bool fenceCaptured = false, fenceSlow = false;
     uint32_t fenceTarget = 9;
@@ -57,8 +58,20 @@ struct Display {
     Swap fenceFor = &head, padDeferredFence = nullptr, padReservedFor = nullptr, pending = &head;
     uint32_t padLastCounter[2]{}, padActivePanelHz = 120, padVblankMisses = 0;
     decltype(timer) *fenceTimer = &timer;
+    bool allowLatch = false, latchClearsPending = true;
     uint64_t padEffectivePeriod() { return 1000000000ull / padActivePanelHz; }
-    void padLatch() { assert(false); }
+    void padLatch() {
+        assert(allowLatch);
+        ++latches;
+        if (latchClearsPending && padPending) {
+            padPending = nullptr;
+            padVerifyAsyncHz();
+        }
+    }
+    void padVerifyAsyncHz() {
+        assert(!padPending);
+        ++asyncHzChecks;
+    }
     void padArmVblank() { ++armed; }
     void padUpdateLiveDiag(unsigned) {}
     void padReleaseReservations() { padReservedFor = nullptr; }
@@ -131,7 +144,7 @@ int main() {
     assert(queries == 2 && padVblank.activeWait == current && d.padRetryOnVblank && armed == 1);
     assert(timer.timeout == 1250000u / 120 && d.padFenceSample == PadGlobalPending);
     d.refresh();
-    assert(kicks == 1 && !drops && padFenceVblankRetries == 1);
+    assert(kicks == 1 && !drops && padFenceVblankRetries == 1 && latches == 0 && asyncHzChecks == 1);
     now += 10000000000ull;
     d.queryOnKick = true;
     d.fenceTarget = 10;
@@ -195,5 +208,46 @@ int main() {
         d.kickSwapQueue();
         assert(queries == before + 1 && !d.fenceFor && !d.padReservedFor && !padVblank.activeWait);
         assert(drops == 1 && padFenceTimeouts == 1 && !depth);
+    }
+
+    // R4-144: 充实 padPending 与 padVerifyAsyncHz() 锁存与刷新率校验分支覆盖。
+    {
+        const int beforeHz = asyncHzChecks;
+        const int beforeLatches = latches;
+        const uint32_t beforeRetries = padFenceVblankRetries;
+
+        // 1) padPending 非空时即使存在等待重查的围栏，也优先进入 padLatch()；
+        //    锁存完成清空 padPending 并内部完成一次 padVerifyAsyncHz()，外层因 hadPending 不重复校验。
+        d.padPending = &head;
+        d.padRetryOnVblank = true;
+        d.fenceFor = &head;
+        d.fenceSince = now;
+        d.fenceCaptured = true;
+        d.allowLatch = true;
+        d.latchClearsPending = true;
+        d.refresh();
+        assert(latches == beforeLatches + 1);
+        assert(padFenceVblankRetries == beforeRetries);
+        assert(d.padPending == nullptr);
+        assert(asyncHzChecks == beforeHz + 1);
+
+        // 2) padPending 非空且锁存未完成（padPending 保持非空）时，不得触发 padVerifyAsyncHz()。
+        d.padPending = &head;
+        d.latchClearsPending = false;
+        d.refresh();
+        assert(latches == beforeLatches + 2);
+        assert(d.padPending == &head);
+        assert(asyncHzChecks == beforeHz + 1);
+
+        // 3) 无 pending 且无围栏重试的常规 VBlank 边沿：padLatch() 后由外层触发一次 padVerifyAsyncHz()。
+        d.padPending = nullptr;
+        d.padRetryOnVblank = false;
+        d.fenceFor = nullptr;
+        d.latchClearsPending = true;
+        d.refresh();
+        assert(latches == beforeLatches + 3);
+        assert(d.padPending == nullptr);
+        assert(asyncHzChecks == beforeHz + 2);
+        d.allowLatch = false;
     }
 }

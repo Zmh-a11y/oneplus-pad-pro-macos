@@ -70,6 +70,43 @@ static inline uint64_t opd2404_osk_command_for_mode_key(const char *mode_key) {
 #define OPD2404_COMPANION_PREF_REFRESH_SEC     "RefreshIntervalSec"
 #define OPD2404_COMPANION_PREF_FIT_WINDOWS     "AutoFitRotatedWindows"
 #define OPD2404_COMPANION_PREF_OSK_LAYOUT      "OskPreferredLayout"
+#define OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC  "AutoSleepDelaySec"
+#define OPD2404_AUTO_SLEEP_NOTIFY_NAME         "org.opd2404.powerd.autoSleep"
+#define OPD2404_AUTO_SLEEP_STATE_VALID_BIT     (1ULL << 63)
+#ifndef OPD2404_AUTO_SLEEP_DEFAULT_SEC
+#define OPD2404_AUTO_SLEEP_DEFAULT_SEC         0
+#endif
+#ifndef OPD2404_POWERD_SOCKET_PATH
+#define OPD2404_POWERD_SOCKET_PATH             "/private/var/run/opd2404-powerd.sock"
+#endif
+#define OPD2404_COMPANION_PREF_PERF_PROFILE    "PerfProfile"
+#define OPD2404_PERF_NOTIFY_NAME               "org.opd2404.powerd.perfProfile"
+#define OPD2404_PERF_STATE_VALID_BIT           (1ULL << 63)
+#define OPD2404_PERF_DEFAULT_PROFILE           1
+#define OPD2404_COMPANION_PREF_TOUCH_MODE      "TouchMode"
+#define OPD2404_TOUCH_MODE_NOTIFY_NAME         "org.opd2404.powerd.touchMode"
+#define OPD2404_TOUCH_MODE_STATE_VALID_BIT     (1ULL << 63)
+#define OPD2404_TOUCH_MODE_DEFAULT             0
+#define OPD2404_COMPANION_PREF_POGO_PALM_MS    "PogoPalmRejectMs"
+#ifndef OPD2404_POGO_PALM_NOTIFY_NAME
+#define OPD2404_POGO_PALM_NOTIFY_NAME          "org.opd2404.powerd.pogoPalmMs"
+#endif
+#ifndef OPD2404_POGO_PALM_STATE_VALID_BIT
+#define OPD2404_POGO_PALM_STATE_VALID_BIT      (1ULL << 63)
+#endif
+#ifndef OPD2404_POGO_PALM_DEFAULT_MS
+#define OPD2404_POGO_PALM_DEFAULT_MS           300
+#endif
+#define OPD2404_COMPANION_PREF_TOUCH_WAKE      "TouchWakeEnabled"
+#ifndef OPD2404_TOUCH_WAKE_NOTIFY_NAME
+#define OPD2404_TOUCH_WAKE_NOTIFY_NAME         "org.opd2404.powerd.touchWake"
+#endif
+#ifndef OPD2404_TOUCH_WAKE_STATE_VALID_BIT
+#define OPD2404_TOUCH_WAKE_STATE_VALID_BIT     (1ULL << 63)
+#endif
+#ifndef OPD2404_TOUCH_WAKE_DEFAULT
+#define OPD2404_TOUCH_WAKE_DEFAULT             1
+#endif
 
 #define OPD2404_SPARKLINE_CAP                  28u
 
@@ -403,7 +440,7 @@ static inline int opd2404_compare_semver(const char *a, const char *b) {
     return 0;
 }
 
-/* 解析支持可选预发布后缀（如 v0.6.26-beta.1）的语义化版本号 */
+/* 解析支持可选预发布后缀（如 v0.6.26-beta.1）与 +build 元数据的语义化版本号 */
 static inline bool opd2404_parse_release_tag(const char *s, int out[3], const char **out_pre) {
     if (!s || !out) return false;
     if (out_pre) *out_pre = NULL;
@@ -423,37 +460,54 @@ static inline bool opd2404_parse_release_tag(const char *s, int out[3], const ch
         }
     }
     if (*s == '\0') return true;
-    if (*s != '-') return false;
-    ++s;
-    if (*s == '\0') return false;
-    const char *pre = s;
-    const char *seg_start = pre;
-    for (const char *p = pre; ; ++p) {
-        if (*p == '.' || *p == '\0') {
-            if (p == seg_start) return false;
-            if (*p == '\0') break;
-            seg_start = p + 1;
-            continue;
+    if (*s == '-') {
+        ++s;
+        if (*s == '\0' || *s == '+') return false;
+        const char *pre = s;
+        const char *seg_start = pre;
+        for (; ; ++s) {
+            if (*s == '.' || *s == '+' || *s == '\0') {
+                if (s == seg_start) return false;
+                if (*s == '+' || *s == '\0') break;
+                seg_start = s + 1;
+                continue;
+            }
+            bool ok = (*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') ||
+                      (*s >= 'A' && *s <= 'Z') || *s == '-';
+            if (!ok) return false;
         }
-        bool ok = (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'z') ||
-                  (*p >= 'A' && *p <= 'Z') || *p == '-';
-        if (!ok) return false;
+        if (out_pre) *out_pre = pre;
     }
-    if (out_pre) *out_pre = pre;
-    return true;
+    if (*s == '+') {
+        ++s;
+        if (*s == '\0') return false;
+        const char *seg_start = s;
+        for (; ; ++s) {
+            if (*s == '.' || *s == '\0') {
+                if (s == seg_start) return false;
+                if (*s == '\0') break;
+                seg_start = s + 1;
+                continue;
+            }
+            bool ok = (*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') ||
+                      (*s >= 'A' && *s <= 'Z') || *s == '-';
+            if (!ok) return false;
+        }
+    }
+    return *s == '\0';
 }
 
 static inline int opd2404_compare_prerelease_str(const char *pa, const char *pb) {
-    while (*pa && *pb) {
+    while (*pa && *pa != '+' && *pb && *pb != '+') {
         const char *ea = pa;
         bool na = true;
-        while (*ea && *ea != '.') {
+        while (*ea && *ea != '.' && *ea != '+') {
             if (*ea < '0' || *ea > '9') na = false;
             ++ea;
         }
         const char *eb = pb;
         bool nb = true;
-        while (*eb && *eb != '.') {
+        while (*eb && *eb != '.' && *eb != '+') {
             if (*eb < '0' || *eb > '9') nb = false;
             ++eb;
         }
@@ -477,9 +531,11 @@ static inline int opd2404_compare_prerelease_str(const char *pa, const char *pb)
             if (cmp != 0) return cmp < 0 ? -1 : 1;
             if (la != lb) return la < lb ? -1 : 1;
         }
-        if (*ea == '\0' && *eb == '\0') return 0;
-        if (*ea == '\0') return -1;
-        if (*eb == '\0') return 1;
+        bool end_a = (*ea == '\0' || *ea == '+');
+        bool end_b = (*eb == '\0' || *eb == '+');
+        if (end_a && end_b) return 0;
+        if (end_a) return -1;
+        if (end_b) return 1;
         pa = ea + 1;
         pb = eb + 1;
     }
@@ -970,13 +1026,16 @@ typedef enum {
 typedef struct {
     uint64_t total_bytes;
     uint64_t used_bytes;
+    uint64_t display_used_bytes;
     uint64_t app_bytes;
     uint64_t wired_bytes;
     uint64_t compressed_bytes;
     uint64_t swap_used_bytes;
     bool has_swap_usage;
     int used_percent;
+    bool used_percent_from_memorystatus;
     int pressure_level;   /* PadMemoryPressureLevel */
+    bool pressure_from_kernel;
     bool valid;
 } PadMemoryMetrics;
 
@@ -1009,6 +1068,8 @@ static inline PadMemoryMetrics opd2404_compute_memory_metrics(
         used = total_bytes;
     }
     out.used_bytes = used;
+    out.display_used_bytes = used;
+    out.used_percent_from_memorystatus = false;
 
     uint64_t pct = (used * 100u + total_bytes / 2u) / total_bytes;
     if (pct > 100u) pct = 100u;
@@ -1017,12 +1078,16 @@ static inline PadMemoryMetrics opd2404_compute_memory_metrics(
     /* kern.memorystatus_vm_pressure_level: 1=Normal, 2=Warn, 4=Critical */
     if (raw_pressure >= 4) {
         out.pressure_level = (int)PAD_MEM_PRESSURE_CRITICAL;
+        out.pressure_from_kernel = true;
     } else if (raw_pressure >= 2) {
         out.pressure_level = (int)PAD_MEM_PRESSURE_WARN;
+        out.pressure_from_kernel = true;
     } else if (raw_pressure == 1) {
         out.pressure_level = (int)PAD_MEM_PRESSURE_NORMAL;
+        out.pressure_from_kernel = true;
     } else {
         /* 无法读取内核压力级别时按占比阈值安全降级 */
+        out.pressure_from_kernel = false;
         if (out.used_percent >= 88) {
             out.pressure_level = (int)PAD_MEM_PRESSURE_CRITICAL;
         } else if (out.used_percent >= 74) {
@@ -1033,6 +1098,60 @@ static inline PadMemoryMetrics opd2404_compute_memory_metrics(
     }
     out.valid = true;
     return out;
+}
+
+/* 将显示百分比与 macOS memory_pressure（100 - kern.memorystatus_level）对齐，并同步对齐展示用字节口径 */
+static inline PadMemoryMetrics opd2404_apply_memorystatus_level(PadMemoryMetrics m, int avail_level_pct) {
+    if (!m.valid || avail_level_pct < 0 || avail_level_pct > 100) {
+        return m;
+    }
+    int used_pct = 100 - avail_level_pct;
+    if (used_pct < 0) used_pct = 0;
+    if (used_pct > 100) used_pct = 100;
+    m.used_percent = used_pct;
+    m.used_percent_from_memorystatus = true;
+    uint64_t q = m.total_bytes / 100u;
+    uint64_t r = m.total_bytes % 100u;
+    uint64_t aligned = q * (uint64_t)used_pct + (r * (uint64_t)used_pct + 50u) / 100u;
+    if (aligned > m.total_bytes) aligned = m.total_bytes;
+    m.display_used_bytes = aligned;
+    if (!m.pressure_from_kernel) {
+        if (m.used_percent >= 88) {
+            m.pressure_level = (int)PAD_MEM_PRESSURE_CRITICAL;
+        } else if (m.used_percent >= 74) {
+            m.pressure_level = (int)PAD_MEM_PRESSURE_WARN;
+        } else {
+            m.pressure_level = (int)PAD_MEM_PRESSURE_NORMAL;
+        }
+    }
+    return m;
+}
+
+static inline uint64_t opd2404_memory_display_used_bytes(PadMemoryMetrics m) {
+    if (!m.valid || m.total_bytes == 0u) return 0u;
+    if (m.used_percent_from_memorystatus) return m.display_used_bytes;
+    return m.used_bytes;
+}
+
+/* 按对齐后的 used_percent 计算胶囊进度条总长，并保持活跃+联动与压缩内存的内部构成比例一致 */
+static inline void opd2404_memory_bar_fractions(
+    PadMemoryMetrics m, double *out_primary, double *out_secondary) {
+    if (!out_primary || !out_secondary) return;
+    *out_primary = 0.0;
+    *out_secondary = 0.0;
+    if (!m.valid || m.total_bytes == 0u || m.used_percent <= 0) {
+        return;
+    }
+    double target_total = (double)m.used_percent / 100.0;
+    if (target_total > 1.0) target_total = 1.0;
+    uint64_t active_wired = m.app_bytes + m.wired_bytes;
+    uint64_t raw_sum = active_wired + m.compressed_bytes;
+    if (raw_sum == 0u) {
+        *out_primary = target_total;
+        return;
+    }
+    *out_primary = target_total * ((double)active_wired / (double)raw_sum);
+    *out_secondary = target_total * ((double)m.compressed_bytes / (double)raw_sum);
 }
 
 static inline const char *opd2404_format_memory_gb(uint64_t bytes, char *buf, size_t cap) {
@@ -1469,5 +1588,149 @@ static inline bool opd2404_fit_window_rect(PadRectD vis, PadRectD win, PadRectD 
     out->width = nw;
     out->height = nh;
     return true;
+}
+
+#ifndef OPD2404_AUTO_SLEEP_IS_VALID_PRESET_DEFINED
+#define OPD2404_AUTO_SLEEP_IS_VALID_PRESET_DEFINED
+static inline bool opd2404_auto_sleep_is_valid_preset(int sec) {
+    return sec == 0 || sec == 10 || sec == 30 || sec == 60;
+}
+#endif
+
+static inline int opd2404_auto_sleep_bucket_sec(int sec) {
+    if (sec <= 0) return 0;
+    if (sec <= 20) return 10;
+    if (sec <= 45) return 30;
+    return 60;
+}
+
+static inline uint64_t opd2404_auto_sleep_pack_notify_state(int sec) {
+    return OPD2404_AUTO_SLEEP_STATE_VALID_BIT | (uint64_t)(uint32_t)opd2404_auto_sleep_bucket_sec(sec);
+}
+
+static inline bool opd2404_perf_profile_is_valid(int profile) {
+    return profile == 0 || profile == 1 || profile == 2;
+}
+
+static inline int opd2404_perf_profile_bucket(int profile) {
+    if (profile <= 0) return 0;
+    if (profile >= 2) return 2;
+    return 1;
+}
+
+static inline uint64_t opd2404_perf_pack_notify_state(int profile) {
+    return OPD2404_PERF_STATE_VALID_BIT | (uint64_t)(uint32_t)opd2404_perf_profile_bucket(profile);
+}
+
+#ifndef OPD2404_TOUCH_MODE_IS_VALID_DEFINED
+#define OPD2404_TOUCH_MODE_IS_VALID_DEFINED
+static inline bool opd2404_touch_mode_is_valid(int mode) {
+    return mode == 0 || mode == 1;
+}
+#endif
+
+static inline int opd2404_touch_mode_bucket(int mode) {
+    return mode ? 1 : 0;
+}
+
+static inline uint64_t opd2404_touch_mode_pack_notify_state(int mode) {
+    return OPD2404_TOUCH_MODE_STATE_VALID_BIT | (uint64_t)(uint32_t)opd2404_touch_mode_bucket(mode);
+}
+
+#ifndef OPD2404_POGO_PALM_SHARED_HELPERS_DEFINED
+#define OPD2404_POGO_PALM_SHARED_HELPERS_DEFINED
+static inline bool opd2404_pogo_palm_is_valid_preset(int ms) {
+    return ms == 0 || ms == 300 || ms == 500;
+}
+
+static inline int opd2404_pogo_palm_bucket_ms(int ms) {
+    if (ms <= 0) return 0;
+    if (ms <= 400) return 300;
+    return 500;
+}
+
+static inline uint64_t opd2404_pogo_palm_pack_notify(int ms) {
+    return OPD2404_POGO_PALM_STATE_VALID_BIT | (uint64_t)(uint32_t)opd2404_pogo_palm_bucket_ms(ms);
+}
+
+static inline bool opd2404_pogo_palm_unpack_notify(uint64_t raw, int *out_ms) {
+    if ((raw & OPD2404_POGO_PALM_STATE_VALID_BIT) == 0ULL) return false;
+    uint32_t val = (uint32_t)(raw & 0xFFFFFFFFULL);
+    if (!opd2404_pogo_palm_is_valid_preset((int)val)) return false;
+    if (out_ms) *out_ms = (int)val;
+    return true;
+}
+#endif
+
+#ifndef OPD2404_TOUCH_WAKE_SHARED_HELPERS_DEFINED
+#define OPD2404_TOUCH_WAKE_SHARED_HELPERS_DEFINED
+static inline bool opd2404_touch_wake_is_valid(int en) {
+    return en == 0 || en == 1;
+}
+
+static inline int opd2404_touch_wake_normalize(int en) {
+    return en ? 1 : 0;
+}
+
+static inline uint64_t opd2404_touch_wake_pack_notify(int en) {
+    return OPD2404_TOUCH_WAKE_STATE_VALID_BIT | (uint64_t)(uint32_t)opd2404_touch_wake_normalize(en);
+}
+
+static inline bool opd2404_touch_wake_unpack_notify(uint64_t raw, int *out_en) {
+    if ((raw & OPD2404_TOUCH_WAKE_STATE_VALID_BIT) == 0ULL) return false;
+    uint32_t val = (uint32_t)(raw & 0xFFFFFFFFULL);
+    if (!opd2404_touch_wake_is_valid((int)val)) return false;
+    if (out_en) *out_en = (int)val;
+    return true;
+}
+#endif
+
+typedef struct {
+    bool has_auto_sleep;
+    int auto_sleep_sec;
+    bool has_perf;
+    int perf_profile;
+    bool has_touch_mode;
+    int touch_mode;
+    bool has_pogo_palm;
+    int pogo_palm_ms;
+    bool has_touch_wake;
+    int touch_wake;
+} PadPowerdStatus;
+
+/* 解析 pad-powerd 控制套接字返回的 "OK auto_sleep=... perf=... touch_mode=... pogo_palm_ms=... touch_wake=..." */
+static inline bool opd2404_powerd_parse_status_reply(const char *reply, PadPowerdStatus *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!reply || strncmp(reply, "OK ", 3) != 0) return false;
+    const char *body = reply + 3;
+    long v = 0;
+    bool any = false;
+    if (opd2404_find_int_field(body, "auto_sleep", &v) && opd2404_auto_sleep_is_valid_preset((int)v)) {
+        out->has_auto_sleep = true;
+        out->auto_sleep_sec = (int)v;
+        any = true;
+    }
+    if (opd2404_find_int_field(body, "perf", &v) && opd2404_perf_profile_is_valid((int)v)) {
+        out->has_perf = true;
+        out->perf_profile = (int)v;
+        any = true;
+    }
+    if (opd2404_find_int_field(body, "touch_mode", &v) && opd2404_touch_mode_is_valid((int)v)) {
+        out->has_touch_mode = true;
+        out->touch_mode = (int)v;
+        any = true;
+    }
+    if (opd2404_find_int_field(body, "pogo_palm_ms", &v) && opd2404_pogo_palm_is_valid_preset((int)v)) {
+        out->has_pogo_palm = true;
+        out->pogo_palm_ms = (int)v;
+        any = true;
+    }
+    if (opd2404_find_int_field(body, "touch_wake", &v) && opd2404_touch_wake_is_valid((int)v)) {
+        out->has_touch_wake = true;
+        out->touch_wake = (int)v;
+        any = true;
+    }
+    return any;
 }
 #endif /* OPD2404_COMPANION_POLICY_H */

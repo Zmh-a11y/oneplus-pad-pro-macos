@@ -19,6 +19,7 @@ from installer import _toml as tomllib
 
 PAGE = 4096
 HEADER = 1580
+HEADER_V4 = 1584
 HEADER_V2 = 1660
 V2_KERNEL_ADDR = 0x00008000
 V2_RAMDISK_ADDR = 0x05000000
@@ -37,7 +38,7 @@ RUNTIME = {
                   "nvram_store", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
     "scripts": ("pad_adt_identity", "pad_device_identity", "pad_install", "prelink_pad_kernel",
-                "stage_pad_dualmode", "build_pad_boot_switch", "build_pad_companion",
+                "stage_pad_dualmode", "build_pad_baa_compat", "build_pad_boot_switch", "build_pad_companion",
                 "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd", "build_pad_torch",
                 "build_pad_rotated", "build_pad_audio_hal", "build_pad_video_service"),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
@@ -117,12 +118,36 @@ def _write_v2_cmdline(header, text):
         header[608:1632] = raw[512:].ljust(1024, b"\0")
 
 
+def _validate_fdt_dtb(dtb_bytes: bytes, total_len: int | None = None) -> None:
+    actual_len = len(dtb_bytes) if total_len is None else total_len
+    if len(dtb_bytes) < 40 or actual_len < 40:
+        raise ValueError("DTB 文件无效或过短")
+    (magic, totalsize, off_struct, off_strings, off_rsvmap,
+     _version, _last_comp, _boot_cpu, size_strings, size_struct) = struct.unpack_from(">10I", dtb_bytes, 0)
+    if (magic != 0xD00DFEED or totalsize < 40 or totalsize > actual_len
+            or off_rsvmap < 40 or off_rsvmap > totalsize
+            or off_struct < 40 or off_struct > totalsize or off_struct + size_struct > totalsize
+            or off_strings < 40 or off_strings > totalsize or off_strings + size_strings > totalsize):
+        raise ValueError("DTB FDT 头无效或已截断")
+
+
 def _newc(files):
     entries = {}
-    for name, (mode, data) in files.items():
-        for parent in PurePosixPath(name).parents:
-            if str(parent) != ".":
-                entries[str(parent)] = (stat.S_IFDIR | 0o755, b"")
+    for raw_name, (mode, data) in files.items():
+        path = PurePosixPath(str(raw_name))
+        name = str(path)
+        if not name or name == "." or path.is_absolute() or ".." in path.parts or name == "TRAILER!!!":
+            raise ValueError(f"归档路径无效 {raw_name!r}")
+        if name in entries:
+            raise ValueError(f"归档路径冲突 {name}")
+        for parent in path.parents:
+            parent_name = str(parent)
+            if parent_name == ".":
+                continue
+            existing = entries.get(parent_name)
+            if existing is not None and not stat.S_ISDIR(existing[0]):
+                raise ValueError(f"归档文件与目录路径冲突 {parent_name}")
+            entries[parent_name] = (stat.S_IFDIR | 0o755, b"")
         entries[name] = (stat.S_IFREG | mode, data)
     out = bytearray()
     for ino, (name, (mode, data)) in enumerate([*sorted(entries.items()), ("TRAILER!!!", (0, b""))], 1):
@@ -371,7 +396,7 @@ def inspect_installer_img(path, *, action=None, expected_version=None):
         version, = struct.unpack_from("<I", header, 40)
         if version == 4:
             kernel, ramdisk, _, length = struct.unpack_from("<4I", header, 8)
-            if length not in (HEADER, HEADER + 4) or not kernel or not ramdisk:
+            if length not in (HEADER, HEADER_V4) or not kernel or not ramdisk:
                 raise ValueError("需要带内核和根文件系统的 v4 镜像")
             signature, = struct.unpack_from("<I", header, HEADER)
             offset = PAGE + _align(kernel)
@@ -393,8 +418,7 @@ def inspect_installer_img(path, *, action=None, expected_version=None):
             if total_size != dtb_offset + _align(dtb_size):
                 raise ValueError("v2 镜像长度或页对齐错误")
             stream.seek(dtb_offset)
-            if stream.read(4) != b"\xd0\x0d\xfe\xed":
-                raise ValueError("v2 镜像缺少有效的 FDT 魔数")
+            _validate_fdt_dtb(stream.read(40), dtb_size)
             stream.seek(ramdisk_offset)
             files = _inspect_members(stream.read(ramdisk), action=action, expected_version=expected_version)
             result = dict(header_version=2, header_size=header_size, page_size=PAGE,
@@ -446,12 +470,15 @@ def _pack_extra_files(extra_files):
     normalized = {}
     for dest, item in extra_files.items():
         clean = str(dest).removeprefix("/")
-        _check_member_dest(clean)
+        path = _check_member_dest(clean)
         if not isinstance(item, tuple) or len(item) != 2:
             raise ValueError(f"附加文件项格式无效 {dest!r}")
         mode, data = item
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise ValueError(f"附加文件内容无效 {dest!r}")
+        if (clean in normalized or any(str(p) in normalized for p in path.parents)
+                or any(name.startswith(clean + "/") for name in normalized)):
+            raise ValueError(f"附加文件路径冲突 {clean}")
         normalized[clean] = (int(mode) & 0o777, bytes(data))
     if not normalized:
         return b""
@@ -556,14 +583,13 @@ def build_installer_img(kernel, output, *, dtb=None, base_ramdisk=None, root=ROO
         if dtb:
             image += Path(dtb).read_bytes()
         struct.pack_into("<8s4I16xI1536sI", header, 0, b"ANDROID!", len(image), len(ramdisk),
-                         0, HEADER, 4, cmdline.encode(), 0)
+                         0, HEADER_V4, 4, cmdline.encode(), 0)
         sections = (header, image, ramdisk)
     else:
         if not dtb:
             raise ValueError("Android v2 镜像必须提供独立的 DTB 文件")
         dtb_bytes = Path(dtb).read_bytes()
-        if len(dtb_bytes) < 40 or dtb_bytes[:4] != b"\xd0\x0d\xfe\xed":
-            raise ValueError("DTB 文件无效")
+        _validate_fdt_dtb(dtb_bytes)
         kernel_payload = image if image[:2] == b"\x1f\x8b" else _gzip_deterministic(image)
         struct.pack_into("<8s10I", header, 0, b"ANDROID!", len(kernel_payload), V2_KERNEL_ADDR,
                          len(ramdisk), V2_RAMDISK_ADDR, 0, V2_SECOND_ADDR, V2_TAGS_ADDR,

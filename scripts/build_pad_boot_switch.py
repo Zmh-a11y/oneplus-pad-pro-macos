@@ -148,7 +148,8 @@ def resign_macho_adhoc(
     if len(raw) < 32:
         raise ValueError("Mach-O 文件头不完整")
     magic, cpu, sub, kind, ncmds, sizeofcmds = struct.unpack_from("<6I", raw, 0)
-    if (magic, cpu, kind) != (0xFEEDFACF, 0x100000C, 2 if main_binary else 8):
+    valid_kinds = (2,) if main_binary else (6, 8)
+    if (magic, cpu) != (0xFEEDFACF, 0x100000C) or kind not in valid_kinds:
         raise ValueError("Mach-O 类型与待签名的 arm64/arm64e 程序或插件不符")
 
     at = 32

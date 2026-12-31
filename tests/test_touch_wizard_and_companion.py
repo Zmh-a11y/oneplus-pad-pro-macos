@@ -379,7 +379,7 @@ class PackagingTests(unittest.TestCase):
             manifest = json.loads((folder / "manifest.json").read_bytes())
             self.assertEqual(manifest, json.loads((folder / "report.json").read_bytes()))
             self.assertEqual(manifest["cdhash"], cdhash)
-            self.assertEqual(set(manifest["files"]), {"bin/pad-companion", module.PLIST, "bin/pad-update"})
+            self.assertEqual(set(manifest["files"]), {"bin/pad-companion", module.PLIST, "bin/pad-update", "bin/pad-diag.sh"})
         self.assertEqual(calls[-1][1:4], [f"-S{module.SRC.with_name('entitlements.plist')}",
                                          "-Hsha256", f"-I{module.IDENT}"])
         self.assertEqual(switch.verify_macho_cdhash(data, module.IDENT)["cdhash"], cdhash)
@@ -458,7 +458,7 @@ class PackagingTests(unittest.TestCase):
                 self.assertIn('"' + command, text)
         for token in ("LOCAL_PEERCRED", "cred.cr_uid == 0", "cred.cr_uid == console_owner()",
                       "OK next=%s %s\\n", "ERR unauthorized\\n", "ERR invalid command\\n",
-                      "chmod(BOOT_SOCKET, 0666)", "umask(0007)", "/usr/bin/osascript", "/sbin/shutdown"):
+                      "chmod(BOOT_SOCKET, 0666)", "umask(0077)", "/usr/bin/osascript", "/sbin/shutdown"):
             self.assertIn(token, server)
         if CC and sys.platform in ("linux", "darwin"):
             subprocess.run([CC, *FLAGS, "-fsyntax-only", switch.SRC], check=True)

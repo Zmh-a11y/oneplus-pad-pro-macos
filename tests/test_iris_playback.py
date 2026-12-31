@@ -18,7 +18,8 @@ from scripts import (
     build_pad_release as release, build_pad_video_service as video, stage_pad_dualmode as stage,
 )
 from tests.synthetic_fixtures import (
-    make_board_userland, make_gpu_bundle, make_minimal_arm64_macho as _make_minimal_arm64_macho, make_supplicant,
+    make_baa_compat_libs, make_board_userland, make_gpu_bundle,
+    make_minimal_arm64_macho as _make_minimal_arm64_macho, make_supplicant,
 )
 from tests.test_osk_and_bare_tablet_seed import signed_package
 from tests.test_wave1_kernel_guards import _verify_unified_diff_hunks
@@ -332,7 +333,7 @@ class VideoServiceTests(unittest.TestCase):
             root = Path(tmp)
             addon, hashes, dest = root / "base", root / "hashes.json", root / "release"
             packages = [root / spec.IDENT for spec in (signing, companion, osk, wifi)]
-            trusted = [make_supplicant(addon), make_gpu_bundle(addon)]
+            trusted = [make_supplicant(addon), make_gpu_bundle(addon), *make_baa_compat_libs(addon)]
             for spec, path in zip((signing, companion, osk, wifi), packages):
                 trusted.append(signed_package(spec, path))
             hashes.write_text(json.dumps(trusted))

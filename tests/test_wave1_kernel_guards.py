@@ -577,7 +577,7 @@ class BoardIdentityTests(unittest.TestCase):
             payloads = esp / "EFI/UniXNU/Payloads"
             payloads.mkdir(parents=True)
             (payloads / "kernel.macho.adt").write_bytes(bytes(legacy_adt))
-            for sibling in ("kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
+            for sibling in ("kernel.macho", "kernel.macho.gpuaddon", "kernel.macho.trustcache", "kernel.macho.vroot"):
                 (payloads / sibling).write_bytes(b"stub")
 
             # --migrate-esp-identity --dry-run 必须只读预检，绝不写入 ESP（P2-05）

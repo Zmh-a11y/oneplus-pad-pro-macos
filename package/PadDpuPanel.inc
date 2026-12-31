@@ -11,9 +11,12 @@ unsigned padAsyncConfirmFrames = 0;
 uint64_t padAutoResLastAbs = 0;
 pad_timed_present::PeriodEstimator padPeriodByHz[7]{};
 bool padPenInRange = false;
+bool padPenCapPending = false;
 uint64_t padPenLastLiftAbs = 0;
 unsigned padPenSavedHz = 0;
+unsigned padPenRestoreRetries = 0;
 static constexpr uint64_t kPadPenLiftHoldNs = 1500000000ULL; // 抬笔后 1.5s 防掉帧缓冲窗
+static constexpr unsigned kPadPenRestoreMaxRetries = 5u;
 
 static unsigned padResolveIdleMinHz() {
     const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_ACQUIRE);
@@ -35,28 +38,48 @@ unsigned padResolvePenCapHz(unsigned maxHz, uint64_t nowAbs) const {
     return maxHz;
 }
 
-void padObservePenActivity(bool inRange) {
-    const uint64_t nowAbs = mach_absolute_time();
-    const bool wasInRange = __atomic_exchange_n(&padPenInRange, inRange, __ATOMIC_ACQ_REL);
-    if (__atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) == 0 || padBlanked || padDcsAsleep) {
-        return;
-    }
-    if (inRange) {
-        if (!wasInRange && padPenSavedHz == 0u) {
+void padObservePenActivity() {
+    const bool inRange = __atomic_load_n(&padVblank.penInRange, __ATOMIC_ACQUIRE);
+    if (inRange != __atomic_load_n(&padPenInRange, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&padPenInRange, inRange, __ATOMIC_RELEASE);
+        padPenCapPending = inRange && __atomic_load_n(&opd2404_pen_120hz, __ATOMIC_ACQUIRE) != 0;
+        padPenRestoreRetries = 0u;
+        if (padPenCapPending && !padPenSavedHz)
             padPenSavedHz = padActivePanelHz ? padActivePanelHz : 120u;
-        }
-        /* 入笔即刻切至 120Hz（兼容从 30/60Hz 升频与从 144Hz 降频防断触） */
+        if (!inRange)
+            __atomic_store_n(&padPenLastLiftAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    }
+    // Only edges wake the workloop. Keep a busy transition for the next idle latch.
+    if (!padPenSavedHz || (inRange && !padPenCapPending) || padPending ||
+        padBlanked || padDcsAsleep || padDeepAsleep || !padDisplayBusLive() ||
+        !opd2404_dpu_dsi_live_fast()) return;
+    if (inRange) {
         if (padActivePanelHz != 120u) {
-            (void)padSwitchPanelHzAsync(120u, 1u);
+            padPenCapPending = padSwitchPanelHzAsync(120u, 1u) == kIOReturnBusy;
+        } else {
+            padPenCapPending = false;
         }
-    } else if (wasInRange) {
-        __atomic_store_n(&padPenLastLiftAbs, nowAbs, __ATOMIC_RELEASE);
-        /* 非自动模式下抬笔恢复原固定刷新率，自动模式交由 padAutoHzTimer 保持窗后自然恢复 */
-        const int autoMode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
-        if (autoMode == 0 && padPenSavedHz != 0u && padPenSavedHz != padActivePanelHz) {
-            (void)padSwitchPanelHzAsync(padPenSavedHz, 1u);
-        }
+    } else if (__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) != 0 ||
+               padPenSavedHz == padActivePanelHz) {
         padPenSavedHz = 0u;
+        padPenRestoreRetries = 0u;
+    } else {
+        const IOReturn rc = padSwitchPanelHzAsync(padPenSavedHz, 1u);
+        if (rc == kIOReturnSuccess) {
+            padPenSavedHz = 0u;
+            padPenRestoreRetries = 0u;
+        } else if (rc == kIOReturnBusy) {
+            // 管线或刷新提交繁忙：保留目标刷新率待下一次空闲检查重试
+        } else if (rc == kIOReturnNotReady || rc == kIOReturnIOError) {
+            // 瞬态总线/DCS 抖动不立即抹零 padPenSavedHz，有界重试后再安全放弃
+            if (++padPenRestoreRetries >= kPadPenRestoreMaxRetries) {
+                padPenSavedHz = 0u;
+                padPenRestoreRetries = 0u;
+            }
+        } else {
+            padPenSavedHz = 0u;
+            padPenRestoreRetries = 0u;
+        }
     }
 }
 
@@ -275,9 +298,7 @@ void padApplyPeriods(const PadPanelTiming &m) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
     padWrite(0x16110, 6);
-    __asm__ volatile("dsb sy" ::: "memory");
-    padWrite(0x16018, 1u << 31);
-    __asm__ volatile("dsb sy" ::: "memory");
+    padCommitCtlFlush(1u << 31, true);
 }
 
 // Verify mode programming on both links. Use the measured counters rather
@@ -351,9 +372,9 @@ void padUpdateRefresh(unsigned hz, bool notifyRefreshProperties = true) {
         padLastNotify = padLastHwNotify = 0;
     }
     __atomic_store_n(&opd2404_panel_active_hz, int(hz), __ATOMIC_RELEASE);
+    vsyncHz = hz;
+    nanoseconds_to_absolutetime(1000000000ULL / hz, &vsyncInterval);
     if (vsyncTimer) {
-        vsyncHz = hz;
-        nanoseconds_to_absolutetime(1000000000ULL / hz, &vsyncInterval);
         vsyncNext = now + vsyncInterval;
         if (vsyncArmed) vsyncTimer->wakeAtTime(vsyncNext);
     }
@@ -364,6 +385,10 @@ void padUpdateRefresh(unsigned hz, bool notifyRefreshProperties = true) {
 }
 
 void padVerifyAsyncHz() {
+    if (padPending) return;
+    const unsigned previousTarget = padAsyncConfirmTarget;
+    padObservePenActivity();
+    if (padAsyncConfirmTarget != previousTarget) return;
     if (!padAsyncConfirmTarget || !padAsyncConfirmFrames) return;
     if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep ||
         !padDisplayBusLive() || !opd2404_dpu_dsi_live_fast()) {
@@ -436,7 +461,13 @@ IOReturn padSwitchPanelHz(unsigned targetHz) {
     if (!m || !old) return kIOReturnBadArgument;
     if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep ||
         opd2404_panel_mode[1] != 120u) return kIOReturnNotReady;
-    if (m == old) return kIOReturnSuccess;
+    if (m == old) {
+        padPenSavedHz = 0u;
+        padPenCapPending = false;
+        padPenRestoreRetries = 0u;
+        padUpdateRefresh(targetHz);
+        return kIOReturnSuccess;
+    }
     if (padChangingMode || padWbArmed || padWbBusy) return kIOReturnBusy;
     // The workloop owns the pending request. Waiting for the software
     // timer here would deadlock it. Observe both hardware latch edges,
@@ -465,6 +496,9 @@ IOReturn padSwitchPanelHz(unsigned targetHz) {
         padApplyPeriods(*old);
         if (!padConfirmPeriods(*old) || !restored) ++padPanelDiag.rollbackFailures;
     } else {
+        padPenSavedHz = 0u;
+        padPenCapPending = false;
+        padPenRestoreRetries = 0u;
         padUpdateRefresh(targetHz);
         __atomic_fetch_add(&opd2404_panel_hz_switches, 1u, __ATOMIC_RELAXED);
         padUpdateDpuPerf(false);
@@ -515,7 +549,9 @@ IOReturn padSelectTimingId(uint32_t id) {
         return id == kDisplayTimingID ? kIOReturnSuccess : kIOReturnUnsupported;
     for (const auto &m : padPanelModes) {
         if (padTimingId(m.hz) != id) continue;
-        if (m.hz == padActivePanelHz) return kIOReturnSuccess;
+        // A temporary pen cap or adaptive rate can match a new fixed selection.
+        if (m.hz == padActivePanelHz && !__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) &&
+            padPenSavedHz == 0u && !padPenCapPending) return kIOReturnSuccess;
         // WindowServer may apply a persisted non-120 Hz mode (e.g. 144 Hz) via
         // setDigitalOutMode() during initial bringup before the first swap_submit
         // has lazily called padInitialize(). Bring up padHzGate on-demand so
@@ -612,7 +648,7 @@ bool padRestorePanel(bool reset) {
         if (!padSendDcs(padDcsOn)) return false;
         if (padDsc && padDsc->verified && !padDscSendPps()) return false;
         if (!padSameDcs(mode->select, padPanelModes[0].select) && !padSendDcs(mode->select)) return false;
-        if (padCabcMode && padSetCabc(padCabcMode) != kIOReturnSuccess) return false;
+        if (padCabcMode && padProgramCabcDcs(padCabcMode) != kIOReturnSuccess) return false;
         padApplyDsiTimingDirect(*mode);
         opd2404_dpu_dsi_set_video(true);
         padApplyPeriods(*mode);
@@ -630,7 +666,7 @@ bool padRestorePanel(bool reset) {
         if (!padSendDcs(padDcsOn)) return false;
         if (padDsc && padDsc->verified && !padDscSendPps()) return false;
         if (!padSameDcs(mode->select, padPanelModes[0].select) && !padSendDcs(mode->select)) return false;
-        if (padCabcMode && padSetCabc(padCabcMode) != kIOReturnSuccess) return false;
+        if (padCabcMode && padProgramCabcDcs(padCabcMode) != kIOReturnSuccess) return false;
         padApplyPeriods(*mode);
     }
     if (!padConfirmPeriods(*mode)) return false;
@@ -641,14 +677,21 @@ bool padRestorePanel(bool reset) {
     padLastHwVblankAbs = 0;
     return true;
 }
-IOReturn padSetCabc(unsigned v) {
+IOReturn padProgramCabcDcs(unsigned v) {
     if (v > 3u) return kIOReturnBadArgument;
-    if (padBlanked || padDcsAsleep || !padDisplayBusLive() || !opd2404_dpu_dsi_live_fast())
+    if (!padDisplayBusLive() || !opd2404_dpu_dsi_live_fast())
         return kIOReturnNotReady;
     const PadDcsProgram *programs[] = {&padDcsCabcOff, &padDcsCabcUi, &padDcsCabcStillImage, &padDcsCabcVideo};
     if (!padSendDcs(*programs[v])) return kIOReturnIOError;
-    padCabcMode = v;
     return kIOReturnSuccess;
+}
+IOReturn padSetCabc(unsigned v) {
+    if (v > 3u) return kIOReturnBadArgument;
+    if (padBlanked || padDcsAsleep)
+        return kIOReturnNotReady;
+    const IOReturn rc = padProgramCabcDcs(v);
+    if (rc == kIOReturnSuccess) padCabcMode = v;
+    return rc;
 }
 bool padPanelStandby(bool sleep) {
     if (sleep == padDcsAsleep) return true;
@@ -791,8 +834,7 @@ static void padCheckPanel(OSObject *owner, IOTimerEventSource *timer) {
                         d->finishTransfer(req, true);
                     } else {
                         d->padRecoveryStage = 4u;
-                        d->padWrite(0x16018, d->padLastFlushMask);
-                        __asm__ volatile("dsb sy" ::: "memory");
+                        d->padCommitCtlFlush(d->padLastFlushMask, false);
                         d->padTimer->setTimeoutUS(200);
                     }
                 }

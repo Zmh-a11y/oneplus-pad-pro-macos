@@ -45,9 +45,12 @@ struct PadMcqHwQueue {
   volatile uint64_t irqs;
 };
 
+// Until the NOP succeeds, only the initializer and IRQ handler may use MCQ.
+enum : uint32_t { kPadMcqLegacy, kPadMcqTesting, kPadMcqOnline };
+
 struct PadMcqState {
   bool probed;
-  volatile bool active;
+  volatile uint32_t mode;
   bool coherentRings;
   const char *statusStr;
   OSSharedPtr<IOMemoryMap> cfgMap;
@@ -61,6 +64,7 @@ struct PadMcqState {
   uint64_t ringPhys;
   PadMcqHwQueue q[kPadMcqQueues];
   volatile uint32_t activeMask;
+  volatile uint32_t completingMask;
   volatile uint32_t slotOcs[kSlots];
   volatile uint64_t totalIrqs;
   volatile uint64_t totalPolls;
@@ -71,12 +75,17 @@ struct PadMcqState {
 static PadMcqState gPadMcq = {};
 
 extern "C" volatile int opd2404_ufs_coherent_enable;
+#ifdef __APPLE__
+extern "C" void opd2404_cpufreq_storage_activity(void) __attribute__((weak_import));
+#else
+extern "C" void opd2404_cpufreq_storage_activity(void) __attribute__((weak));
+#endif
 extern "C" bool padUfsAsyncIrqClaimMcq (unsigned slotIdx);
 extern "C" void padUfsAsyncIrqFlushWake (void);
 
 extern "C" bool padMcqActive (void)
 {
-  return __atomic_load_n (&gPadMcq.active, __ATOMIC_ACQUIRE);
+  return __atomic_load_n (&gPadMcq.mode, __ATOMIC_ACQUIRE) == kPadMcqOnline;
 }
 
 extern "C" bool padMcqSlotBusy (unsigned slotIdx)
@@ -91,8 +100,13 @@ extern "C" uint32_t padMcqSlotOcs (unsigned slotIdx)
   return __atomic_load_n (&gPadMcq.slotOcs[slotIdx], __ATOMIC_ACQUIRE);
 }
 
-static int padMcqSlotFromUcdPhys (uint64_t ucdPa)
+static int padMcqSlotFromUcdPhys (uint64_t ucdPa, uint8_t tagHint)
 {
+  // O(1) verified hint fast-path avoids linear scanning up to 32 slots inside
+  // the IRQ-disabled cqLock on every UFS completion (767k+ IRQs / 174k+ polls).
+  if (tagHint < gSlotCount && gSlotGeom[tagHint].ucdPhys == ucdPa) {
+    return static_cast<int> (tagHint);
+  }
   for (unsigned s = 0; s < gSlotCount; ++s) {
     if (gSlotGeom[s].ucdPhys == ucdPa) return static_cast<int> (s);
   }
@@ -114,13 +128,14 @@ static unsigned padMcqDrainCq (PadMcqHwQueue &hwq, bool fromIrq)
       }
       const uint64_t rawAddr = cqe->ucdBaseAddr;
       const uint8_t ocs = cqe->ocs;
+      const uint8_t tagHint = cqe->taskTag;
       // CQHP is the consumption acknowledgement. A CPU writeback of the
       // 64-byte line could clobber the other 32-byte, device-owned CQE.
       hwq.cqHead = (hwq.cqHead + 1U) & (kPadMcqDepth - 1U);
       ++drained;
       if (!rawAddr) continue;
       const uint64_t ucdPa = rawAddr & ~0x7fULL;
-      const int slotIdx = padMcqSlotFromUcdPhys (ucdPa);
+      const int slotIdx = padMcqSlotFromUcdPhys (ucdPa, tagHint);
       if (slotIdx < 0) {
         __atomic_fetch_add (&gPadMcq.unknownCqe, 1, __ATOMIC_RELAXED);
         continue;
@@ -132,15 +147,21 @@ static unsigned padMcqDrainCq (PadMcqHwQueue &hwq, bool fromIrq)
         cacheInvalidate (rsp, 64);
         padUfsObserveResponse (gSlotOpcode[s], rsp, gSlotFua[s] != 0U, s);
       }
+      // Hold completingMask across activeMask release and async claim so a sync
+      // poller cannot recycle slot s before gOutstanding/gSlotIssuedAt/async claim
+      // finish, while async retries/reissues already observe activeMask cleared.
+      __atomic_or_fetch (&gPadMcq.completingMask, 1U << s, __ATOMIC_RELEASE);
       __atomic_store_n (&gPadMcq.slotOcs[s], ocs, __ATOMIC_RELEASE);
-      __atomic_and_fetch (&gPadMcq.activeMask, ~(1U << s), __ATOMIC_RELEASE);
       __atomic_and_fetch (&gOutstanding, ~gSlotGeom[s].bit, __ATOMIC_RELEASE);
       __atomic_store_n (&gSlotIssuedAt[s], 0, __ATOMIC_RELAXED);
-      if (!padUfsAsyncIrqClaimMcq (s)) {
-        if (fromIrq) {
-          uint64_t clear = 0;
-          __atomic_compare_exchange_n (&gSlotDoneAt[s], &clear, mach_absolute_time (), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-        }
+      __atomic_and_fetch (&gPadMcq.activeMask, ~(1U << s), __ATOMIC_RELEASE);
+      const bool claimedAsync = padUfsAsyncIrqClaimMcq (s);
+      if (!claimedAsync && fromIrq) {
+        uint64_t clear = 0;
+        __atomic_compare_exchange_n (&gSlotDoneAt[s], &clear, mach_absolute_time (), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      }
+      __atomic_and_fetch (&gPadMcq.completingMask, ~(1U << s), __ATOMIC_RELEASE);
+      if (!claimedAsync) {
         __atomic_add_fetch (&gSlotGen[s], 1, __ATOMIC_RELEASE);
         thread_wakeup ((event_t) (uintptr_t) &gSlotGen[s]);
       }
@@ -173,14 +194,25 @@ static bool padMcqSleepIdle ()
         read32 (q.sqdBase, 4) != q.sqTail * 32U ||
         read32 (q.cqdBase, 4) != q.cqHead * 32U) return false;
   }
-  return !__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE);
+  return !__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPadMcq.completingMask, __ATOMIC_ACQUIRE);
 }
 
 static void padMcqPollAllCqs (void)
 {
+  static_assert (kPadMcqQueues == 4 && kSlots <= 32, "MCQ queue mask assumes 4 queues and <=32 slots");
   if (!padMcqActive ()) return;
+  const uint32_t mask = __atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE);
+  if (!mask) return;
   PadUfsRegsGate gate (kPadGateShared);
-  if (gate.open) padMcqDrainAllCqs ();
+  if (!gate.open) return;
+  __atomic_fetch_add (&gPadMcq.totalPolls, 1, __ATOMIC_RELAXED);
+  for (unsigned i = 0; i < kPadMcqQueues; ++i) {
+    // padMcqSubmit maps slotIdx strictly to queue (slotIdx & (kPadMcqQueues - 1)).
+    if (!(mask & (0x11111111U << i))) continue;
+    (void) padMcqDrainCq (gPadMcq.q[i], false);
+  }
+  padUfsAsyncIrqFlushWake ();
 }
 
 // After the storage chip lost writes that it had reported as done, nothing is written until the restart: APFS writes its new checkpoint
@@ -207,23 +239,33 @@ extern "C" bool padUfsFlushed (unsigned slotIdx)
   return true;
 }
 
+static inline bool padMcqSlotPollBusy (unsigned slotIdx)
+{
+  const uint32_t bit = 1U << slotIdx;
+  // Load activeMask before completingMask to synchronize with padMcqDrainCq()
+  // setting completingMask before clearing activeMask.
+  if (__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE) & bit) return true;
+  return (__atomic_load_n (&gPadMcq.completingMask, __ATOMIC_ACQUIRE) & bit) != 0U;
+}
+
 extern "C" uint32_t padMcqPollSlot (unsigned slotIdx)
 {
   if (slotIdx >= kSlots) return 0;
-  if (!(__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE) & (1U << slotIdx))) return 0;
-  // In panic or polling mode, actively drain our queue's CQ; in IRQ mode just re-read activeMask.
+  if (!padMcqSlotPollBusy (slotIdx)) return 0;
+  // In panic or polling mode, actively drain our queue's CQ; in IRQ mode just re-read active/completing masks.
   if (!hostInterruptMode ()) {
     PadUfsRegsGate gate (kPadGateShared);
-    if (gate.open) (void) padMcqDrainCq (gPadMcq.q[slotIdx & (kPadMcqQueues - 1U)], false);
+    if (gate.open && padMcqActive ()) (void) padMcqDrainCq (gPadMcq.q[slotIdx & (kPadMcqQueues - 1U)], false);
   }
-  return (__atomic_load_n (&gPadMcq.activeMask, __ATOMIC_ACQUIRE) & (1U << slotIdx)) ? 1U : 0U;
+  return padMcqSlotPollBusy (slotIdx) ? 1U : 0U;
 }
 
 extern "C" void padMcqSubmit (unsigned slotIdx, const uint32_t words[8])
 {
+  if (slotIdx >= kSlots) return;
   PadMcqHwQueue &hwq = gPadMcq.q[slotIdx & (kPadMcqQueues - 1U)];
   __atomic_store_n (&gPadMcq.slotOcs[slotIdx], 0x0fU, __ATOMIC_RELEASE);
-  __atomic_or_fetch (&gPadMcq.activeMask, 1U << slotIdx, __ATOMIC_RELEASE);
+  const uint32_t newMask = __atomic_or_fetch (&gPadMcq.activeMask, 1U << slotIdx, __ATOMIC_RELEASE);
 
   IOInterruptState istate = IOSimpleLockLockDisableInterrupt (hwq.sqLock);
   uint32_t *dst = hwq.sqe + hwq.sqTail * 8U;
@@ -238,11 +280,16 @@ extern "C" void padMcqSubmit (unsigned slotIdx, const uint32_t words[8])
   __asm__ volatile ("dsb sy" ::: "memory");
   __atomic_fetch_add (&hwq.submits, 1, __ATOMIC_RELAXED);
   IOSimpleLockUnlockEnableInterrupt (hwq.sqLock, istate);
+  // 写完硬件门铃后再触发并发 IOWait 提频唤醒，避免增加命令下发延迟。
+  if (!gHostPanic && preemption_enabled () &&
+      __builtin_popcount (newMask) >= 2 && &opd2404_cpufreq_storage_activity) {
+    opd2404_cpufreq_storage_activity ();
+  }
 }
 
 extern "C" bool padMcqInterrupt (void)
 {
-  if (!__atomic_load_n (&gPadMcq.active, __ATOMIC_ACQUIRE)) return false;
+  if (__atomic_load_n (&gPadMcq.mode, __ATOMIC_ACQUIRE) == kPadMcqLegacy) return false;
   const uint32_t is = read32 (gHost.hc, 0x20);
   if (!(is & (1U << 20))) {
     if (is & 1U) {
@@ -255,25 +302,43 @@ extern "C" bool padMcqInterrupt (void)
   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add (&gPadMcq.totalIrqs, 1, __ATOMIC_RELAXED);
 
-  uint32_t cqMask = gPadMcq.vsBase ? read32 (gPadMcq.vsBase, kPadMcqCqisVsOff) : 0U;
-  cqMask &= ((1U << kPadMcqQueues) - 1U);
-  if (!cqMask) {
-    // Fallback if CQIS_VS is masked or clear: check each queue's CQIS directly.
-    for (unsigned i = 0; i < kPadMcqQueues; ++i) {
-      if (read32 (gPadMcq.q[i].cqisBase, 0x00) & 1U) cqMask |= (1U << i);
-    }
-  }
-  while (cqMask) {
-    const unsigned qid = static_cast<unsigned> (__builtin_ctz (cqMask));
-    cqMask &= cqMask - 1U;
-    PadMcqHwQueue &hwq = gPadMcq.q[qid];
-    write32 (hwq.cqisBase, 0x00, 1U); // Clear CQIS.TEPS before draining
+  // 先清 IS.CQES 再排空各 CQ，排空后复检 CQTP/CQHP 与中断状态，消除高并发下尾延迟丢中断竞态。
+  for (unsigned pass = 0; pass < 8U; ++pass) {
+    write32 (gHost.hc, 0x20, 1U << 20); // Clear IS.CQES BEFORE draining CQs
     __asm__ volatile ("dsb sy" ::: "memory");
-    __atomic_fetch_add (&hwq.irqs, 1, __ATOMIC_RELAXED);
-    (void) padMcqDrainCq (hwq, true);
+
+    uint32_t cqMask = gPadMcq.vsBase ? read32 (gPadMcq.vsBase, kPadMcqCqisVsOff) : 0U;
+    cqMask &= ((1U << kPadMcqQueues) - 1U);
+    for (unsigned i = 0; i < kPadMcqQueues; ++i) {
+      PadMcqHwQueue &hwq = gPadMcq.q[i];
+      if ((cqMask & (1U << i)) ||
+          (read32 (hwq.cqisBase, 0x00) & 1U) ||
+          (read32 (hwq.cqdBase, 0x04) != read32 (hwq.cqdBase, 0x00))) {
+        cqMask |= (1U << i);
+      }
+    }
+    if (!cqMask) break;
+
+    while (cqMask) {
+      const unsigned qid = static_cast<unsigned> (__builtin_ctz (cqMask));
+      cqMask &= cqMask - 1U;
+      PadMcqHwQueue &hwq = gPadMcq.q[qid];
+      write32 (hwq.cqisBase, 0x00, 1U); // Clear CQIS.TEPS before draining
+      __asm__ volatile ("dsb sy" ::: "memory");
+      if (pass == 0U) __atomic_fetch_add (&hwq.irqs, 1, __ATOMIC_RELAXED);
+      (void) padMcqDrainCq (hwq, true);
+    }
+
+    bool pending = (read32 (gHost.hc, 0x20) & (1U << 20)) != 0U;
+    for (unsigned i = 0; !pending && i < kPadMcqQueues; ++i) {
+      PadMcqHwQueue &hwq = gPadMcq.q[i];
+      if ((read32 (hwq.cqdBase, 0x04) != read32 (hwq.cqdBase, 0x00)) ||
+          (read32 (hwq.cqisBase, 0x00) & 1U)) {
+        pending = true;
+      }
+    }
+    if (!pending) break;
   }
-  write32 (gHost.hc, 0x20, 1U << 20); // Clear IS.CQES
-  __asm__ volatile ("dsb sy" ::: "memory");
   padUfsAsyncIrqFlushWake ();
   return true;
 }
@@ -310,17 +375,109 @@ static void padMcqProgram (void)
   hostWrite (0x380, mcqCfgReg);
 }
 
-static void padUfsMcqInit (void)
+static volatile uint32_t gPadMcqInitLock = 0;
+
+static void padMcqInitBackoff (void)
 {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+  IOSleep (1);
+#else
+  IODelay (50);
+#endif
+}
+
+static void padMcqInitLockAcquire (void)
+{
+  while (__atomic_exchange_n (&gPadMcqInitLock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+    padMcqInitBackoff ();
+  }
+}
+
+static void padMcqInitLockRelease (void)
+{
+  __atomic_store_n (&gPadMcqInitLock, 0U, __ATOMIC_RELEASE);
+}
+
+static void padMcqSetStatus (const char *status)
+{
+  __atomic_store_n (&gPadMcq.statusStr, status, __ATOMIC_RELEASE);
+}
+
+static void padMcqReleaseResourcesLocked (void)
+{
+  for (unsigned i = kPadMcqQueues; i > 0; --i) {
+    PadMcqHwQueue &hwq = gPadMcq.q[i - 1U];
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    if (hwq.cqLock) {
+      IOSimpleLockFree (hwq.cqLock);
+      hwq.cqLock = nullptr;
+    }
+    if (hwq.sqLock) {
+      IOSimpleLockFree (hwq.sqLock);
+      hwq.sqLock = nullptr;
+    }
+#else
+    hwq.cqLock = nullptr;
+    hwq.sqLock = nullptr;
+#endif
+    hwq.sqe = nullptr;
+    hwq.cqe = nullptr;
+    hwq.sqPhys = 0;
+    hwq.cqPhys = 0;
+    hwq.sqTail = 0;
+    hwq.cqHead = 0;
+    hwq.cfgBase = 0;
+    __atomic_store_n (&hwq.sqdBase, 0, __ATOMIC_RELEASE);
+    __atomic_store_n (&hwq.cqdBase, 0, __ATOMIC_RELEASE);
+    hwq.cqisBase = 0;
+  }
+  if (gPadMcq.ringDma) {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    gPadMcq.ringDma->complete ();
+    gPadMcq.ringDma->release ();
+#endif
+    gPadMcq.ringDma = nullptr;
+  }
+  gPadMcq.ringVirt = nullptr;
+  gPadMcq.ringPhys = 0;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+  gPadMcq.vsMap.reset ();
+  gPadMcq.sqdMap.reset ();
+  gPadMcq.cfgMap.reset ();
+#else
+  gPadMcq.vsMap = {};
+  gPadMcq.sqdMap = {};
+  gPadMcq.cfgMap = {};
+#endif
+  gPadMcq.vsBase = 0;
+  gPadMcq.sqdBase = 0;
+  gPadMcq.cfgBase = 0;
+}
+
+// Called with IE masked and gSlotLock held. Never admit commands to a stopped list.
+static bool padMcqRestartLegacyLocked (void)
+{
+  hostWrite (0x60, 1);
+  if (hostWaitRegister (0x60, 1, 1)) return true;
+  hostWrite (0x34, 0); // Stop the controller if the legacy list cannot take over.
+  gHost.poisoned = true;
+  gHost.ready = false;
+  padMcqSetStatus ("sdb-restore-timeout");
+  return false;
+}
+
+static void padUfsMcqInitLocked (void)
+{
+  if (padMcqActive ()) return;
   if (gPadMcq.probed) return;
   gPadMcq.probed = true;
-  gPadMcq.statusStr = "disabled";
+  padMcqSetStatus ("disabled");
 
   uint32_t mcqArg = 1;
   PE_parse_boot_argn ("opd2404-ufs-mcq", &mcqArg, sizeof (mcqArg));
   if (!mcqArg) return;
   if (!gHost.ready || gHost.poisoned || !gHost.hc || !gSlotLock || !hostInterruptMode ()) {
-    gPadMcq.statusStr = "host-not-ready";
+    padMcqSetStatus ("host-not-ready");
     return;
   }
   const uint32_t cap = read32 (gHost.hc, 0x00);
@@ -329,9 +486,12 @@ static void padUfsMcqInit (void)
   const uint32_t maxq = (mcqCap & 0xffU) + 1U;
   const uint32_t qcfgPtr = (mcqCap >> 16) & 0xffU;
   if (ver < 0x400U || !(cap & (1U << 30)) || !(mcqCap & (1U << 8)) || maxq < kPadMcqQueues || !qcfgPtr) {
-    gPadMcq.statusStr = "unsupported";
+    padMcqSetStatus ("unsupported");
     return;
   }
+
+  // 先确保旧失败路径无残留资源，再按序映射与分配。
+  padMcqReleaseResourcesLocked ();
 
   // Map MCQ Config (ufs_mem + QCFGPTR * 0x200), SQD/OPR (0x1da5000), and VS (0x1da4000).
   const uint64_t cfgPhys = UFS_HC_BASE + static_cast<uint64_t> (qcfgPtr) * 0x200ULL;
@@ -339,24 +499,27 @@ static void padUfsMcqInit (void)
   gPadMcq.sqdBase = mapPhys (0x01da5000ULL, 0x2000, gPadMcq.sqdMap);
   gPadMcq.vsBase = mapPhys (0x01da4000ULL, 0x10, gPadMcq.vsMap);
   if (!gPadMcq.cfgBase || !gPadMcq.sqdBase || !gPadMcq.vsBase) {
-    gPadMcq.statusStr = "mmio-map-fail";
+    padMcqReleaseResourcesLocked ();
+    padMcqSetStatus ("mmio-map-fail");
     return;
   }
 
   // Allocate one physically contiguous 16 KiB DMA buffer holding 4 SQs (4*1 KiB) + 4 CQs (4*1 KiB).
   const bool wide = (cap & 0x01000000U) != 0U;
-  gPadMcq.coherentRings = (__atomic_load_n (&opd2404_ufs_coherent_enable, __ATOMIC_ACQUIRE) != 0);
+  __atomic_store_n (&gPadMcq.coherentRings,
+                    __atomic_load_n (&opd2404_ufs_coherent_enable, __ATOMIC_ACQUIRE) != 0, __ATOMIC_RELEASE);
   gPadMcq.ringDma = hostContiguous (16384, 0, wide, &gPadMcq.ringVirt, &gPadMcq.ringPhys);
   if (!gPadMcq.ringDma) {
-    gPadMcq.statusStr = "dma-alloc-fail";
+    padMcqReleaseResourcesLocked ();
+    padMcqSetStatus ("dma-alloc-fail");
     return;
   }
   for (unsigned i = 0; i < kPadMcqQueues; ++i) {
     PadMcqHwQueue &hwq = gPadMcq.q[i];
     hwq.id = i;
     hwq.cfgBase = gPadMcq.cfgBase + i * kPadMcqQcfgStride;
-    hwq.sqdBase = gPadMcq.sqdBase + i * kPadMcqOprStride;
-    hwq.cqdBase = gPadMcq.sqdBase + 0x80U + i * kPadMcqOprStride;
+    __atomic_store_n (&hwq.sqdBase, gPadMcq.sqdBase + i * kPadMcqOprStride, __ATOMIC_RELEASE);
+    __atomic_store_n (&hwq.cqdBase, gPadMcq.sqdBase + 0x80U + i * kPadMcqOprStride, __ATOMIC_RELEASE);
     hwq.cqisBase = gPadMcq.sqdBase + 0xc0U + i * kPadMcqOprStride;
     const uint32_t sqOff = i * (kPadMcqDepth * 32U);
     const uint32_t cqOff = 4096U + i * (kPadMcqDepth * 32U);
@@ -369,7 +532,8 @@ static void padUfsMcqInit (void)
     hwq.sqLock = IOSimpleLockAlloc ();
     hwq.cqLock = IOSimpleLockAlloc ();
     if (!hwq.sqLock || !hwq.cqLock) {
-      gPadMcq.statusStr = "lock-alloc-fail";
+      padMcqReleaseResourcesLocked ();
+      padMcqSetStatus ("lock-alloc-fail");
       return;
     }
   }
@@ -388,7 +552,8 @@ static void padUfsMcqInit (void)
   }
   if (!drained) {
     IOLockUnlock (gSlotLock);
-    gPadMcq.statusStr = "sdb-drain-timeout";
+    padMcqReleaseResourcesLocked ();
+    padMcqSetStatus ("sdb-drain-timeout");
     return;
   }
 
@@ -396,10 +561,12 @@ static void padUfsMcqInit (void)
   hostWrite (0x24, 0);
   hostWrite (0x60, 0);
   if (!hostWaitRegister (0x60, 1, 0)) {
-    hostWrite (0x60, 1);
-    hostWrite (0x24, 1);
+    if (padMcqRestartLegacyLocked ()) {
+      hostWrite (0x24, 1);
+      padMcqSetStatus ("utrl-stop-timeout");
+    }
+    padMcqReleaseResourcesLocked ();
     IOLockUnlock (gSlotLock);
-    gPadMcq.statusStr = "utrl-stop-timeout";
     return;
   }
 
@@ -407,8 +574,8 @@ static void padUfsMcqInit (void)
   const uint32_t memCfgBefore = read32 (gHost.hc, 0x300);
   padMcqProgram ();
 
-  // 4. Arm gPadMcq.active BEFORE unmasking IE bit 20 so no MCQ IRQ can land in legacy handler.
-  __atomic_store_n (&gPadMcq.active, true, __ATOMIC_RELEASE);
+  // Route the NOP interrupt to MCQ without exposing unverified rings to reset or polling.
+  __atomic_store_n (&gPadMcq.mode, kPadMcqTesting, __ATOMIC_RELEASE);
   hostWrite (0x20, 0xffffffffU);
   hostWrite (0x24, 1U << 20);
 
@@ -445,13 +612,20 @@ static void padUfsMcqInit (void)
     rspWord = loadBe32 (rsp);
     nopOk = (ocs == 0U && rsp[0] == 0x20 && rsp[3] == 0x7a && rsp[6] == 0 && rsp[7] == 0);
   }
-  gPadMcq.nopOcs = ocs;
-  gPadMcq.nopResp = rspWord;
+  __atomic_store_n (&gPadMcq.nopOcs, ocs, __ATOMIC_RELEASE);
+  __atomic_store_n (&gPadMcq.nopResp, rspWord, __ATOMIC_RELEASE);
 
   if (!nopOk) {
-    // Clean rollback to legacy SDB! Mask IE first before clearing active.
+    // A masked interrupt can already be running. Close both gates before
+    // waiting for the last register access, then keep them closed through unmap.
+    __atomic_store_n (&gPadGateClosed, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n (&gPadGateIrqOff, true, __ATOMIC_SEQ_CST);
+    (void) armcpu_spi_mask (kUfsIrq, true);
     hostWrite (0x24, 0);
-    __atomic_store_n (&gPadMcq.active, false, __ATOMIC_RELEASE);
+    while (__atomic_load_n (&gPadGateUse[kPadGateIrq].count, __ATOMIC_SEQ_CST) ||
+           __atomic_load_n (&gPadGateUse[kPadGateShared].count, __ATOMIC_SEQ_CST)) padMcqInitBackoff ();
+
+    __atomic_store_n (&gPadMcq.mode, kPadMcqLegacy, __ATOMIC_RELEASE);
     __atomic_store_n (&gPadMcq.activeMask, 0U, __ATOMIC_RELEASE);
     for (unsigned i = 0; i < kPadMcqQueues; ++i) {
       write32 (gPadMcq.q[i].cfgBase, 0x00, 0);
@@ -460,27 +634,56 @@ static void padUfsMcqInit (void)
     }
     hostWrite (0x300, memCfgBefore & ~1U);
     hostWrite (0x20, 0xffffffffU);
-    hostWrite (0x60, 1);
-    (void) hostWaitRegister (0x60, 1, 1);
-    hostWrite (0x24, 1);
-    gPadMcq.statusStr = "nop-selftest-fail";
+    const bool sdbReady = padMcqRestartLegacyLocked ();
+    // Retain the DMA allocation if neither SDB takeover nor controller stop is confirmed.
+    if (sdbReady || hostWaitRegister (0x34, 1, 0)) padMcqReleaseResourcesLocked ();
+    if (sdbReady) {
+      __atomic_store_n (&gPadGateIrqOff, false, __ATOMIC_SEQ_CST);
+      if (armcpu_spi_mask (kUfsIrq, false) == kIOReturnSuccess) {
+        hostWrite (0x24, 1);
+        padMcqSetStatus ("nop-selftest-fail");
+      } else {
+        __atomic_store_n (&gPadGateIrqOff, true, __ATOMIC_SEQ_CST);
+        gHost.poisoned = true;
+        gHost.ready = false;
+        padMcqSetStatus ("irq-restore-fail");
+      }
+    }
+    __atomic_store_n (&gPadGateClosed, false, __ATOMIC_SEQ_CST);
+    thread_wakeup ((event_t) (uintptr_t) &gPadGateClosed);
     IOLockUnlock (gSlotLock);
-    IOLog ("OPD2404 UFS MCQ: NOP selftest failed ocs=%x rsp=%08x, rolled back to SDB\n", ocs, rspWord);
+    IOLog ("OPD2404 UFS MCQ: NOP selftest failed ocs=%x rsp=%08x, %s\n",
+           ocs, rspWord, gHost.poisoned ? "storage stopped" : "rolled back to SDB");
     return;
   }
 
-  gPadMcq.statusStr = "active";
+  padMcqSetStatus ("active");
+  __atomic_store_n (&gPadMcq.mode, kPadMcqOnline, __ATOMIC_RELEASE);
   IOLockUnlock (gSlotLock);
   IOLog ("OPD2404 UFS MCQ: active queues=%u depth=%u mcfg=%08x nop=%08x\n",
          kPadMcqQueues, kPadMcqDepth, read32 (gHost.hc, 0x300), rspWord);
 }
 
+static void padUfsMcqInit (void)
+{
+  padMcqInitLockAcquire ();
+  padUfsMcqInitLocked ();
+  padMcqInitLockRelease ();
+}
+
 extern "C" int opd2404_ufs_mcq_trigger (int mode)
 {
   if (mode == 1) {
+    padMcqInitLockAcquire ();
+    if (padMcqActive ()) {
+      padMcqInitLockRelease ();
+      return 0;
+    }
     gPadMcq.probed = false;
-    padUfsMcqInit ();
-    return padMcqActive () ? 0 : -5;
+    padUfsMcqInitLocked ();
+    const bool active = padMcqActive ();
+    padMcqInitLockRelease ();
+    return active ? 0 : -5;
   }
   return 0;
 }
@@ -488,8 +691,11 @@ extern "C" int opd2404_ufs_mcq_trigger (int mode)
 extern "C" unsigned opd2404_ufs_mcq_report (char *out, size_t size)
 {
   if (!out || !size) return 0;
+  out[0] = '\0';
   PadUfsRegsGate gate (kPadGateShared);
   if (!gate.open) return 0;
+  const bool active = padMcqActive ();
+  const char *status = __atomic_load_n (&gPadMcq.statusStr, __ATOMIC_ACQUIRE);
   const uint32_t mcfg = gHost.hc ? read32 (gHost.hc, 0x300) : 0;
   const uint32_t mcqCfg = gHost.hc ? read32 (gHost.hc, 0x380) : 0;
   const uint32_t ie = gHost.hc ? read32 (gHost.hc, 0x24) : 0;
@@ -497,19 +703,27 @@ extern "C" unsigned opd2404_ufs_mcq_report (char *out, size_t size)
                     "OPD2404 UFS MCQ: active=%u status=%s queues=%u depth=%u coh=%u "
                     "mcfg=%08x mcqcfg=%08x ie=%08x nop=(ocs=%x,rsp=%08x) "
                     "irqs=%llu polls=%llu unk=%llu",
-                    padMcqActive () ? 1U : 0U,
-                    gPadMcq.statusStr ? gPadMcq.statusStr : "none",
-                    kPadMcqQueues, kPadMcqDepth, gPadMcq.coherentRings ? 1U : 0U,
-                    mcfg, mcqCfg, ie, gPadMcq.nopOcs, gPadMcq.nopResp,
+                    active ? 1U : 0U,
+                    status ? status : "none",
+                    kPadMcqQueues, kPadMcqDepth, __atomic_load_n (&gPadMcq.coherentRings, __ATOMIC_ACQUIRE) ? 1U : 0U,
+                    mcfg, mcqCfg, ie, __atomic_load_n (&gPadMcq.nopOcs, __ATOMIC_ACQUIRE),
+                    __atomic_load_n (&gPadMcq.nopResp, __ATOMIC_ACQUIRE),
                     static_cast<unsigned long long> (__atomic_load_n (&gPadMcq.totalIrqs, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&gPadMcq.totalPolls, __ATOMIC_RELAXED)),
                     static_cast<unsigned long long> (__atomic_load_n (&gPadMcq.unknownCqe, __ATOMIC_RELAXED)));
-  for (unsigned i = 0; i < kPadMcqQueues && n > 0 && static_cast<size_t> (n) < size; ++i) {
+  if (n <= 0) {
+    out[0] = '\0';
+    return 0;
+  }
+  if (static_cast<size_t> (n) >= size) n = static_cast<int> (size - 1);
+  for (unsigned i = 0; i < kPadMcqQueues && static_cast<size_t> (n) < size - 1; ++i) {
     const PadMcqHwQueue &hwq = gPadMcq.q[i];
-    const uint32_t sqhp = hwq.sqdBase ? read32 (hwq.sqdBase, 0x00) : 0;
-    const uint32_t sqtp = hwq.sqdBase ? read32 (hwq.sqdBase, 0x04) : 0;
-    const uint32_t cqhp = hwq.cqdBase ? read32 (hwq.cqdBase, 0x00) : 0;
-    const uint32_t cqtp = hwq.cqdBase ? read32 (hwq.cqdBase, 0x04) : 0;
+    const uintptr_t sqdBase = active ? __atomic_load_n (&hwq.sqdBase, __ATOMIC_ACQUIRE) : 0;
+    const uintptr_t cqdBase = active ? __atomic_load_n (&hwq.cqdBase, __ATOMIC_ACQUIRE) : 0;
+    const uint32_t sqhp = sqdBase ? read32 (sqdBase, 0x00) : 0;
+    const uint32_t sqtp = sqdBase ? read32 (sqdBase, 0x04) : 0;
+    const uint32_t cqhp = cqdBase ? read32 (cqdBase, 0x00) : 0;
+    const uint32_t cqtp = cqdBase ? read32 (cqdBase, 0x04) : 0;
     const int w = snprintf (out + n, size - static_cast<size_t> (n),
                             "\n  q%u: sub=%llu cmp=%llu irq=%llu sq=%u/%u cq=%u/%u",
                             i,
@@ -517,11 +731,14 @@ extern "C" unsigned opd2404_ufs_mcq_report (char *out, size_t size)
                             static_cast<unsigned long long> (__atomic_load_n (&hwq.completes, __ATOMIC_RELAXED)),
                             static_cast<unsigned long long> (__atomic_load_n (&hwq.irqs, __ATOMIC_RELAXED)),
                             sqhp >> 5, sqtp >> 5, cqhp >> 5, cqtp >> 5);
-    if (w > 0) n += w;
+    if (w > 0) {
+      const size_t avail = size - 1 - static_cast<size_t> (n);
+      n += static_cast<int> (static_cast<size_t> (w) < avail ? static_cast<size_t> (w) : avail);
+    }
   }
-  if (n > 0 && static_cast<size_t> (n) < size - 1) {
+  if (static_cast<size_t> (n) < size - 1) {
     out[n++] = '\n';
-    out[n] = '\0';
   }
-  return n > 0 ? static_cast<unsigned> (n < static_cast<int> (size) ? n : static_cast<int> (size - 1)) : 0;
+  out[n] = '\0';
+  return static_cast<unsigned> (n);
 }

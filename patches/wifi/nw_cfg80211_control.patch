@@ -1,7 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 --- a/nw_cfg80211_control.c
 +++ b/nw_cfg80211_control.c
-@@ -12,6 +12,13 @@
- static struct net_device *primary;
+@@ -13,7 +13,39 @@
  static struct nw_cfg80211_observer observer;
  static uint64_t owner, generation = 1;
 +/* A transport attachment is not a usable supplicant until INFO succeeds. */
@@ -14,14 +14,87 @@
  static struct work_struct ready_work;
  static bool sa_query_registered;
  static bool radio_enabled = true;
-@@ -103,7 +110,14 @@
++static u64 scan_req_seq, aborted_scan_seq;
++/* Both callers hold rtnl and the wiphy mutex on the wireless worker.
++ * Only the real scan completion may release scan_req or a queued scan_msg. */
++static int abort_scan_locked(struct cfg80211_registered_device *rdev) {
++  if (!rdev->scan_req && !rdev->scan_msg) {
++    aborted_scan_seq = scan_req_seq;
++    return 0;
++  }
++  if (rdev->scan_req && !rdev->scan_msg && aborted_scan_seq != scan_req_seq) {
++    if (!rdev->ops->abort_scan) return -EOPNOTSUPP;
++    aborted_scan_seq = scan_req_seq;
++    rdev_abort_scan(rdev, primary->ieee80211_ptr);
++  }
++  return 1;
++}
++int opd2404_wifi_cfg80211_abort_scan(void) {
++  if (!primary || !primary->registered) { aborted_scan_seq = scan_req_seq; return 0; }
++  struct cfg80211_registered_device *rdev = wiphy_to_rdev(primary->ieee80211_ptr->wiphy);
++  rtnl_lock();
++  wiphy_lock(&rdev->wiphy);
++  int busy = abort_scan_locked(rdev) != 0;
++  wiphy_unlock(&rdev->wiphy);
++  rtnl_unlock();
++  return busy;
++}
+ struct bss_snapshot { struct bss_snapshot *next; size_t length; u8 bytes[]; };
+ static struct bss_snapshot *snapshot;
+@@ -56,25 +88,34 @@
+   for (int i = 0; i < wiphy->n_cipher_suites; i++) if (wiphy->cipher_suites[i] == cipher) return true;
+   return false;
+ }
+-static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view) {
++static int scan(struct cfg80211_registered_device *rdev, const struct nw_control_view *view,
++                struct nw_control_builder *reply) {
+   struct wiphy *wiphy = &rdev->wiphy;
+   size_t ssid_bytes, freq_bytes, ie_bytes;
+   const u8 *ssids = nw_control_get(view, NW_CONTROL_ATTR_SCAN_SSIDS, &ssid_bytes);
+   const u8 *freqs = nw_control_get(view, NW_CONTROL_ATTR_SCAN_FREQUENCIES, &freq_bytes);
+   const u8 *ies = nw_control_get(view, NW_CONTROL_ATTR_IE, &ie_bytes);
++  u32 cookie = 0;
++  if ((view->attributes & BIT_ULL(NW_CONTROL_ATTR_COOKIE)) &&
++      nw_control_get_u32(view, NW_CONTROL_ATTR_COOKIE, &cookie)) return -EINVAL;
+   if (!rdev->ops->scan) return -EOPNOTSUPP;
+   if (rdev->scan_req || rdev->scan_msg) return -EBUSY;
+   if (ssid_bytes % 33 || ssid_bytes / 33 > wiphy->max_scan_ssids || freq_bytes % 4 ||
+       freq_bytes / 4 > 256 || ie_bytes > wiphy->max_scan_ie_len) return -EINVAL;
+   unsigned channels = freq_bytes ? freq_bytes / 4 : ieee80211_get_num_supported_channels(wiphy);
+   if (!channels) return -EINVAL;
++  /* Reserve the reply before submission. A failed request discards the
++   * reply attributes and must not advance the active abort sequence. */
++  u64 sequence = scan_req_seq + 1;
++  if (!sequence) sequence++;
++  if (nw_control_put_u64(reply, NW_CONTROL_ATTR_COOKIE, sequence)) return -ENOMEM;
+   size_t ssid_offset = sizeof(struct cfg80211_scan_request_int) + channels * sizeof(void *);
+   size_t ie_offset = ssid_offset + (ssid_bytes / 33) * sizeof(struct cfg80211_ssid);
+   struct cfg80211_scan_request_int *request = kzalloc(ie_offset + ie_bytes, GFP_KERNEL);
+   if (!request) return -ENOMEM;
+   request->req.ssids = (void *)((u8 *)request + ssid_offset);
+   request->req.n_ssids = ssid_bytes / 33;
+-  for (unsigned i = 0; i < request->req.n_ssids; i++) {
++  for (int i = 0; i < request->req.n_ssids; i++) {
+     if (ssids[i * 33] > IEEE80211_MAX_SSID_LEN) { kfree(request); return -EINVAL; }
+     request->req.ssids[i].ssid_len = ssids[i * 33];
+     memcpy(request->req.ssids[i].ssid, ssids + i * 33 + 1, ssids[i * 33]);
+@@ -90,7 +131,7 @@
+     if (!supported) continue;
+     request->req.rates[band] = (1U << supported->n_bitrates) - 1;
+     if (freq_bytes) continue;
+-    for (unsigned i = 0; i < supported->n_channels; i++)
++    for (int i = 0; i < supported->n_channels; i++)
+       if (!(supported->channels[i].flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_20MHZ)))
+         request->req.channels[request->req.n_channels++] = &supported->channels[i];
+   }
+@@ -103,7 +144,14 @@
    rdev->scan_req = request;
    int result = cfg80211_scan(rdev);
    if (result) { rdev->scan_req = NULL; kfree(request); return result; }
 -  dev_hold(primary); nl80211_send_scan_start(rdev, primary->ieee80211_ptr);
++  scan_req_seq = sequence;
 +  dev_hold(primary);
-+  u32 cookie;
-+  if (!nw_control_get_u32(view, NW_CONTROL_ATTR_COOKIE, &cookie) && cookie) {
++  if (cookie) {
 +    u8 data[96]; struct nw_control_builder started;
 +    if (!nw_cfg80211_event_begin(&started, data, sizeof(data), NW_CONTROL_SCAN_STARTED, 0) &&
 +        !nw_control_put_u32(&started, NW_CONTROL_ATTR_COOKIE, cookie))
@@ -30,7 +103,60 @@
    return 0;
  }
  static int snapshot_build(struct cfg80211_registered_device *rdev) {
-@@ -381,6 +395,8 @@
+@@ -281,7 +329,7 @@
+     for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
+       struct ieee80211_supported_band *supported = rdev->wiphy.bands[band];
+       if (!supported) continue;
+-      for (unsigned i = 0; i < supported->n_channels; i++, at++) {
++      for (int i = 0; i < supported->n_channels; i++, at++) {
+         struct ieee80211_channel *channel = &supported->channels[i];
+         put_unaligned_le32(channel->center_freq, records + at * 16);
+         put_unaligned_le32(channel->flags, records + at * 16 + 4);
+@@ -292,7 +340,20 @@
+     int result = nw_control_put(reply, NW_CONTROL_ATTR_CHANNELS, records, at * 16);
+     kfree(records); return result ? NW_CONTROL_NO_MEMORY : NW_CONTROL_OK;
+   }
+-  case NW_CONTROL_SCAN: return common_error(scan(rdev, request));
++  case NW_CONTROL_SCAN: {
++    /* An abort uses SCAN + SCAN_DONE and the u64 sequence from our reply,
++     * distinct from the optional u32 UI cookie on a normal submission. */
++    if (!(request->attributes & BIT_ULL(NW_CONTROL_ATTR_REASON)))
++      return common_error(scan(rdev, request, reply));
++    u64 sequence;
++    if (request->attributes != (BIT_ULL(NW_CONTROL_ATTR_REASON) | BIT_ULL(NW_CONTROL_ATTR_COOKIE)) ||
++        nw_control_get_u32(request, NW_CONTROL_ATTR_REASON, &value) || value != NW_CONTROL_SCAN_DONE ||
++        nw_control_get_u64(request, NW_CONTROL_ATTR_COOKIE, &sequence) || !sequence)
++      return NW_CONTROL_INVALID;
++    if (sequence != scan_req_seq) return NW_CONTROL_STALE;
++    int result = abort_scan_locked(rdev);
++    return result < 0 ? common_error(result) : NW_CONTROL_OK;
++  }
+   case NW_CONTROL_GET_BSS: return get_bss(rdev, request, reply);
+   case NW_CONTROL_AUTHENTICATE: {
+     int result = authenticate(rdev, request);
+@@ -361,8 +422,20 @@
+   (void)unused;
+   nw_control_reply_state(reply, generation, 0);
+   if (session != owner) return NW_CONTROL_STALE;
+-  if (!primary || !primary->registered) return NW_CONTROL_NOT_READY;
+   if (request->header.operation != NW_CONTROL_INFO && request->header.generation != generation) return NW_CONTROL_STALE;
++  /* A failed dev_open must not prevent the matching UI request from
++   * completing. Report it without taking rtnl or the wiphy mutex. */
++  uint32_t reason;
++  if (request->header.operation == NW_CONTROL_REPORT_RESULT &&
++      !nw_control_get_u32(request, NW_CONTROL_ATTR_REASON, &reason) && reason == NW_CONTROL_SCAN_REQUEST) {
++    uint32_t status, cookie;
++    if (nw_control_get_u32(request, NW_CONTROL_ATTR_STATUS_CODE, &status) ||
++        !status || status >= NW_CONTROL_STATUS_MAX ||
++        nw_control_get_u32(request, NW_CONTROL_ATTR_COOKIE, &cookie)) return NW_CONTROL_INVALID;
++    if (observer.event) observer.event(NW_CONTROL_REPORT_RESULT, status, request);
++    return NW_CONTROL_OK;
++  }
++  if (!primary || !primary->registered) return NW_CONTROL_NOT_READY;
+   if (!radio_enabled && request->header.operation != NW_CONTROL_INFO && request->header.operation != NW_CONTROL_GET_BSS &&
+       request->header.operation != NW_CONTROL_GET_CHANNELS) {
+     uint32_t value;
+@@ -381,6 +454,8 @@
    if (!result) {
      wiphy_lock(&rdev->wiphy);
      result = request_locked(rdev, request, reply);
@@ -39,20 +165,45 @@
      wiphy_unlock(&rdev->wiphy);
    } else result = common_error(result);
    rtnl_unlock();
-@@ -390,6 +406,8 @@
+@@ -390,6 +465,9 @@
  static void closed(void *unused, uint64_t session) {
    (void)unused;
    if (owner != session) return;
 +  __atomic_store_n(&informed_owner, 0, __ATOMIC_RELEASE);
++  aborted_scan_seq = scan_req_seq;
 +  opd2404_wifi_drop_control();
    owner = 0; generation++; snapshot_free();
    if (primary) {
      rtnl_lock();
-@@ -422,6 +440,7 @@
+@@ -402,6 +480,7 @@
+ int nw_cfg80211_begin_attempt(void) {
+   if (!owner || !primary) return -ENOTCONN;
+   if (!radio_enabled) return -ERFKILL;
++  aborted_scan_seq = scan_req_seq;
+   rtnl_lock(); dev_close(primary); generation++; snapshot_free();
+   int result = dev_open(primary, NULL); rtnl_unlock();
+   return result;
+@@ -410,6 +489,7 @@
+   if (!primary) return -ENODEV;
+   if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
+   rtnl_lock();
++  aborted_scan_seq = scan_req_seq;
+   if (!enabled) { radio_enabled = false; dev_close(primary); }
+   generation++; snapshot_free();
+   int result = enabled ? dev_open(primary, NULL) : 0;
+@@ -422,12 +502,15 @@
  }
  int nl80211_init(void) {
    radio_enabled = true; sa_query_registered = false;
++  scan_req_seq = aborted_scan_seq = 0;
 +  __atomic_store_n(&informed_owner, 0, __ATOMIC_RELEASE);
    INIT_WORK(&ready_work, ready);
    const struct nw_control_dispatch dispatch = { .opened = opened, .closed = closed, .request = native_request };
    int result = nw_wifi_control_bind(&dispatch);
+   return result == NW_CONTROL_OK ? 0 : -EBUSY;
+ }
+ void nl80211_exit(void) {
++  aborted_scan_seq = scan_req_seq;
+   nw_wifi_control_shutdown(); cancel_work_sync(&ready_work); snapshot_free();
+   if (primary) { dev_put(primary); primary = NULL; }
+   owner = 0;

@@ -366,7 +366,7 @@ void test_bluetool_guards_and_std_softfixes() {
     uint8_t maskCmd[12] = { 0x01u, 0x01u, 0x20u, 0x08u, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     len = sizeof(maskCmd);
     assert(pad_bt_process_host_pkt(&eng, maskCmd, &len, sizeof(maskCmd), 40u, Capture::emit, &hostOut));
-    assert(maskCmd[4] == 0x7fu && maskCmd[5] == 0xfeu && maskCmd[6] == 0x86u);
+    assert(maskCmd[4] == 0x7fu && maskCmd[5] == 0xfeu && maskCmd[6] == 0x87u);
     for (int i = 7; i < 12; ++i) assert(maskCmd[i] == 0x00u);
 
     uint8_t leHost[6] = { 0x01u, 0x6du, 0x0cu, 0x02u, 0x01u, 0x01u };

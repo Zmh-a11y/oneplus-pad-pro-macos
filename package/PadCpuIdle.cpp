@@ -13,7 +13,11 @@
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+#include <machine/machine_routines.h>
+#endif
 #include <stdint.h>
+#include "PadCpuIdlePolicy.h"
 
 extern "C" volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -22,6 +26,17 @@ extern "C" void armcpu_wake_core_ipi(uint32_t core) __attribute__((weak_import))
 extern "C" boolean_t (*arm64_platform_idle_hook)(int cpu_num, uint64_t delta_ns) __attribute__((weak_import));
 extern "C" void (*arm64_platform_idle_resume_hook)(int cpu_num, boolean_t from_reset) __attribute__((weak_import));
 extern "C" uint64_t opd2404_cpu_prepare_deep_idle(void) __attribute__((weak_import));
+extern "C" volatile int opd2404_lpm_mode __attribute__((weak_import));
+extern "C" volatile int opd2404_perf_profile __attribute__((weak_import));
+
+static inline bool cpuIdleEcoOrLpmActive(void)
+{
+    const bool lpm = (&opd2404_lpm_mode != nullptr) &&
+                     __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_RELAXED) != 0;
+    const bool eco = (&opd2404_perf_profile != nullptr) &&
+                     __atomic_load_n(&opd2404_perf_profile, __ATOMIC_RELAXED) == 0;
+    return lpm || eco;
+}
 
 namespace {
 
@@ -76,13 +91,14 @@ uintptr_t gRpmhSram = 0;
 uint64_t gCntFreq = 0;
 uint64_t gMinResTicks[8] = {};
 uint64_t gActiveBurstTicks = 0;
+uint64_t gInputHoldTicks = 0;
 uint64_t gWfiNudgeTicks = 0;
+volatile uint64_t gLastInputCnt = 0;
+volatile uint64_t gInputWfiSkips = 0;
 uint64_t gClusterD4MinTicks = 0;
 uint64_t gClusterE3MinTicks = 0;
 uint64_t gResetEntryPa = 0;
-uint32_t gCntTid = 0;
 uint32_t gCntAcr0Before = 0;
-uint32_t gCntAcr0After = 0;
 uint32_t gSpi40Rb = 0;
 uint32_t gSpi38Rb = 0;
 uint32_t gProbePctl = 0;
@@ -110,21 +126,32 @@ volatile uint32_t gSelfTestIrqs = 0;
 volatile uint32_t gRescueIpis = 0;
 const char *volatile gStatus = "init";
 
-// Raw spinlock used exclusively with DAIFSet (IRQs masked).
+// Raw spinlock protected by masking local IRQs (DAIFSet) on acquire.
 volatile uint32_t gBcastLock = 0;
 
-inline void bcastLock()
+inline boolean_t bcastLock()
 {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    const boolean_t prev = ml_set_interrupts_enabled(FALSE);
+#else
+    const boolean_t prev = FALSE;
+#endif
     while (__atomic_exchange_n(&gBcastLock, 1U, __ATOMIC_ACQUIRE) != 0U) {
         while (__atomic_load_n(&gBcastLock, __ATOMIC_RELAXED) != 0U) {
             __asm__ volatile("yield" ::: "memory");
         }
     }
+    return prev;
 }
 
-inline void bcastUnlock()
+inline void bcastUnlock(boolean_t prev)
 {
     __atomic_store_n(&gBcastLock, 0U, __ATOMIC_RELEASE);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    ml_set_interrupts_enabled(prev);
+#else
+    (void)prev;
+#endif
 }
 
 inline uint32_t mmioRd32(uintptr_t base, uint32_t off)
@@ -142,6 +169,13 @@ inline uint64_t readArchCnt()
     uint64_t v = 0;
     __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
+}
+
+inline uint64_t nsToTicks(uint64_t ns, uint64_t freq)
+{
+    // Both counter frequency sources fit in 32 bits, so the fractional product fits in 64.
+    constexpr uint64_t nsPerSec = 1000000000ULL;
+    return (ns / nsPerSec) * freq + ((ns % nsPerSec) * freq) / nsPerSec;
 }
 
 inline uint64_t readMmioCnt(bool virt)
@@ -312,7 +346,7 @@ void broadcastIrq(void *ctx)
     const uint64_t horizon = nowCnt + (gCntFreq / 20000ULL);
     uint32_t wakeMask = 0;
 
-    bcastLock();
+    const boolean_t irqPrev = bcastLock();
     for (unsigned c = 0; c < 8; ++c) {
         if (gDeadline[c] != 0 && gDeadline[c] <= horizon) {
             wakeMask |= (1U << c);
@@ -320,7 +354,7 @@ void broadcastIrq(void *ctx)
         }
     }
     reprogramBroadcastLocked(nowCnt, virt, true);
-    bcastUnlock();
+    bcastUnlock(irqPrev);
 
     __atomic_fetch_add(&gBcastIrqs, 1ULL, __ATOMIC_RELAXED);
 
@@ -362,17 +396,22 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
     const uint64_t nowArch = readArchCnt();
     pred.enterCnt = nowArch;
     const uint64_t minT = gMinResTicks[ucpu];
-    if (minT != 0ULL) {
-        const bool recentBurst = (pred.lastWakeCnt != 0ULL) &&
-                                 (nowArch >= pred.lastWakeCnt) &&
-                                 ((nowArch - pred.lastWakeCnt) < gActiveBurstTicks);
-        if (pred.shortStreak >= 2U || (recentBurst && pred.emaTicks < minT)) {
-            if (pred.inWfi == 0U) {
-                __atomic_store_n(&pred.inWfi, 1U, __ATOMIC_RELEASE);
-            }
-            pred.c4PredSkip += 1ULL;
-            return FALSE;
+    const bool ecoOrLpm = cpuIdleEcoOrLpmActive();
+    const uint64_t lastInputCnt = ecoOrLpm ? 0ULL : __atomic_load_n(&gLastInputCnt, __ATOMIC_ACQUIRE);
+    const uint64_t inputHold = ecoOrLpm ? 0ULL : __atomic_load_n(&gInputHoldTicks, __ATOMIC_ACQUIRE);
+    const bool inputHoldSkip = pad_cpuidle::isInputHoldActive(ucpu, nowArch, lastInputCnt, inputHold);
+    if (pad_cpuidle::shouldStayInWfi(ucpu, nowArch, pred.lastWakeCnt, lastInputCnt,
+                                     pred.emaTicks, minT, pred.shortStreak,
+                                     gActiveBurstTicks, inputHold)) {
+        if (pred.inWfi == 0U) {
+            __atomic_store_n(&pred.inWfi, 1U, __ATOMIC_RELEASE);
         }
+        if (inputHoldSkip) {
+            __atomic_add_fetch(&gInputWfiSkips, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            pred.c4PredSkip += 1ULL;
+        }
+        return FALSE;
     }
     if (pred.inWfi != 0U) {
         __atomic_store_n(&pred.inWfi, 0U, __ATOMIC_RELEASE);
@@ -402,12 +441,15 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         const uint64_t nowCnt = readMmioCnt(virt);
         uint64_t targetCnt = 0;
         if (needTimer) {
-            const uint64_t ticks = static_cast<uint64_t>(
-                (static_cast<unsigned __int128>(waitNs) * gCntFreq) / 1000000000ULL);
+            const uint64_t ticks = nsToTicks(waitNs, gCntFreq);
             targetCnt = nowCnt + (ticks ? ticks : 192ULL);
         }
 
-        bcastLock();
+        const boolean_t irqPrev = bcastLock();
+        if (__atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0U) {
+            bcastUnlock(irqPrev);
+            return FALSE;
+        }
         gEnterCnt[ucpu] = nowCnt;
         gDeadline[ucpu] = targetCnt;
         const uint32_t newMask = gInC4Mask | (1U << ucpu);
@@ -439,17 +481,22 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         if (needTimer) {
             reprogramBroadcastLocked(nowCnt, virt);
         }
-        bcastUnlock();
+        bcastUnlock(irqPrev);
 
         const uint64_t maskVal = 2ULL;
         __asm__ volatile("msr cntv_ctl_el0, %0\n\tisb" :: "r"(maskVal) : "memory");
     } else if (mode == kModeAlwaysOn) {
+        // Serialize C4 entry with the pause snapshot even without a broadcast timer.
+        const boolean_t irqPrev = bcastLock();
+        if (__atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0U) {
+            bcastUnlock(irqPrev);
+            return FALSE;
+        }
         const uint64_t nowCnt = readArchCnt();
         uint64_t expectWake = 0;
         if (deltaNs != UINT64_MAX) {
             const uint64_t clampedNs = (ucpu == 0 && deltaNs > kCpu0MaxSleepNs) ? kCpu0MaxSleepNs : deltaNs;
-            const uint64_t ticks = static_cast<uint64_t>(
-                (static_cast<unsigned __int128>(clampedNs) * gCntFreq) / 1000000000ULL);
+            const uint64_t ticks = nsToTicks(clampedNs, gCntFreq);
             expectWake = nowCnt + (ticks ? ticks : 192ULL);
             if (ucpu == 0 && deltaNs > kCpu0MaxSleepNs) {
                 __asm__ volatile("msr cntv_cval_el0, %0\n\tisb" :: "r"(expectWake) : "memory");
@@ -461,6 +508,7 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         __atomic_store_n(&gEnterCnt[ucpu], nowCnt, __ATOMIC_RELAXED);
         __atomic_store_n(&gDeadline[ucpu], expectWake, __ATOMIC_RELAXED);
         __atomic_fetch_or(&gInC4Mask, (1U << ucpu), __ATOMIC_RELEASE);
+        bcastUnlock(irqPrev);
     } else {
         return FALSE;
     }
@@ -475,14 +523,17 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
     int32_t rc = static_cast<int32_t>(psciSmc4(kPsciCpuSuspend64, psciState, gResetEntryPa, 0ULL));
 
     // In PSCI 1.1 OSI mode, PSCI_DENIED (-3) means a peer core exited C4 before EL3 committed
-    // the parent domain state. Cleanly fall back to core-only rail-pc once!
+    // the parent domain state. Retry core-only rail-pc once unless sleep has paused idle.
     if (chosenCluster != 0U && rc == kPsciDenied) {
         __atomic_fetch_add(&gClusterDenied, 1ULL, __ATOMIC_RELAXED);
-        bcastLock();
+        const boolean_t irqPrev = bcastLock();
         gClusterActiveState = 0U;
-        bcastUnlock();
+        const bool paused = __atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0U;
+        bcastUnlock(irqPrev);
         chosenCluster = 0U;
-        rc = static_cast<int32_t>(psciSmc4(kPsciCpuSuspend64, kPsciStateRailPc, gResetEntryPa, 0ULL));
+        if (!paused) {
+            rc = static_cast<int32_t>(psciSmc4(kPsciCpuSuspend64, kPsciStateRailPc, gResetEntryPa, 0ULL));
+        }
     }
 
     // Warm return: EL3 aborted power-down (pending IRQ/IPI) or returned error.
@@ -490,7 +541,7 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         const uint64_t enVal = 1ULL;
         __asm__ volatile("msr cntv_ctl_el0, %0\n\tisb" :: "r"(enVal) : "memory");
         const uint64_t exitCnt = readMmioCnt(virt);
-        bcastLock();
+        const boolean_t irqPrev = bcastLock();
         __atomic_store_n(&gInC4Mask, gInC4Mask & ~(1U << ucpu), __ATOMIC_RELEASE);
         if (chosenCluster != 0U) {
             gClusterActiveState = 0U;
@@ -500,7 +551,7 @@ boolean_t idleEnterHook(int cpu, uint64_t deltaNs)
         if (hadDl) {
             reprogramBroadcastLocked(exitCnt, virt);
         }
-        bcastUnlock();
+        bcastUnlock(irqPrev);
     } else {
         __atomic_fetch_and(&gInC4Mask, ~(1U << ucpu), __ATOMIC_RELEASE);
         __atomic_store_n(&gDeadline[ucpu], 0ULL, __ATOMIC_RELAXED);
@@ -560,7 +611,7 @@ void idleResumeHook(int cpu, boolean_t fromReset)
     if (mode == kModeBcastCntp || mode == kModeBcastCntv) {
         const bool virt = (mode == kModeBcastCntv);
         nowCnt = readMmioCnt(virt);
-        bcastLock();
+        const boolean_t irqPrev = bcastLock();
         enterCnt = gEnterCnt[ucpu];
         __atomic_store_n(&gInC4Mask, gInC4Mask & ~(1U << ucpu), __ATOMIC_RELEASE);
         if (gClusterActiveState != 0U) {
@@ -575,7 +626,7 @@ void idleResumeHook(int cpu, boolean_t fromReset)
         if (hadDl) {
             reprogramBroadcastLocked(nowCnt, virt);
         }
-        bcastUnlock();
+        bcastUnlock(irqPrev);
     } else {
         nowCnt = readArchCnt();
         enterCnt = __atomic_load_n(&gEnterCnt[ucpu], __ATOMIC_RELAXED);
@@ -704,12 +755,12 @@ void initWorker(void *, wait_result_t)
     }
     auto refreshIdleThresholds = [](uint64_t freq) {
         for (unsigned c = 0; c < 8; ++c) {
-            gMinResTicks[c] = static_cast<uint64_t>(
-                (static_cast<unsigned __int128>(kMinResidencyNs[c]) * freq) / 1000000000ULL);
+            gMinResTicks[c] = nsToTicks(kMinResidencyNs[c], freq);
             gIdlePred[c].emaTicks = gMinResTicks[c];
         }
-        gActiveBurstTicks = (freq * 16ULL) / 1000ULL;
-        gWfiNudgeTicks = (freq * 32ULL) / 1000ULL;
+        gActiveBurstTicks = (freq * pad_cpuidle::kActiveBurstMs) / 1000ULL;
+        gInputHoldTicks = (freq * pad_cpuidle::kInputWfiHoldMs) / 1000ULL;
+        gWfiNudgeTicks = (freq * pad_cpuidle::kWfiNudgeMs) / 1000ULL;
     };
     refreshIdleThresholds(gCntFreq);
 
@@ -737,13 +788,13 @@ void initWorker(void *, wait_result_t)
     if (gCntCtlMap && gCntBaseMap) {
         gCntCtl = static_cast<uintptr_t>(gCntCtlMap->getVirtualAddress());
         gCntBase = static_cast<uintptr_t>(gCntBaseMap->getVirtualAddress());
-        gCntTid = mmioRd32(gCntCtl, 0x08U);
+        (void)mmioRd32(gCntCtl, 0x08U);
         gCntAcr0Before = mmioRd32(gCntCtl, 0x40U);
         if ((gCntAcr0Before & 0x3FU) != 0x3FU) {
             mmioWr32(gCntCtl, 0x40U, gCntAcr0Before | 0x3FU);
             __asm__ volatile("dsb sy" ::: "memory");
         }
-        gCntAcr0After = mmioRd32(gCntCtl, 0x40U);
+        (void)mmioRd32(gCntCtl, 0x40U);
         const uint32_t mmioFreq = mmioRd32(gCntBase, 0x10U);
         if (mmioFreq >= 1000000U && mmioFreq != 0xffffffffU) {
             gCntFreq = mmioFreq;
@@ -777,10 +828,28 @@ void initWorker(void *, wait_result_t)
         return;
     }
 
-    // Fallback: supervised single-core always-on test
+    // Fallback: supervised single-core always-on test.
+    // Pick the test canary strictly from secondary cores permitted by wantMask (bits 1..7)
+    // so a core excluded via opd2404-cpu-c4-mask (such as CPU1) is never enabled.
+    unsigned testCore = 8U;
+    for (unsigned c = 1U; c < 8U; ++c) {
+        if (wantMask & (1U << c)) {
+            testCore = c;
+            break;
+        }
+    }
+    if (testCore >= 8U) {
+        __atomic_store_n(&gCoreMask, 0U, __ATOMIC_RELEASE);
+        gStatus = "always_on_no_secondary_core";
+        __atomic_store_n(&gStage, 13U, __ATOMIC_RELEASE);
+        thread_terminate(current_thread());
+        return;
+    }
+    const uint32_t testBit = (1U << testCore);
+
     __atomic_store_n(&gStage, 9U, __ATOMIC_RELEASE);
     __atomic_store_n(&gMode, kModeAlwaysOn, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCoreMask, (1U << 1), __ATOMIC_RELEASE);
+    __atomic_store_n(&gCoreMask, testBit, __ATOMIC_RELEASE);
     __atomic_store_n(&gStartCnt, readArchCnt(), __ATOMIC_RELEASE);
     __atomic_store_n(&arm64_platform_idle_resume_hook, &idleResumeHook, __ATOMIC_RELEASE);
     __atomic_store_n(&gEnabled, 1U, __ATOMIC_RELEASE);
@@ -792,25 +861,25 @@ void initWorker(void *, wait_result_t)
     for (unsigned iter = 0; iter < 750; ++iter) {
         IOSleep(20);
         const uint32_t inMask = __atomic_load_n(&gInC4Mask, __ATOMIC_ACQUIRE);
-        if (inMask & (1U << 1)) {
-            const uint64_t dl = __atomic_load_n(&gDeadline[1], __ATOMIC_RELAXED);
+        if (inMask & testBit) {
+            const uint64_t dl = __atomic_load_n(&gDeadline[testCore], __ATOMIC_RELAXED);
             const uint64_t now = readArchCnt();
             if (dl != 0 && now > dl + graceTicks) {
                 __atomic_store_n(&gEnabled, 0U, __ATOMIC_RELEASE);
                 __atomic_store_n(&arm64_platform_idle_hook, nullptr, __ATOMIC_RELEASE);
-                armcpu_wake_core_ipi(1U);
+                armcpu_wake_core_ipi(testCore);
                 __atomic_fetch_add(&gRescueIpis, 1U, __ATOMIC_RELAXED);
                 failed = true;
                 break;
             }
         }
-        if (__atomic_load_n(&gIdlePred[1].c4Err, __ATOMIC_RELAXED) >= 5ULL) {
+        if (__atomic_load_n(&gIdlePred[testCore].c4Err, __ATOMIC_RELAXED) >= 5ULL) {
             __atomic_store_n(&gEnabled, 0U, __ATOMIC_RELEASE);
             __atomic_store_n(&arm64_platform_idle_hook, nullptr, __ATOMIC_RELEASE);
             failed = true;
             break;
         }
-        if (__atomic_load_n(&gIdlePred[1].c4Cold, __ATOMIC_RELAXED) >= 2ULL) {
+        if (__atomic_load_n(&gIdlePred[testCore].c4Cold, __ATOMIC_RELAXED) >= 2ULL) {
             passed = true;
             break;
         }
@@ -821,10 +890,12 @@ void initWorker(void *, wait_result_t)
         gStatus = "active_c4_always_on";
         __atomic_store_n(&gStage, 12U, __ATOMIC_RELEASE);
     } else if (failed) {
+        __atomic_store_n(&gCoreMask, 0U, __ATOMIC_RELEASE);
         gStatus = "always_on_test_fail";
         __atomic_store_n(&gStage, 13U, __ATOMIC_RELEASE);
     } else {
-        gStatus = "always_on_cpu1_only";
+        __atomic_store_n(&gCoreMask, testBit, __ATOMIC_RELEASE);
+        gStatus = (testCore == 1U) ? "always_on_cpu1_only" : "always_on_single_core_only";
         __atomic_store_n(&gStage, 14U, __ATOMIC_RELEASE);
     }
 
@@ -832,6 +903,14 @@ void initWorker(void *, wait_result_t)
 }
 
 } // namespace
+
+extern "C" void opd2404_cpu_idle_note_input(void)
+{
+    if (__atomic_load_n(&gSleepPaused, __ATOMIC_ACQUIRE) != 0U || cpuIdleEcoOrLpmActive()) {
+        return;
+    }
+    __atomic_store_n(&gLastInputCnt, readArchCnt(), __ATOMIC_RELEASE);
+}
 
 extern "C" uint32_t opd2404_cpu_idle_c4_mask(void)
 {
@@ -848,7 +927,13 @@ extern "C" void opd2404_cpu_idle_nudge_wfi_cores(void)
         return;
     }
     const uint64_t now = readArchCnt();
+    const bool ecoOrLpm = cpuIdleEcoOrLpmActive();
+    const uint64_t lastInputCnt = ecoOrLpm ? 0ULL : __atomic_load_n(&gLastInputCnt, __ATOMIC_ACQUIRE);
+    const uint64_t inputHold = ecoOrLpm ? 0ULL : __atomic_load_n(&gInputHoldTicks, __ATOMIC_ACQUIRE);
     for (unsigned c = 0; c < 8; ++c) {
+        if (pad_cpuidle::isInputHoldActive(c, now, lastInputCnt, inputHold)) {
+            continue;
+        }
         if (__atomic_load_n(&gIdlePred[c].inWfi, __ATOMIC_ACQUIRE) != 0U) {
             const uint64_t enter = __atomic_load_n(&gIdlePred[c].enterCnt, __ATOMIC_RELAXED);
             if (enter != 0ULL && now >= enter && (now - enter) >= gWfiNudgeTicks) {
@@ -862,16 +947,27 @@ extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause)
 {
     if (pause) {
         __atomic_store_n(&gSleepPaused, 1U, __ATOMIC_RELEASE);
-        if (gCntBase) {
-            const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
-            if (mode == kModeBcastCntp || mode == kModeBcastCntv) {
+        __atomic_store_n(&gLastInputCnt, 0ULL, __ATOMIC_RELEASE);
+        uint32_t c4Mask = 0U;
+        const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+        const bool useBcast = gCntBase && (mode == kModeBcastCntp || mode == kModeBcastCntv);
+        if (useBcast || mode == kModeAlwaysOn) {
+            const boolean_t irqPrev = bcastLock();
+            if (useBcast) {
                 const bool virt = (mode == kModeBcastCntv);
-                bcastLock();
                 for (unsigned c = 0; c < 8; ++c) gDeadline[c] = 0ULL;
                 gBcastEnabled = false;
                 gBcastArmedCval = 0ULL;
                 writeMmioCtl(virt, 2U);
-                bcastUnlock();
+            }
+            c4Mask = __atomic_load_n(&gInC4Mask, __ATOMIC_ACQUIRE);
+            bcastUnlock(irqPrev);
+        }
+        if (c4Mask && &armcpu_wake_core_ipi) {
+            for (unsigned c = 0; c < 8; ++c) {
+                if (c4Mask & (1U << c)) {
+                    armcpu_wake_core_ipi(c);
+                }
             }
         }
     } else {
@@ -909,6 +1005,41 @@ extern "C" void opd2404_bcast_sleep_disarm(void)
     writeMmioCtl(virt, 2U);
 }
 
+static inline uint64_t ticksToScaled64(uint64_t ticks, uint64_t freq, uint64_t scale)
+{
+    if (freq == 0ULL || scale == 0ULL) return 0ULL;
+    const uint64_t q = ticks / freq;
+    const uint64_t r = ticks % freq;
+    if (q > UINT64_MAX / scale) return UINT64_MAX;
+    const uint64_t hi = q * scale;
+    const uint64_t lo = (r <= UINT64_MAX / scale)
+        ? ((r * scale) / freq)
+        : (r / (freq / scale));
+    return (lo > UINT64_MAX - hi) ? UINT64_MAX : (hi + lo);
+}
+
+static inline uint64_t ticksToMs64(uint64_t ticks, uint64_t freq)
+{
+    return ticksToScaled64(ticks, freq, 1000ULL);
+}
+
+static inline uint64_t ticksAvgUs64(uint64_t resTicks, uint64_t freq, uint64_t count)
+{
+    if (freq == 0ULL || count == 0ULL) return 0ULL;
+    const uint64_t q = resTicks / freq;
+    const uint64_t r = resTicks % freq;
+    if (q <= UINT64_MAX / 1000000ULL) {
+        const uint64_t hi = q * 1000000ULL;
+        const uint64_t lo = (r <= UINT64_MAX / 1000000ULL)
+            ? ((r * 1000000ULL) / freq)
+            : (r / (freq / 1000000ULL));
+        if (lo <= UINT64_MAX - hi) {
+            return (hi + lo) / count;
+        }
+    }
+    return ticksToScaled64(resTicks / count, freq, 1000000ULL);
+}
+
 extern "C" bool opd2404_rpmh_sleep_stats_read(uint32_t *aosdCnt, uint64_t *aosdMs,
                                               uint32_t *cxsdCnt, uint64_t *cxsdMs)
 {
@@ -930,7 +1061,7 @@ extern "C" bool opd2404_rpmh_sleep_stats_read(uint32_t *aosdCnt, uint64_t *aosdM
         const uint32_t cnt = p[w + 1U];
         const uint64_t acc = static_cast<uint64_t>(p[w + 6U]) |
                              (static_cast<uint64_t>(p[w + 7U]) << 32);
-        const uint64_t ms = (acc * 1000ULL) / freq;
+        const uint64_t ms = ticksToMs64(acc, freq);
         if (tag == 0x64736f61U || tag == 0x44534f41U) { // "aosd" / "AOSD"
             ac = cnt; am = ms; ok = true;
         } else if (tag == 0x64737863U || tag == 0x44535843U) { // "cxsd" / "CXSD"
@@ -963,14 +1094,14 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
     const uint64_t nowCnt = readArchCnt();
     const uint64_t startCnt = __atomic_load_n(&gStartCnt, __ATOMIC_ACQUIRE);
     const uint64_t elapsedMs = (startCnt && nowCnt > startCnt)
-        ? ((nowCnt - startCnt) * 1000ULL) / freq : 0ULL;
+        ? ticksToMs64(nowCnt - startCnt, freq) : 0ULL;
 
-    const uint64_t d4Ms = (__atomic_load_n(&gClusterD4ResTicks, __ATOMIC_RELAXED) * 1000ULL) / freq;
-    const uint64_t e3Ms = (__atomic_load_n(&gClusterE3ResTicks, __ATOMIC_RELAXED) * 1000ULL) / freq;
+    const uint64_t d4Ms = ticksToMs64(__atomic_load_n(&gClusterD4ResTicks, __ATOMIC_RELAXED), freq);
+    const uint64_t e3Ms = ticksToMs64(__atomic_load_n(&gClusterE3ResTicks, __ATOMIC_RELAXED), freq);
 
     int n = snprintf(out, size,
         "OPD2404 cpuidle: status=%s stage=%u mode=%u en=%u mask=0x%02x osi=%u(rc=%d,fl=%u) freq=%llu "
-        "bcast=%llu/%llu rescue=%u up_ms=%llu\n"
+        "bcast=%llu/%llu rescue=%u in_skip=%llu up_ms=%llu\n"
         "  cluster: all8=%llu(short=%llu) d4(att=%llu,cold=%llu,warm=%llu,res_ms=%llu) "
         "e3(att=%llu,cold=%llu,warm=%llu,res_ms=%llu) denied=%llu err=%llu rc=%d\n",
         gStatus,
@@ -985,6 +1116,7 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
         static_cast<unsigned long long>(__atomic_load_n(&gBcastIrqs, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gBcastIpis, __ATOMIC_RELAXED)),
         __atomic_load_n(&gRescueIpis, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gInputWfiSkips, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(elapsedMs),
         static_cast<unsigned long long>(__atomic_load_n(&gAll8IdleHits, __ATOMIC_RELAXED)),
         static_cast<unsigned long long>(__atomic_load_n(&gAll8ShortSkips, __ATOMIC_RELAXED)),
@@ -1009,8 +1141,8 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
         const uint64_t skip = __atomic_load_n(&gIdlePred[c].c4ShortSkip, __ATOMIC_RELAXED);
         const uint64_t pskip = __atomic_load_n(&gIdlePred[c].c4PredSkip, __ATOMIC_RELAXED);
         const uint64_t resTicks = __atomic_load_n(&gIdlePred[c].c4ResTicks, __ATOMIC_RELAXED);
-        const uint64_t resMs = (resTicks * 1000ULL) / freq;
-        const uint64_t avgUs = cold ? ((resTicks * 1000000ULL) / (freq * cold)) : 0ULL;
+        const uint64_t resMs = ticksToMs64(resTicks, freq);
+        const uint64_t avgUs = ticksAvgUs64(resTicks, freq, cold);
         const unsigned pct = elapsedMs ? static_cast<unsigned>((resMs * 100ULL) / elapsedMs) : 0U;
         const int32_t rc = __atomic_load_n(&gIdlePred[c].c4LastRc, __ATOMIC_RELAXED);
         const int w = snprintf(out + n, size - static_cast<size_t>(n),
@@ -1026,7 +1158,10 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
             static_cast<unsigned long long>(resMs),
             pct,
             static_cast<unsigned long long>(avgUs));
-        if (w > 0) n += w;
+        if (w > 0) {
+            const size_t avail = size - static_cast<size_t>(n);
+            n += (static_cast<size_t>(w) < avail) ? w : static_cast<int>(avail);
+        }
     }
 
     // Parse SM8650 qcom,rpmh-stats-v4 (sram@c3f0000: 48-byte lowercase "aosd" / "cxsd" records).
@@ -1038,7 +1173,10 @@ extern "C" unsigned opd2404_cpu_idle_report(char *out, size_t size)
                 "  rpmh_sleep: aosd(cnt=%u,acc_ms=%llu) cxsd(cnt=%u,acc_ms=%llu)\n",
                 ac, static_cast<unsigned long long>(am),
                 cc, static_cast<unsigned long long>(cm));
-            if (w > 0) n += w;
+            if (w > 0) {
+            const size_t avail = size - static_cast<size_t>(n);
+            n += (static_cast<size_t>(w) < avail) ? w : static_cast<int>(avail);
+        }
         }
     }
 

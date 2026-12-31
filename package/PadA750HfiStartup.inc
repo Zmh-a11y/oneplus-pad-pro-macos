@@ -42,9 +42,11 @@ static bool padSendAossGpuAcd(bool enable, uint32_t &stageOut)
     stageOut = 2;
     if (read32(base, kDescMagic) != kQmpMagic || read32(base, kDescVersion) != 1u)
         return false;
+    constexpr uint32_t kQmpTotalBytes = 0x400u;
     const uint32_t mboxSize = read32(base, kDescMcoreSize);
     const uint32_t mboxOff = read32(base, kDescMcoreOff);
-    if (mboxSize < 64u || mboxOff < 0x3cu || (mboxOff & 3u) || mboxOff + mboxSize > 0x400u)
+    if (mboxSize < 64u || mboxOff < 0x3cu || (mboxOff & 3u) ||
+        mboxOff > kQmpTotalBytes || mboxSize > kQmpTotalBytes - mboxOff)
         return false;
 
     // Match proven QcomQmp.c / Linux qcom_aoss.c handshake sequence.
@@ -189,29 +191,45 @@ static int padWriteA750HfiCore(uint32_t reg, uint32_t value)
 
 static constexpr uint32_t kPadGmuRegAoHostIntrClr = 0x23b04u;
 static uint32_t padA750FenceErrCleared;
+static uint32_t padA750HfiLastStatus, padA750HfiLastError, padA750HfiTimeouts, padA750HfiUnhealthyMask;
+static uint32_t padA750HfiVoteResyncPending;
+static unsigned padA750HfiMaxGpuLevel = 4u;
+static uint32_t padA750HfiLastAo, padA750HfiLastCm3, padA750HfiLastReady;
+static uint32_t padA750HfiPrevUnhealthy;
 
 static bool padA750HfiHealthy()
 {
-    uint32_t reset, ready, ao, cm3;
-    if (__atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&padA750SmmuContextFault, __ATOMIC_ACQUIRE) ||
-        padReadA750HfiCore(REG_GMU_CM3_SYSRESET, reset) || reset != 0 ||
-        padReadA750HfiCore(REG_GMU_HFI_CTRL_STATUS, ready) || !(ready & 1) ||
-        padReadA750HfiCore(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao) ||
-        padReadA750HfiCore(REG_GMU_GMU2HOST_INTR_INFO, cm3) || (cm3 & SHENG_GMU_CM3_FATAL_MASK))
-        return false;
-    // Under IFPC, GMU_AO_HOST_INTERRUPT_STATUS bit 3 (FENCE_ERR) is a recoverable
-    // AHB fence notification (matching Linux a6xx_gmu.c), not a fatal GMU fault.
-    // Clear it and keep DCVS/HFI alive; only WDOG_BITE (bit 0) and HOST_AHB_BUS_ERROR (bit 5) are fatal.
-    if (__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) {
-        constexpr uint32_t kFenceErrBit = 1u << 3;
-        if (ao & kFenceErrBit) {
-            (void)padWriteA750HfiCore(kPadGmuRegAoHostIntrClr, kFenceErrBit);
-            __atomic_add_fetch(&padA750FenceErrCleared, 1u, __ATOMIC_RELAXED);
-            ao &= ~kFenceErrBit;
-        }
+    uint32_t reset = 0, ready = 0, ao = 0, cm3 = 0;
+    uint32_t mask = 0;
+    if (__atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_ACQUIRE)) mask |= 1u << 0;
+    if (__atomic_load_n(&padA750SmmuContextFault, __ATOMIC_ACQUIRE)) mask |= 1u << 1;
+    if (padReadA750HfiCore(REG_GMU_CM3_SYSRESET, reset) || reset != 0) mask |= 1u << 2;
+    if (padReadA750HfiCore(REG_GMU_HFI_CTRL_STATUS, ready) || !(ready & 1u)) mask |= 1u << 3;
+    if (padReadA750HfiCore(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao)) mask |= 1u << 5;
+    if (padReadA750HfiCore(REG_GMU_GMU2HOST_INTR_INFO, cm3) || (cm3 & SHENG_GMU_CM3_FATAL_MASK))
+        mask |= 1u << 4;
+    // Unconditionally clear recoverable AHB FENCE_ERR (bit 3) matching Linux a6xx_gmu.c
+    // so a transient fence error outside IFPC can never latch HFI unhealthy permanently.
+    constexpr uint32_t kFenceErrBit = 1u << 3;
+    if (ao != UINT32_MAX && (ao & kFenceErrBit)) {
+        (void)padWriteA750HfiCore(kPadGmuRegAoHostIntrClr, kFenceErrBit);
+        __atomic_add_fetch(&padA750FenceErrCleared, 1u, __ATOMIC_RELAXED);
+        ao &= ~kFenceErrBit;
     }
-    return !(ao & SHENG_GMU_AO_FATAL_MASK);
+    if (ao & SHENG_GMU_AO_FATAL_MASK) mask |= 1u << 5;
+    if (mask) {
+        __atomic_store_n(&padA750HfiUnhealthyMask, mask, __ATOMIC_RELAXED);
+        __atomic_store_n(&padA750HfiLastAo, ao, __ATOMIC_RELAXED);
+        __atomic_store_n(&padA750HfiLastCm3, cm3, __ATOMIC_RELAXED);
+        __atomic_store_n(&padA750HfiLastReady, ready, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&padA750HfiPrevUnhealthy, 1u, __ATOMIC_RELAXED)) {
+            IOLog("OPD2404 A750 HFI unhealthy: mask=%#x reset=%#x ready=%#x ao=%#x cm3=%#x\n",
+                  mask, reset, ready, ao, cm3);
+        }
+        return false;
+    }
+    __atomic_store_n(&padA750HfiPrevUnhealthy, 0u, __ATOMIC_RELAXED);
+    return true;
 }
 
 static AdrenoHfiStartupStatus padA750HfiVotes(AdrenoHfiStartupConfig &config, ShengGmuDbStatus &dbStatus)
@@ -233,47 +251,113 @@ static AdrenoHfiStartupStatus padA750HfiVotes(AdrenoHfiStartupConfig &config, Sh
     return status;
 }
 
+static IOLock *padA750HfiLock;
+
+static IOLock *padEnsureA750HfiLock()
+{
+    IOLock *l = __atomic_load_n(&padA750HfiLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&padA750HfiLock, &empty, fresh, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return empty;
+    }
+    return fresh;
+}
+
 static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, size_t words,
     uint32_t &header, uint32_t &error, uint32_t *value = nullptr)
 {
-    auto &hfi = padA750GmuDevice.hfi;
-    if (!padA750HfiHealthy())
+    IOLock *lock = padEnsureA750HfiLock();
+    if (!lock) {
+        __atomic_store_n(&padA750HfiLastStatus, uint32_t(AdrenoHfiWaitError), __ATOMIC_RELAXED);
         return AdrenoHfiWaitError;
+    }
+    IOLockLock(lock);
+    auto finish = [&](AdrenoHfiStatus rc) {
+        IOLockUnlock(lock);
+        return rc;
+    };
+    auto &hfi = padA750GmuDevice.hfi;
+    if (!padA750HfiHealthy()) {
+        __atomic_store_n(&padA750HfiLastStatus, uint32_t(AdrenoHfiWaitError), __ATOMIC_RELAXED);
+        return finish(AdrenoHfiWaitError);
+    }
+    uint32_t reply[16];
+    size_t replyWords = 0;
+    // 若上一笔请求意外残留 pending_header，先尝试排空回包；仍无回包则清理避免永久卡死 Busy。
+    if (hfi.pending_header) {
+        uint32_t staleErr = 0;
+        const auto drained = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &staleErr);
+        if (drained == AdrenoHfiEmpty) {
+            hfi.pending_header = 0;
+        }
+        replyWords = 0;
+    }
     uint64_t deadline;
     // Use the original Gen7 HFI completion signal and deadline. The message
     // interrupt follows firmware's publication of the response queue data.
     constexpr uint32_t kMessageQueue = 1;
     clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
     auto status = AdrenoHfiSend(&hfi, id, data, words, &header);
-    if (status != AdrenoHfiSuccess)
-        return status;
-    uint32_t reply[16];
-    size_t replyWords = 0;
-    for (unsigned poll = 0; poll < 1020 && mach_absolute_time() < deadline; ++poll) {
-        uint32_t interrupts;
-        if (!padA750HfiHealthy() || padReadA750HfiCore(REG_GMU_GMU2HOST_INTR_INFO, interrupts))
-            return AdrenoHfiWaitError;
+    if (status != AdrenoHfiSuccess) {
+        __atomic_store_n(&padA750HfiLastStatus, uint32_t(status), __ATOMIC_RELAXED);
+        return finish(status);
+    }
+    for (unsigned poll = 0; poll < 1040 && mach_absolute_time() < deadline; ++poll) {
+        uint32_t interrupts = 0;
+        if (!padA750HfiHealthy() || padReadA750HfiCore(REG_GMU_GMU2HOST_INTR_INFO, interrupts)) {
+            __atomic_store_n(&padA750HfiLastStatus, uint32_t(AdrenoHfiWaitError), __ATOMIC_RELAXED);
+            return finish(AdrenoHfiWaitError);
+        }
         if (interrupts & kMessageQueue) {
-            if (padWriteA750HfiCore(REG_GMU_GMU2HOST_INTR_CLR, kMessageQueue))
-                return AdrenoHfiWaitError;
-            status = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &error);
-            if (status != AdrenoHfiEmpty) {
-                if (value && status == AdrenoHfiSuccess) {
-                    if (replyWords != 1) return AdrenoHfiCorrupt;
-                    *value = reply[0];
-                }
-                return status;
+            if (padWriteA750HfiCore(REG_GMU_GMU2HOST_INTR_CLR, kMessageQueue)) {
+                __atomic_store_n(&padA750HfiLastStatus, uint32_t(AdrenoHfiWaitError), __ATOMIC_RELAXED);
+                return finish(AdrenoHfiWaitError);
             }
         }
-        // GMU typically ACKs GX_BW_PERF_VOTE within 20-80 us; short bounded spin
-        // avoids a 1-2 ms IOSleep(1) stall on submitWake cold starts and DCVS ticks.
-        if (poll < 20u) {
-            IODelay(10);
+        // 每次迭代都轮询共享内存回应队列，避免丢中断或写指针可见性晚于中断导致干等超时。
+        status = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &error);
+        if (status != AdrenoHfiEmpty) {
+            __atomic_store_n(&padA750HfiLastStatus, uint32_t(status), __ATOMIC_RELAXED);
+            __atomic_store_n(&padA750HfiLastError, error, __ATOMIC_RELAXED);
+            if (value && status == AdrenoHfiSuccess) {
+                if (replyWords != 1) return finish(AdrenoHfiCorrupt);
+                *value = reply[0];
+            }
+            return finish(status);
+        }
+        // GMU typically ACKs GX_BW_PERF_VOTE within 20-80 us; 5 us initial polls
+        // capture ACKs promptly without a 1-2 ms IOSleep(1) stall on DCVS ticks.
+        if (poll < 40u) {
+            IODelay(5);
         } else {
             IOSleep(1);
         }
     }
-    return AdrenoHfiTimeout;
+    // 超时前做最后一次队列兜底检查；确实超时则清除 pending_header 以便后续请求可恢复。
+    status = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &error);
+    if (status != AdrenoHfiEmpty) {
+        __atomic_store_n(&padA750HfiLastStatus, uint32_t(status), __ATOMIC_RELAXED);
+        __atomic_store_n(&padA750HfiLastError, error, __ATOMIC_RELAXED);
+        if (value && status == AdrenoHfiSuccess) {
+            if (replyWords != 1) return finish(AdrenoHfiCorrupt);
+            *value = reply[0];
+        }
+        return finish(status);
+    }
+    __atomic_add_fetch(&padA750HfiTimeouts, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&padA750HfiLastStatus, uint32_t(AdrenoHfiTimeout), __ATOMIC_RELAXED);
+    if (id == 30u) {
+        // GMU may have executed the perf vote even though the ACK timed out;
+        // force the next DCVS vote (including emergency thermal throttle / sleep)
+        // to resend even when software level == target.
+        __atomic_store_n(&padA750HfiVoteResyncPending, 1u, __ATOMIC_RELEASE);
+    }
+    hfi.pending_header = 0;
+    return finish(AdrenoHfiTimeout);
 }
 
 struct PadA750GxObservation {
@@ -364,18 +448,29 @@ static IOReturn padObserveA750Gx(PadA750GxObservation &seen)
 extern "C" bool opd2404_rpmh_gpu_vote(unsigned);
 
 // The CP's notification follows WPTR. Only firmware-managed GX collapse
-// guarantees that the first WPTR can wake the device. Keep the CX doorbell
-// and HFI queues alive until the submit owner can fence *before* that write.
-static bool padA750IdleSnapshot()
+// guarantees that the first WPTR can wake the device during runtime idle.
+// For explicit system sleep (allowNoIfpc == true), also allow post-soft-reset
+// / no-IFPC mode once both rings are fence-idle, no reset/IRQ/GX-MMIO is
+// active, and CX_BUSY_STATUS reports GPU idle.
+static bool padA750IdleSnapshot(bool allowNoIfpc = false)
 {
-    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
+    const bool ifpcActive = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0u;
+    if ((!ifpcActive && !allowNoIfpc) ||
         __atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&padA750KeepaliveRef, __ATOMIC_ACQUIRE)) return false;
-    uint32_t s0 = 0, h0 = 0, s1 = 0, h1 = 0, status = 0;
-    return padA750Submit.bothRingsFencesLockFree(&s0, &h0, &s1, &h1) &&
-           s0 == h0 && s1 == h1 &&
-           !padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, status) &&
-           status != UINT32_MAX && (status & 3u) == 3u;
+        __atomic_load_n(&padA750KeepaliveRef, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&padA750IrqInFlight, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&padA750DcvsInGx, __ATOMIC_ACQUIRE)) return false;
+    uint32_t s0 = 0, h0 = 0, s1 = 0, h1 = 0;
+    if (!padA750Submit.bothRingsFencesLockFree(&s0, &h0, &s1, &h1) ||
+        s0 != h0 || s1 != h1) return false;
+    if (ifpcActive) {
+        uint32_t status = 0;
+        return !padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, status) &&
+               status != UINT32_MAX && (status & 3u) == 3u;
+    }
+    uint32_t cxBusy = 0;
+    return !padReadA750HfiCore(kPadGmuRegCxBusyStatus, cxBusy) &&
+           cxBusy != UINT32_MAX && !(cxBusy & (1u << 23));
 }
 
 #include "PadA750Dcvs.inc"
@@ -413,6 +508,9 @@ static void padStartA750Hfi()
         unsigned stock = 0;
         if (!PE_get_default("opd2404-gpu-stock-dvfs", &stock, sizeof(stock)) || stock != 1)
             config.gpu_count = 5; // Off plus the original four startup levels.
+        __atomic_store_n(&padA750HfiMaxGpuLevel,
+                         config.gpu_count > 1u ? (config.gpu_count - 1u) : 1u,
+                         __ATOMIC_RELEASE);
         size_t size = 0;
         payload[size++] = 0;
         payload[size++] = 1; // HFI_TABLE_GPU_PERF

@@ -18,6 +18,7 @@
 #include "PadPlatformLock.h"
 #include "PadQupSerialVote.h"
 #include "PadTouchGpi.h"
+#include "PadPogoPalmPolicy.h"
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
@@ -177,6 +178,13 @@ void inspect(TouchTransport &s)
         (void)padUpdateQupSerialVotes(votes, acquired, 0);
 }
 
+extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
+
+static inline bool padDisplayAsleep()
+{
+    return opd2404_gop_asleep && opd2404_gop_asleep();
+}
+
 #include "PadTouchGpio.inc"
 #include "PadPogoUart.inc"
 
@@ -272,7 +280,7 @@ extern "C" unsigned opd2404_pogo_report(char *out, size_t size)
 {
 #define FIELD(name) __atomic_load_n(&pogoStats.name, __ATOMIC_RELAXED)
     if (!FIELD(stage) || !size) return 0;
-    int n = snprintf(out, size, "OPD2404 pogo: stage=%u fw=%x if=%x clkdiv=%u status=%x wake=%u power=%u bytes=%u frames=%u sync=%u bad=%u attach=%u reports=%u rejected=%u awake=%u down=%u up=%u clients=%u pad=%u contacts=%u move=%u scroll=%u clicks=%u taps=%u gestures=%u media=%u pad_bad=%u pad_err=%u pad_reports=%u lifts=%u batt=%u:%u%% chg=%u raw=%02x ma=%u batt_pkts=%u batt_q=%u batt_sub=%02x irq=%u irq_ready=%u waits=%u timeouts=%u polls=%u\n",
+    int n = snprintf(out, size, "OPD2404 pogo: stage=%u fw=%x if=%x clkdiv=%u status=%x wake=%u power=%u bytes=%u frames=%u sync=%u bad=%u attach=%u reports=%u rejected=%u awake=%u down=%u up=%u clients=%u pad=%u contacts=%u move=%u scroll=%u clicks=%u taps=%u gestures=%u media=%u pad_bad=%u pad_err=%u pad_reports=%u lifts=%u batt=%u:%u%% chg=%u raw=%02x ma=%u batt_pkts=%u batt_q=%u batt_sub=%02x irq=%u irq_ready=%u waits=%u timeouts=%u polls=%u palm_suppressed=%u palm_ms=%d\n",
         FIELD(stage), FIELD(firmware), FIELD(interface), FIELD(clock), FIELD(status), FIELD(wake),
         FIELD(power), FIELD(bytes), FIELD(frames), FIELD(syncs), FIELD(bad), FIELD(attaches),
         FIELD(reports), FIELD(rejected), FIELD(awakeAcks), FIELD(presses), FIELD(releases), FIELD(clients),
@@ -282,7 +290,9 @@ extern "C" unsigned opd2404_pogo_report(char *out, size_t size)
         FIELD(battValid), FIELD(battLevel), FIELD(battCharge), FIELD(battRawState), FIELD(battCurrentMa),
         FIELD(battPackets), FIELD(battQueries), FIELD(battLastSub),
         __atomic_load_n(&pogoIrqs, __ATOMIC_RELAXED),
-        FIELD(irqReady), FIELD(waits), FIELD(timeouts), FIELD(polls));
+        FIELD(irqReady), FIELD(waits), FIELD(timeouts), FIELD(polls),
+        FIELD(padPalmSuppressed),
+        opd2404_pogo_get_palm_ms());
 #undef FIELD
     return n > 0 && size_t(n) < size ? unsigned(n) : 0;
 }

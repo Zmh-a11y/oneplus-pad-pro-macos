@@ -357,7 +357,7 @@ class ImageTests(TemporaryCase):
         raw = image.read_bytes()
         meta = builder.inspect_installer_img(image)
         self.assertEqual((raw[:8], len(raw) % 4096), (b"ANDROID!", 0))
-        self.assertEqual((meta["header_size"], meta["header_version"]), (1580, 4))
+        self.assertEqual((meta["header_size"], meta["header_version"]), (1584, 4))
         self.assertEqual(meta["kernel_size"], 6 * 1024 + 516)
         self.assertEqual(raw[4096 + 6144:4096 + 6148], b"\xd0\x0d\xfe\xed")
         self.assertNotIn(b"PRIVATE_MARKER", raw)

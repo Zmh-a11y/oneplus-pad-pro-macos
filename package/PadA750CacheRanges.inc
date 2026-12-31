@@ -3,6 +3,7 @@
 // these physical pages stable until the caller completes the descriptor.
 #include "ArmSmmu4K.h"
 #include "PadDpuUbwc.h"
+#include "PadA750DcvsPolicy.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/thread_call.h>
@@ -561,10 +562,13 @@ IOReturn padMaintainGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t coun
     const auto w0 = __atomic_load_n(&padReadWorkers[0], __ATOMIC_ACQUIRE);
     const auto w1 = __atomic_load_n(&padReadWorkers[1], __ATOMIC_ACQUIRE);
     const bool parallelOp = (op == NativeAdrenoClean || op == NativeAdrenoCleanInvalidate);
-    if ((submitRead || op == NativeAdrenoCleanInvalidate) && parallelOp && bytes >= 512 * 1024 && w0 &&
+    // Single source of truth in PadA750DcvsPolicy.h: avoid 73.4% thread_call cancel storm
+    // on <4 MiB buffers where caller finishes dc cvac faster than worker wakeup + IPI latency.
+    if ((submitRead || op == NativeAdrenoCleanInvalidate) && parallelOp &&
+        bytes >= pad_a750::kReadClean2WayMinBytes && w0 &&
         ml_get_interrupts_enabled() && !ml_at_interrupt_context() && !get_preemption_level() &&
         __atomic_compare_exchange_n(&padReadWorkerBusy, &idle, true, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        const bool useThree = (w1 != nullptr && bytes >= 1024 * 1024);
+        const bool useThree = (w1 != nullptr && bytes >= pad_a750::kReadClean3WayMinBytes);
         const size_t part0 = (useThree ? (bytes / 3) : (bytes / 2)) & ~kPadGpuCpuPageMask;
         const size_t part1 = useThree ? (((bytes - part0) / 2) & ~kPadGpuCpuPageMask) : (bytes - part0);
         const size_t part2 = useThree ? (bytes - part0 - part1) : 0;

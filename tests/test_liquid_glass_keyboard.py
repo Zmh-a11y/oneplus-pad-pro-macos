@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """轨道 E 专属单测：Liquid Glass 三形态多点虚拟键盘纯 C++17 核心引擎全覆盖测试 + AppKit 源码契约校验。"""
 
+import os
 from pathlib import Path
 import re
 import shutil
@@ -156,6 +157,50 @@ static void test_three_modes_geometry_and_avoidance() {
     }
 }
 
+static void test_drag_and_pinch_boundaries() {
+    // 非零屏幕原点，拖动期间只限界，松手时才启用 15 pt 磁吸。
+    const Rect screen{-1500, 80, 1500, 1060};
+    const Rect dock = Geometry::dockedRect(screen);
+    const double left = screen.minX(), right = screen.maxX() - 334;
+    for (double edge : {left, right}) {
+        const double sign = edge == left ? 1 : -1;
+        Rect frame{edge + sign * 15, 0, 334, 334};
+        const Rect moving = Geometry::clampAndSnapFloating(frame, screen, false);
+        assert(moving.x == frame.x && moving.y == screen.minY());
+        assert(Geometry::clampAndSnapFloating(moving, screen, true).x == edge);
+        frame.x += sign;
+        assert(Geometry::clampAndSnapFloating(frame, screen, true).x == frame.x);
+        frame.x = edge - sign;
+        frame.y = screen.maxY();
+        const Rect clamped = Geometry::clampAndSnapFloating(frame, screen, false);
+        assert(clamped.x == edge && clamped.maxY() == screen.maxY());
+    }
+    for (double sign : {-1.0, 1.0}) {
+        Rect frame{screen.midX() + sign * 250 - 167, screen.y + 30, 334, 334};
+        assert(Geometry::inDockingRegion(frame, screen));
+        frame.x += sign;
+        assert(!Geometry::inDockingRegion(frame, screen));
+        frame.x -= sign;
+        frame.y += 1;
+        assert(!Geometry::inDockingRegion(frame, screen));
+    }
+
+    // 从悬浮张开和从停靠捏合应抵达同一帧，超出两端也不能外插。
+    const Rect floating{left + 40, screen.y + 200, 334, 334};
+    const double ratio = dock.width / floating.width;
+    for (double t : {-0.1, 0.0, 0.25, 0.5, 0.75, 1.0, 1.1}) {
+        const double grow = Geometry::pinchProgress(1 + t * (ratio - 1), true, dock.width);
+        const double shrink = Geometry::pinchProgress(1 / ratio + t * (1 - 1 / ratio), false, dock.width);
+        const double expected = std::clamp(t, 0.0, 1.0);
+        assert(std::abs(grow - expected) < 1e-9 && std::abs(shrink - expected) < 1e-9);
+        const Rect frame = Geometry::interpolateRect(floating, dock, t);
+        assert(std::abs(frame.x - (floating.x - 40 * expected)) < 1e-9);
+        assert(std::abs(frame.y - (floating.y - 200 * expected)) < 1e-9);
+        assert(std::abs(frame.width - (334 + 1166 * expected)) < 1e-9);
+        assert(std::abs(frame.height - (334 + 91 * expected)) < 1e-9);
+    }
+}
+
 static void test_6kro_rollover_zero_drop() {
     const Rect keysRect{0, 0, 1500, 370};
     const auto rows = LayoutBuilder::buildMainRows(
@@ -219,6 +264,18 @@ static void test_key_flicks_and_long_press_variants() {
     assert(acts.size() == 1 && acts[0].isFlick && acts[0].usage == HidKey::kNum1 && acts[0].text == "1");
     auto upActs = eng.touchUp(1, {qCenter.x + 3.0, qCenter.y + 16.5}, 2.10, cells);
     assert(upActs.empty());
+
+    // 预览未到 15 pt 时不提交，跨过阈值只能提交一次，捏合接管后迟到的抬指无效。
+    eng.touchDown(1, qCenter, 2.20, cells);
+    assert(eng.touchMove(1, {qCenter.x, qCenter.y + 14}, 2.24, cells).empty());
+    const auto commit = eng.touchMove(1, {qCenter.x, qCenter.y + 15}, 2.25, cells);
+    assert(commit.size() == 1 && commit[0].isFlick && commit[0].usage == HidKey::kNum1);
+    assert(eng.touchMove(1, {qCenter.x, qCenter.y + 30}, 2.26, cells).empty());
+    eng.touchDown(2, qCenter, 2.27, cells);
+    eng.resetAllTouches();
+    assert(eng.activeTouchCount() == 0 && eng.pressedKeyIds().empty());
+    assert(eng.touchUp(1, qCenter, 2.28, cells).empty());
+    assert(eng.touchUp(2, qCenter, 2.29, cells).empty());
 
     // 2) 横向偏角过大（dx=25, dy=16，角度 > 35°）不触发 Flick
     const KeyCell &keyA = findCell(cells, "a");
@@ -284,6 +341,18 @@ static void test_space_2d_trackpad_and_selection() {
     auto ended = eng.touchUp(10, {spCenter.x + 40.0, spCenter.y - 20.0}, 5.55, cells);
     assert(ended.size() == 1 && ended[0].kind == EngineActionKind::CursorTrackpadEnded);
     assert(!eng.isCursorTrackpadActive());
+
+    // 系统取消主指时，选区、触控板和按键高亮也要退出，迟到的抬手不能再提交空格。
+    eng.touchDown(12, spCenter, 6.0, cells);
+    eng.tick(6.3);
+    eng.touchDown(13, {200, 100}, 6.4, cells);
+    assert(eng.isTrackpadSelectionActive());
+    auto cancelled = eng.touchCancel(12);
+    assert(cancelled.size() == 1 && cancelled[0].kind == EngineActionKind::CursorTrackpadEnded);
+    assert(!eng.isTrackpadSelectionActive() && !eng.isCursorTrackpadActive());
+    eng.touchCancel(13);
+    assert(eng.touchUp(12, spCenter, 6.5, cells).empty());
+    assert(eng.activeTouchCount() == 0 && eng.pressedKeyIds().empty());
 }
 
 static void test_modifiers_chord_slide_and_backspace_swipe() {
@@ -421,6 +490,23 @@ static void test_quicktype_and_password_circuit_breaker() {
     auto nextActs = tapKey("w", 1.5);
     assert(!nextActs.empty() && nextActs[0].text == "W");
 
+    // 从普通输入切入密码框后清空上文，按键仍发出，候选替换与双空格均不得写回。
+    assert(!eng.typedBuffer().empty());
+    eng.setContextKind(InputContextKind::Password);
+    assert(eng.typedBuffer().empty());
+    auto secure = tapKey("h", 1.6);
+    assert(secure.size() == 1 && secure[0].kind == EngineActionKind::EmitHidKey);
+    assert(secure[0].usage == HidKey::kH && eng.typedBuffer().empty());
+    eng.replaceTrailingWord("hello");
+    assert(eng.typedBuffer().empty());
+    for (double t : {1.7, 1.8}) {
+        auto space = tapKey("space", t);
+        assert(space.size() == 1 && space[0].kind == EngineActionKind::EmitSpace);
+        assert(eng.typedBuffer().empty());
+    }
+    eng.setContextKind(InputContextKind::Normal);
+    assert(eng.typedBuffer().empty());
+
     // 6) 2D 空格光标触控板 / 方向键 / Cmd 快捷键必须立即清空 QuickType 词缓冲防误删（Codex-R1-02）
     const auto proRows = LayoutBuilder::buildMainRows(
         PresentationMode::Docked, LandscapeStyle::Pro, KeyLayer::Letters, InputContextKind::Normal, false);
@@ -511,6 +597,7 @@ static void test_quicktype_and_password_circuit_breaker() {
 
 int main() {
     test_three_modes_geometry_and_avoidance();
+    test_drag_and_pinch_boundaries();
     test_6kro_rollover_zero_drop();
     test_key_flicks_and_long_press_variants();
     test_space_2d_trackpad_and_selection();
@@ -522,23 +609,168 @@ int main() {
 '''
 
 
+def _objc_code(path: str) -> str:
+    # 这些方法的控制流不依赖字符串。排除注释和字面量中的伪分支、花括号及消息。
+    source = (ROOT / "userland/osk/app" / path).read_text(encoding="utf-8")
+    return re.sub(r"""//[^\n]*|/\*.*?\*/|@?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""", " ", source, flags=re.S)
+
+
+def _compact(code: str) -> str:
+    # 保留相邻标识符的分隔，尤其是 ObjC 消息接收者和选择器之间的空格。
+    return re.sub(r"(?<!\w) | (?!\w)", "", " ".join(code.split()))
+
+
+def _block(code: str, header: str) -> str:
+    matches = list(re.finditer(header + r"\s*\{", code))
+    if len(matches) != 1:
+        raise AssertionError(f"期望唯一的代码块 {header}，实际为 {len(matches)} 个")
+    start = matches[0].end()
+    depth = 1
+    for pos in range(start, len(code)):
+        if code[pos] == "{":
+            depth += 1
+        elif code[pos] == "}":
+            depth -= 1
+            if not depth:
+                return code[start:pos]
+    raise AssertionError(f"未闭合的代码块 {header}")
+
+
+def _method(code: str, selector: str, result: str = "void") -> str:
+    return _block(code, rf"-\s*\(\s*{result}\s*\)\s*{selector}\b[^;{{}}]*")
+
+
+def _branch(code: str, condition: str) -> str:
+    return _block(_compact(code), r"\b" + re.escape(_compact(f"if ({condition})")))
+
+
+def _focus_harness(code: str) -> str:
+    # 只替换 ObjC 消息和宿主缺失的 API，保留真实的计时、命中、抑制和重唤分支。
+    constants = re.findall(r"constexpr\s+(?:CFTimeInterval|CGFloat)\s+k(?:DoubleTapMaxGapSec|"
+                           r"DoubleTapMaxDistPt|ManualDismissCooldownSec|RefocusTapTolerancePt)\s*=[^;]+;", code)
+    # 命中检测可以内联矩形校验，也可以交给同文件的纯几何函数。
+    rect_helpers = [
+        header + "{" + _block(code, re.escape(header)) + "}"
+        for header in re.findall(r"static\s+(?:BOOL|NSRect)\s+\w+\s*\(\s*NSRect\s+\w+\s*\)(?=\s*\{)", code)
+    ]
+    calls = {
+        "self.delegate focusMonitor:self pointIsInsideKeyboard:loc": "onKeyboard",
+        "self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self": "++invalidations",
+        "self pointHitsCachedFocusedField:loc": "cachedHit(loc)",
+        "self probeAxEditableAtScreenPoint:loc fallbackCached:YES": "++axQueries",
+        "self probeFocusedElementAsyncForceReopen:YES": "++reopens",
+    }
+    messages = {_compact(msg): expr for msg, expr in calls.items()}
+    down = re.sub(r"\[([^\[\]]+)\]", lambda m: messages[_compact(m[1])],
+                  _method(code, "handleExternalPointerDownAt"))
+    return r'''
+#undef NDEBUG
+#include <cassert>
+#include <cmath>
+using BOOL = bool;
+using CGFloat = double;
+using CFTimeInterval = double;
+constexpr bool YES = true, NO = false;
+struct NSPoint { double x, y; };
+struct NSRect { NSPoint origin; struct { double width, height; } size; };
+inline constexpr NSRect NSZeroRect{};
+NSRect NSMakeRect(double x, double y, double w, double h) { return {{x, y}, {w, h}}; }
+bool NSIsEmptyRect(NSRect r) { return r.size.width <= 0 || r.size.height <= 0; }
+bool NSEqualRects(NSRect a, NSRect b) {
+    return a.origin.x == b.origin.x && a.origin.y == b.origin.y &&
+           a.size.width == b.size.width && a.size.height == b.size.height;
+}
+NSRect NSInsetRect(NSRect r, double dx, double dy) {
+    return NSMakeRect(r.origin.x + dx, r.origin.y + dy, r.size.width - 2*dx, r.size.height - 2*dy);
+}
+bool NSPointInRect(NSPoint p, NSRect r) {
+    return p.x >= r.origin.x && p.x < r.origin.x + r.size.width &&
+           p.y >= r.origin.y && p.y < r.origin.y + r.size.height;
+}
+double CACurrentMediaTime() { return 0; }
+''' + "\n".join(constants + rect_helpers) + r'''
+struct Monitor {
+    NSRect _lastFocusedFrameInScreen = {{100, 100}, {200, 20}};
+    NSPoint _lastTapPt{};
+    double _lastTapSec = -10, _lastManualDismissSec = -10, _lastForceReopenSec = -10;
+    int _focusEpoch = 0, _lastElementHash = 42, _suppressedElementHash = 0;
+    bool _imkEditable = true, _secureActive = false, _manuallyDismissed = false;
+    bool _focusedFrameIsCaretOnly = false, trusted = false, onKeyboard = false;
+    int invalidations = 0, axQueries = 0, reopens = 0;
+    bool AXIsProcessTrusted() const { return trusted; }
+    Monitor() {''' + _method(code, "notifyManualDismiss") + r'''}
+    bool cachedHit(NSPoint loc) {''' + _method(code, "pointHitsCachedFocusedField", "BOOL") + r'''}
+    bool strictHit(NSPoint loc) {''' + _method(code, "pointHitsStrictDismissExemptRect", "BOOL") + r'''}
+    void tap(NSPoint loc, double now, int clickCount = 1) {''' + down + r'''}
+};
+
+int main() {
+    const NSPoint inside{125, 110};
+    Monitor early;
+    assert(early._manuallyDismissed && early._suppressedElementHash == 42 && early._focusEpoch == 1);
+    early.tap(inside, 0.449);
+    assert(!early.reopens && early._manuallyDismissed && early._suppressedElementHash == 42);
+    Monitor same;
+    same.tap(inside, 0.45);
+    assert(same.reopens == 1 && !same._manuallyDismissed && !same._suppressedElementHash);
+    assert(same._lastForceReopenSec == 0.45 && same.invalidations == 1 && same._focusEpoch == 2);
+    same.tap(inside, 1.0);
+    assert(same.reopens == 1);
+
+    Monitor outside;
+    assert(outside.cachedHit({86, 110}) && !outside.cachedHit({85, 110}));
+    outside.tap({85, 110}, 1.0);
+    assert(!outside.reopens && outside._manuallyDismissed);
+    Monitor inert;
+    inert._imkEditable = false;
+    inert.tap(inside, 1.0);
+    assert(!inert.reopens && inert._manuallyDismissed);
+    inert._secureActive = true;
+    inert.tap(inside, 2.0);
+    assert(inert.reopens == 1 && !inert._manuallyDismissed);
+
+    Monitor ax;
+    ax.trusted = true;
+    ax.tap(inside, 1.0);
+    assert(ax.axQueries == 1 && !ax.reopens && ax._manuallyDismissed);
+    Monitor keyboard;
+    keyboard.onKeyboard = true;
+    keyboard.tap(inside, 1.0);
+    assert(!keyboard.invalidations && !keyboard.reopens && keyboard._focusEpoch == 1);
+
+    Monitor caret;
+    caret._focusedFrameIsCaretOnly = true;
+    caret._lastFocusedFrameInScreen = NSZeroRect;
+    assert(!caret.cachedHit({0, 0}) && !caret.strictHit({0, 0}));
+    caret._lastFocusedFrameInScreen = NSMakeRect(100, 100, 2, 20);
+    assert(caret.cachedHit({180, 110}) && !caret.strictHit({180, 110}));
+    assert(!caret.cachedHit({240, 110}) && !caret.cachedHit({110, 160}));
+    caret.tap({180, 110}, 1.0);
+    assert(caret.reopens == 1);
+}
+'''
+
+
 class LiquidGlassKeyboardTests(unittest.TestCase):
-    @unittest.skipUnless(CXX, "PATH 中没有 C++17 编译器")
-    def test_cpp17_core_engine_full_suite(self):
+    def _run_cpp17(self, harness, include=ROOT):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "test_engine.cpp"
-            exe = Path(tmp) / "test_engine"
-            src.write_text(ENGINE_CPP_HARNESS, encoding="utf-8")
+            src = Path(tmp) / "keyboard.cpp"
+            exe = Path(tmp) / ("keyboard.exe" if os.name == "nt" else "keyboard")
+            src.write_text(harness, encoding="utf-8")
             subprocess.run(
-                [
-                    CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                    f"-I{ROOT / 'userland/osk/engine'}",
-                    str(src), "-o", str(exe),
-                ],
+                [CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{include}", str(src), "-o", str(exe)],
                 check=True,
             )
-            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
-            self.assertIn("ALL_LIQUID_GLASS_ENGINE_TESTS_PASSED", res.stdout)
+            return subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout
+
+    @unittest.skipUnless(CXX, "PATH 中没有 C++17 编译器")
+    def test_cpp17_same_field_tap_after_manual_dismiss(self):
+        self._run_cpp17(_focus_harness(_objc_code("PadFocusMonitor.mm")))
+
+    @unittest.skipUnless(CXX, "PATH 中没有 C++17 编译器")
+    def test_cpp17_core_engine_full_suite(self):
+        output = self._run_cpp17(ENGINE_CPP_HARNESS, ROOT / "userland/osk/engine")
+        self.assertIn("ALL_LIQUID_GLASS_ENGINE_TESTS_PASSED", output)
 
     def test_zero_emoji_across_all_liquid_glass_sources(self):
         files = list((ROOT / "userland/osk/engine").glob("*.h")) + \
@@ -581,7 +813,6 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "kMinHighlightDwellSec = 0.068",
             "didPinchScale:",
             "didDragFloatingDelta:",
-            "_pinchInitialDist < 44.0",
             "_pinchFingerA",
             "_pinchFingerB",
             "samePair",
@@ -606,9 +837,9 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             "kASLaunchEvent",
         ):
             self.assertIn(token, focus)
-        probe_idx = focus.index("- (void)probeFocusedElementAsyncForceReopen:(BOOL)forceReopen {")
-        probe_slice = focus[probe_idx:probe_idx + 500]
-        self.assertIn("syncSecureEventInputForceReopen:forceReopen", probe_slice)
+        probe_slice = _compact(_method(_objc_code("PadFocusMonitor.mm"), "probeFocusedElementAsyncForceReopen"))
+        self.assertLess(probe_slice.index("syncSecureEventInputForceReopen:forceReopen"),
+                        probe_slice.index("AXIsProcessTrusted()"))
         self.assertNotIn("IsSecureEventInputEnabled()", probe_slice)
 
         hid = (ROOT / "userland/osk/app/PadHidInjector.mm").read_text(encoding="utf-8")
@@ -643,8 +874,8 @@ class LiquidGlassKeyboardTests(unittest.TestCase):
             self.assertIn(token, main_mm)
         self.assertNotIn("NSStatusBar", main_mm)
         self.assertNotIn("_statusItem", main_mm)
-        globe_idx = main_mm.index("multiTouchViewDidRequestGlobeCycle:")
-        self.assertIn("clearQuickTypeContext", main_mm[globe_idx:globe_idx + 220])
+        globe = _method(_objc_code("TouchKeyboardMain.mm"), "multiTouchViewDidRequestGlobeCycle")
+        self.assertIn("clearQuickTypeContext", globe)
 
         osk_m = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
         for token in (
@@ -683,18 +914,85 @@ int main() {
     assert(opd2404_osk_command_for_mode_key("floating") == PAD_OSK_CMD_FLOATING);
     assert(opd2404_osk_command_for_mode_key("layout") == PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE);
     assert(opd2404_osk_command_for_mode_key("toggle") == PAD_OSK_CMD_TOGGLE_PRESENTATION);
+    assert(opd2404_osk_command_for_mode_key(nullptr) == PAD_OSK_CMD_DOCKED);
+    assert(opd2404_osk_command_for_mode_key("unknown") == PAD_OSK_CMD_DOCKED);
+
+    assert(opd2404_osk_is_text_input_role("AXSecureTextField", nullptr, false));
+    assert(opd2404_osk_is_text_input_role(nullptr, "AXSearchField", false));
+    assert(!opd2404_osk_is_text_input_role("AXButton", nullptr, false));
+    PadOskPolicy policy;
+    opd2404_osk_init(&policy);
+    auto focus = [&](PadOskFocusQuery query, bool visible, bool dismissed) {
+        return opd2404_osk_evaluate_focus(&policy, 0, 0, visible, false, PAD_OSK_MODE_FOCUS,
+                                           true, query, dismissed, false).action;
+    };
+    assert(focus(PAD_OSK_FOCUS_TEXT_INPUT, false, true) == PAD_OSK_NONE);
+    assert(focus(PAD_OSK_FOCUS_TEXT_INPUT, false, false) == PAD_OSK_SHOW);
+    assert(focus(PAD_OSK_FOCUS_QUERY_FAILED, true, false) == PAD_OSK_NONE);
+    assert(focus(PAD_OSK_FOCUS_NOT_TEXT, true, false) == PAD_OSK_HIDE);
     return 0;
 }
 '''
-        with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "test_ipc.cpp"
-            exe = Path(tmp) / "test_ipc"
-            src.write_text(harness, encoding="utf-8")
-            subprocess.run(
-                [CXX, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
-                check=True,
-            )
-            subprocess.run([str(exe)], check=True)
+        self._run_cpp17(harness)
+
+    def test_pinch_takeover_and_finger_pair_reset(self):
+        touches = _method(_objc_code("PadMultiTouchView.mm"), "handleDirectTouches")
+        pair = _branch(touches, "!_engine.isCursorTrackpadActive() && !_draggingGrabber && active.count == 2")
+        reset = _branch(_branch(pair, "!_pinching"), "!samePair || (_pinchInitialDist < 44.0 && dist >= 44.0)")
+        self.assertIn("_pinchFingerA=id0;", reset)
+        self.assertIn("_pinchFingerB=id1;", reset)
+        self.assertIn("_pinchInitialDist=(dist>=44.0)?dist:0.0;", reset)
+        ready = _branch(pair, "_pinchInitialDist >= 44.0")
+        takeover = _branch(ready, "!_pinching && (scale <= 0.74 || scale >= 1.30)")
+        self.assertLess(takeover.index("_engine.resetAllTouches()"),
+                        takeover.index("multiTouchViewDidCancelActiveModifiers:self"))
+        self.assertIn("didPinchScale:scale", _branch(ready, "_pinching"))
+        ended = _branch(touches, "_pinching && active.count != 2")
+        self.assertIn("_pinchFingerA=nil;", ended)
+        self.assertIn("_pinchFingerB=nil;", ended)
+        self.assertIn("didPinchScale:finalScale ended:YES", ended)
+
+    def test_single_tap_focused_field_reopens_after_manual_dismiss(self):
+        fm = _objc_code("PadFocusMonitor.mm")
+        self.assertNotIn("mouseLocation", _method(fm, "handleBackgroundDirectTouch"))
+        for name in ("pointHitsCachedFocusedField", "pointHitsStrictDismissExemptRect"):
+            caret = _branch(_method(fm, name, "BOOL"), "_focusedFrameIsCaretOnly")
+            self.assertIn("kRefocusTapTolerancePt", caret)
+        down = _branch(_method(fm, "handleExternalPointerDownAt"),
+                       "_manuallyDismissed && (now - _lastManualDismissSec) >= kManualDismissCooldownSec")
+        self.assertIn("probeAxEditableAtScreenPoint:loc fallbackCached:YES", _branch(down, "AXIsProcessTrusted()"))
+        self.assertIn("insideFocusedBox=[self pointHitsCachedFocusedField:loc]", down)
+        press = _branch(down, "insideFocusedBox && (_imkEditable || _secureActive)")
+
+        up = _compact(_method(fm, "handleExternalPointerUpAt"))
+        self.assertIn("insideDismissExempt=[self pointHitsStrictDismissExemptRect:loc]", up)
+        fallback = _branch(up, "!AXIsProcessTrusted()")
+        release = _branch(fallback, "_manuallyDismissed && (_imkEditable || _secureActive) && insideFocusedBox && "
+                                    "(tapSec - _lastManualDismissSec) >= kManualDismissCooldownSec")
+        cooldown = _branch(fallback, "(tapSec - _lastForceReopenSec) < kManualDismissCooldownSec")
+        self.assertEqual(cooldown, "return;")
+        self.assertLess(fallback.index("_lastForceReopenSec"), fallback.index(release))
+        self.assertTrue(release.endswith("return;"))
+        for branch, timestamp in ((press, "now"), (release, "tapSec")):
+            reopen = branch.index("[self probeFocusedElementAsyncForceReopen:YES]")
+            for change in ("_manuallyDismissed=NO;", "_suppressedElementHash=0;", f"_lastForceReopenSec={timestamp};"):
+                self.assertLess(branch.index(change), reopen)
+
+        # AX 仅超时时允许使用缓存，异步结果须在应用前校验焦点代次。
+        ax = _compact(_method(fm, "probeAxEditableAtScreenPoint"))
+        self.assertIn("AXUIElementCopyElementAtPosition", ax)
+        self.assertIn("kAXParentAttribute", ax)
+        self.assertLess(ax.index("strong->_focusEpoch!=reqEpoch"), ax.index("shouldReopen="))
+        self.assertIn(_compact("shouldReopen = hitEditable || (axTimedOut && fallbackCached && "
+                               "[strong pointHitsCachedFocusedField:loc]);"), ax)
+        self.assertLess(ax.index("if(!shouldReopen)return;"),
+                        ax.index("[strong probeFocusedElementAsyncForceReopen:YES]"))
+
+        main = _method(_objc_code("TouchKeyboardMain.mm"), "focusMonitor")
+        editable = _branch(main, "editable")
+        forced = _branch(editable, "forceReopen")
+        self.assertIn("_lastManualShowSec=CACurrentMediaTime();", forced)
+        self.assertLess(editable.index(forced), editable.index("[self showPanelAnimated:YES]"))
 
 
 if __name__ == "__main__":

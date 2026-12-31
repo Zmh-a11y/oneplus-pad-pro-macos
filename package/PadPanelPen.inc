@@ -5,6 +5,7 @@ extern "C" int opd2404_touch_get_rotation(void) __attribute__((weak_import));
 extern "C" void opd2404_panel_pen_activity(bool inRange) __attribute__((weak_import));
 extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
 extern "C" int opd2404_pen_120hz __attribute__((weak_import));
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
 extern "C" bool opd2404_pencil_dock_state(bool *attachedOut, int *socOut) __attribute__((weak_import));
 
 class PadPanelPen : public PadTouchPointer {
@@ -50,6 +51,7 @@ public:
             __atomic_add_fetch(&reports, 1u, __ATOMIC_RELAXED);
         } else __atomic_add_fetch(&errors, 1u, __ATOMIC_RELAXED);
     }
+    bool hasActiveReport() const { return last[1] != 0; }
     void leaveRange() {
         if (!last[1]) return;
         const uint8_t lift[] = {1, 0, last[2], last[3], last[4], last[5], 0, 0, 0, 0};
@@ -97,35 +99,56 @@ extern "C" void opd2404_pen_start(IOService *provider)
     }
 }
 
+static void padPanelPenSetRange(uint32_t next)
+{
+    if (__atomic_exchange_n(&gPenInRange, next, __ATOMIC_ACQ_REL) != next &&
+        &opd2404_panel_pen_activity)
+        opd2404_panel_pen_activity(next != 0u);
+}
+
+template <typename PenT>
+static auto padPanelPenHasActiveReport(const PenT *pen, int) -> decltype(pen->hasActiveReport())
+{
+    return pen && pen->hasActiveReport();
+}
+
+template <typename PenT>
+static bool padPanelPenHasActiveReport(const PenT *, long)
+{
+    return false;
+}
+
 extern "C" void opd2404_pen_reset()
 {
     panelPenTipDown = false;
-    __atomic_store_n(&gPenInRange, 0u, __ATOMIC_RELEASE);
-    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
+    padPanelPenSetRange(0u);
     if (panelPen) panelPen->leaveRange();
 }
 
 extern "C" void opd2404_pen_frame(const uint8_t *p)
 {
     if (!panelPen || (p[0] != 1 && p[0] != 0xff)) return;
+    if (&opd2404_sensors_hall_closed && opd2404_sensors_hall_closed() != 0) {
+        if (panelPenTipDown || __atomic_load_n(&gPenInRange, __ATOMIC_ACQUIRE) != 0u ||
+            padPanelPenHasActiveReport(panelPen, 0)) {
+            opd2404_pen_reset();
+        }
+        return;
+    }
     uint8_t sum = 0;
     for (unsigned i = 0; i < 14; ++i) sum += p[i];
     if (sum) return;
     const unsigned pressure = (unsigned(p[5]) << 8) | p[6];
     if (p[0] == 0xff || (!pressure && !p[9] && !p[10])) {
-        panelPenTipDown = false;
-        __atomic_store_n(&gPenInRange, 0u, __ATOMIC_RELEASE);
-        if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(false);
-        panelPen->leaveRange();
+        opd2404_pen_reset();
         return;
     }
-    __atomic_store_n(&gPenInRange, 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gPenLastContactAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-    if (&opd2404_panel_pen_activity) opd2404_panel_pen_activity(true);
     const unsigned x = (unsigned(p[1]) << 8) | p[2], y = (unsigned(p[3]) << 8) | p[4];
     const int tiltX = int8_t(p[7]), tiltY = int8_t(p[8]);
     if (x >= 21200 || y >= 30000 || pressure >= 16384 ||
         tiltX < -60 || tiltX > 60 || tiltY < -60 || tiltY > 60) return;
+    __atomic_store_n(&gPenLastContactAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    padPanelPenSetRange(1u);
     if (&opd2404_touch_get_rotation) {
         const int reqDeg = opd2404_touch_get_rotation();
         if (reqDeg >= 0) (void)opd2404_touch_rot_request(&panelPenRot, static_cast<uint32_t>(reqDeg));

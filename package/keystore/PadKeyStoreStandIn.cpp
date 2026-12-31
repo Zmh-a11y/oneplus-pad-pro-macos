@@ -115,6 +115,9 @@ extern uint64_t opd2404_aks_stats[6];
 size_t native_aks_device_id(uint8_t *out, size_t capacity);
 void native_aks_opened(void);
 void native_aks_call(uint32_t selector, int32_t result);
+bool native_aks_data_ready(void);
+bool native_aks_desktop_ready(void);
+bool native_aks_effaceable_window_allowed(void);
 }
 
 namespace erhai_aks {
@@ -260,6 +263,7 @@ bool deviceKey(uint8_t key[SHA256_DIGEST_LENGTH])
     SHA256_Update(&ctx, kDomain, sizeof(kDomain) - 1);
     SHA256_Update(&ctx, id, n);
     SHA256_Final(key, &ctx);
+    wipe(&ctx, sizeof(ctx));
     wipe(id, sizeof(id));
     return true;
 }
@@ -277,6 +281,7 @@ bool userBagUuid(uint32_t uid, uint8_t uuid[16])
     SHA256_Update(&ctx, &label, 1);
     SHA256_Update(&ctx, ule, sizeof(ule));
     SHA256_Final(digest, &ctx);
+    wipe(&ctx, sizeof(ctx));
     memcpy(uuid, digest, 16);
     wipe(dev, sizeof(dev));
     wipe(digest, sizeof(digest));
@@ -301,6 +306,7 @@ bool userClassKey(uint32_t uid, uint32_t keyclass, uint8_t key[SHA256_DIGEST_LEN
     SHA256_Update(&ctx, uuid, sizeof(uuid));
     SHA256_Update(&ctx, cle, sizeof(cle));
     SHA256_Final(key, &ctx);
+    wipe(&ctx, sizeof(ctx));
     wipe(dev, sizeof(dev));
     wipe(uuid, sizeof(uuid));
     return true;
@@ -322,6 +328,7 @@ bool encodeUserBlob(uint32_t uid, uint8_t blob[kUserBlobBytes])
     SHA256_Update(&ctx, &label, 1);
     SHA256_Update(&ctx, blob, 16);
     SHA256_Final(digest, &ctx);
+    wipe(&ctx, sizeof(ctx));
     memcpy(blob + 16, digest, kTagBytes);
     wipe(dev, sizeof(dev));
     wipe(digest, sizeof(digest));
@@ -349,9 +356,10 @@ bool decodeUserBlob(const uint8_t *blob, size_t len, uint32_t &uidOut)
     return true;
 }
 
-// Per-UID software keybag table: one node per UID (no fixed bag cap, no dynamic handle pool), plus one fixed
-// staging slot (handle 1) for applekeystored's two-step create/load -> set_system -> unload handshake.
+// Per-UID software keybag table: one node per UID (no fixed bag cap, no dynamic handle pool), plus a multi-slot
+// staging pool with unique monotonically increasing handles for concurrent applekeystored handshakes.
 class UserBagStore {
+    static constexpr size_t kMaxStagingSlots = 32;
     struct Node {
         uint32_t uid;
         bool registered;
@@ -361,11 +369,64 @@ class UserBagStore {
     struct Staging {
         bool active;
         bool unlocked;
+        int32_t handle;
         uint32_t uid;
     };
     IOLock *fLock = nullptr;
     Node *fHead = nullptr;
-    Staging fStaging{false, false, 0};
+    Staging fStaging[kMaxStagingSlots]{};
+    int32_t fNextStagingHandle = kStagingHandle;
+
+    static bool isStagingHandle(int32_t h) { return h >= kStagingHandle; }
+
+    Staging *findStagingLocked(int32_t h)
+    {
+        if (!isStagingHandle(h))
+            return nullptr;
+        for (size_t i = 0; i < kMaxStagingSlots; ++i) {
+            if (fStaging[i].active && fStaging[i].handle == h)
+                return &fStaging[i];
+        }
+        return nullptr;
+    }
+
+    const Staging *findStagingLocked(int32_t h) const
+    {
+        if (!isStagingHandle(h))
+            return nullptr;
+        for (size_t i = 0; i < kMaxStagingSlots; ++i) {
+            if (fStaging[i].active && fStaging[i].handle == h)
+                return &fStaging[i];
+        }
+        return nullptr;
+    }
+
+    Staging *allocStagingLocked(bool unlocked, uint32_t uid, int32_t &handleOut)
+    {
+        Staging *slot = nullptr;
+        for (size_t i = 0; i < kMaxStagingSlots; ++i) {
+            if (!fStaging[i].active) {
+                slot = &fStaging[i];
+                break;
+            }
+        }
+        if (!slot)
+            return nullptr;
+        int32_t h = fNextStagingHandle;
+        for (size_t tries = 0; tries <= kMaxStagingSlots; ++tries) {
+            if (!isStagingHandle(h))
+                h = kStagingHandle;
+            if (!findStagingLocked(h))
+                break;
+            h = (h == 0x7fffffff) ? kStagingHandle : (h + 1);
+        }
+        if (findStagingLocked(h))
+            return nullptr;
+        fNextStagingHandle = (h == 0x7fffffff) ? kStagingHandle : (h + 1);
+        *slot = Staging{true, unlocked, h, uid};
+        handleOut = h;
+        return slot;
+    }
 
     Node *findLocked(uint32_t uid) const
     {
@@ -405,7 +466,9 @@ public:
         IOLockLock(fLock);
         Node *n = fHead;
         fHead = nullptr;
-        fStaging = Staging{false, false, 0};
+        for (size_t i = 0; i < kMaxStagingSlots; ++i)
+            fStaging[i] = Staging{false, false, 0, 0};
+        fNextStagingHandle = kStagingHandle;
         IOLockUnlock(fLock);
         while (n) {
             Node *next = n->next;
@@ -426,10 +489,9 @@ public:
             return kAksError;
         wipe(dev, sizeof(dev));
         IOLockLock(fLock);
-        fStaging = Staging{true, true, 0};
+        const bool ok = allocStagingLocked(true, 0, handleOut) != nullptr;
         IOLockUnlock(fLock);
-        handleOut = kStagingHandle;
-        return kIOReturnSuccess;
+        return ok ? kIOReturnSuccess : kIOReturnNoResources;
     }
 
     IOReturn loadBag(const uint8_t *blob, size_t len, int32_t &handleOut)
@@ -440,10 +502,9 @@ public:
         if (!decodeUserBlob(blob, len, uid))
             return kAksError;
         IOLockLock(fLock);
-        fStaging = Staging{true, false, uid};
+        const bool ok = allocStagingLocked(false, uid, handleOut) != nullptr;
         IOLockUnlock(fLock);
-        handleOut = kStagingHandle;
-        return kIOReturnSuccess;
+        return ok ? kIOReturnSuccess : kIOReturnNoResources;
     }
 
     IOReturn saveBag(uint64_t rawHandle, uint8_t blob[kUserBlobBytes])
@@ -454,9 +515,11 @@ public:
         uint32_t uid = 0;
         bool ok = false;
         IOLockLock(fLock);
-        if (h == kStagingHandle) {
-            ok = fStaging.active;
-            uid = fStaging.uid;
+        if (isStagingHandle(h)) {
+            if (const Staging *s = findStagingLocked(h)) {
+                ok = true;
+                uid = s->uid;
+            }
         } else if (h < -3) {
             int64_t neg = -static_cast<int64_t>(h);
             if (neg >= kMinUserUid && neg <= 0x7fffffffLL) {
@@ -476,7 +539,7 @@ public:
     IOReturn setSystem(uint64_t rawHandle, uint64_t rawTarget, uint32_t callerUid)
     {
         int32_t h = 0, t = 0;
-        if (!fLock || !normHandle(rawHandle, h) || !normHandle(rawTarget, t) || h != kStagingHandle)
+        if (!fLock || !normHandle(rawHandle, h) || !normHandle(rawTarget, t) || !isStagingHandle(h))
             return kAksError;
         uint32_t uid = 0;
         if (t == 0)
@@ -488,19 +551,20 @@ public:
         else
             return kAksError;
         IOLockLock(fLock);
-        if (!fStaging.active || (uid != 0 && fStaging.uid != 0 && fStaging.uid != uid)) {
+        Staging *s = findStagingLocked(h);
+        if (!s || (uid != 0 && s->uid != 0 && s->uid != uid)) {
             IOLockUnlock(fLock);
             return kAksError;
         }
         IOReturn rc = kIOReturnSuccess;
         if (uid >= kMinUserUid) {
-            Node *n = ensureLocked(uid, fStaging.unlocked);
+            Node *n = ensureLocked(uid, s->unlocked);
             if (!n) {
                 rc = kIOReturnNoMemory;
             } else {
                 n->registered = true;
-                n->unlocked = fStaging.unlocked;
-                fStaging.uid = uid;
+                n->unlocked = s->unlocked;
+                s->uid = uid;
             }
         }
         IOLockUnlock(fLock);
@@ -514,9 +578,11 @@ public:
             return kAksError;
         bool ok = false;
         IOLockLock(fLock);
-        if (h == kStagingHandle) {
-            ok = fStaging.active;
-            fStaging = Staging{false, false, 0};
+        if (isStagingHandle(h)) {
+            if (Staging *s = findStagingLocked(h)) {
+                *s = Staging{false, false, 0, 0};
+                ok = true;
+            }
         } else if (h < -3) {
             int64_t neg = -static_cast<int64_t>(h);
             if (neg >= kMinUserUid && neg <= 0x7fffffffLL) {
@@ -538,11 +604,11 @@ public:
             return kAksError;
         IOReturn rc = kAksError;
         IOLockLock(fLock);
-        if (h == kStagingHandle) {
-            if (fStaging.active) {
-                fStaging.unlocked = unlocked;
-                if (fStaging.uid >= kMinUserUid) {
-                    if (Node *n = ensureLocked(fStaging.uid, unlocked))
+        if (isStagingHandle(h)) {
+            if (Staging *s = findStagingLocked(h)) {
+                s->unlocked = unlocked;
+                if (s->uid >= kMinUserUid) {
+                    if (Node *n = ensureLocked(s->uid, unlocked))
                         n->unlocked = unlocked;
                 }
                 rc = kIOReturnSuccess;
@@ -563,15 +629,16 @@ public:
         return rc;
     }
 
-    bool queryStaging(uint32_t &uidOut, bool &unlockedOut) const
+    bool queryStaging(int32_t handle, uint32_t &uidOut, bool &unlockedOut) const
     {
-        if (!fLock)
+        if (!fLock || !isStagingHandle(handle))
             return false;
         IOLockLock(fLock);
-        const bool ok = fStaging.active;
+        const Staging *s = findStagingLocked(handle);
+        const bool ok = s != nullptr;
         if (ok) {
-            uidOut = fStaging.uid;
-            unlockedOut = fStaging.unlocked;
+            uidOut = s->uid;
+            unlockedOut = s->unlocked;
         }
         IOLockUnlock(fLock);
         return ok;
@@ -1078,8 +1145,8 @@ void hmacSha256(const uint8_t *key, size_t keyLen, const ByteSpan *chunks, size_
     wipe(&ctx, sizeof(ctx));
 }
 
-// The grace period runs on the continuous clock, which counts sleep; its expiry timer runs on the absolute clock,
-// which does not, so a query or unlock also settles it. Changes are announced as AppleSEPKeyStore's are.
+// Both the grace period deadline and its expiry timer run on the continuous clock (which counts sleep),
+// and queries/unlocks also settle any elapsed deadline. Changes are announced as AppleSEPKeyStore's are.
 constexpr uint32_t kLockStateChangedMessage = 0xe3ffd00d;  // "Sending lock state change"
 constexpr uint32_t kFirstUnlockMessage = 0xe3ffd00f;       // "Sending First Unlock notification"
 
@@ -1130,7 +1197,7 @@ public:
     void destroy()
     {
         if (fExpiry) {
-            thread_call_cancel(fExpiry);
+            thread_call_cancel_wait(fExpiry);
             thread_call_free(fExpiry);
             fExpiry = nullptr;
         }
@@ -1155,6 +1222,7 @@ public:
     void lock(bool now, int64_t gracePeriod)
     {
         uint64_t interval = 0;
+        uint64_t deadline = 0;
         IOLockLock(fLock);
         const uint64_t at = mach_continuous_time();
         const bool expired = settle(at);
@@ -1165,11 +1233,19 @@ public:
         } else if (!fLocked && !fDeadline && gracePeriod < kMaxGracePeriod) {
             nanoseconds_to_absolutetime(static_cast<uint64_t>(gracePeriod) * NSEC_PER_SEC, &interval);
             fDeadline = at + interval;
+            deadline = fDeadline;
         }
         const bool changed = expired || visible() != before;
         IOLockUnlock(fLock);
-        if (interval)
+        if (deadline) {
+#if defined(THREAD_CALL_CONTINUOUS)
+            thread_call_enter_delayed_with_leeway(fExpiry, nullptr, deadline, 0, THREAD_CALL_CONTINUOUS);
+#else
             thread_call_enter1_delayed(fExpiry, nullptr, mach_absolute_time() + interval);
+#endif
+        } else if (now || gracePeriod == 0) {
+            thread_call_cancel(fExpiry);
+        }
         if (changed)
             announce(kLockStateChangedMessage);
     }
@@ -1309,6 +1385,7 @@ public:
     void destroy()
     {
         if (fCall) {
+            thread_call_cancel_wait(fCall);
             thread_call_free(fCall);
             fCall = nullptr;
         }
@@ -1329,6 +1406,708 @@ public:
     bool write(int64_t value) { return access(true, value); }
 };
 
+// Proactive desktop-resident compatibility mode for APFS password/FileVault keybag updates.
+// Keeps /defaults/no-effaceable-storage strictly hidden throughout boot (!native_aks_desktop_ready())
+// so the boot path stays identical to v0.6.70. Once AppleKeyStore starts, a lightweight 1s probe
+// (plus idempotent client sync) waits until desktop, Data volume, and boot-arg policy all allow it
+// and no real AppleEffaceableStorage service exists, then exposes the property proactively so even
+// SecureToken-disabled accounts see it before calling kSelChangeSecret. After exposure it switches
+// to a low-frequency 15s keep-alive check and removes only a property written by this driver when
+// the desktop exits or the service stops/destroys.
+constexpr uint64_t kEffaceableProbeSeconds = 1;
+constexpr uint64_t kEffaceableKeepAliveSeconds = 15;
+constexpr uint32_t kEffaceableMaxFastRetries = 10;
+
+bool isEffaceablePasswordSelector(uint32_t selector)
+{
+    switch (selector) {
+    case kSelChangeSecret:
+    case kSelFvNewVek:
+    case kSelFvVerify:
+    case kSelFvNewKek:
+    case kSelFvRewrap:
+    case kSelFvSetProtection:
+        return true;
+    default:
+        return false;
+    }
+}
+
+enum class EffaceableSetResult {
+    kWritten,
+    kAlreadyPresent,
+    kFailed,
+};
+
+enum class EffaceableServiceState {
+    kAbsent,
+    kPresent,
+    kTransientError,
+};
+
+enum class EffaceablePropertyState {
+    kOwnedMatch,
+    kMissing,
+    kExternal,
+    kError,
+};
+
+#ifndef ERHAI_HOST_TEST
+static bool hasRealEffaceableService()
+{
+    OSDictionary *matching = IOService::serviceMatching("AppleEffaceableStorage");
+    if (!matching)
+        return true;  // fail-closed
+    // IOService::copyExistingServices returns nullptr when there are zero matches (never an empty iterator).
+    IOService *svc = IOService::copyMatchingService(matching);
+    matching->release();
+    if (!svc)
+        return false;
+    svc->release();
+    return true;
+}
+
+static EffaceableSetResult writeNoEffaceableProperty(bool enable)
+{
+    IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+    if (!defaults)
+        return EffaceableSetResult::kFailed;
+    if (!enable) {
+        defaults->removeProperty("no-effaceable-storage");
+        OSObject *remaining = defaults->copyProperty("no-effaceable-storage");
+        if (remaining) {
+            remaining->release();
+            defaults->release();
+            return EffaceableSetResult::kFailed;
+        }
+        defaults->release();
+        return EffaceableSetResult::kWritten;
+    }
+    OSObject *existing = defaults->copyProperty("no-effaceable-storage");
+    if (existing) {
+        existing->release();
+        defaults->release();
+        return EffaceableSetResult::kAlreadyPresent;
+    }
+    const uint32_t one = 1;
+    OSData *data = OSData::withBytes(&one, sizeof(one));
+    bool ok = false;
+    if (data) {
+        ok = defaults->setProperty("no-effaceable-storage", data);
+        data->release();
+    }
+    defaults->release();
+    return ok ? EffaceableSetResult::kWritten : EffaceableSetResult::kFailed;
+}
+
+static constexpr auto kEffaceableKeepHasReal __attribute__((unused)) = &hasRealEffaceableService;
+static constexpr auto kEffaceableKeepWriteProp __attribute__((unused)) = &writeNoEffaceableProperty;
+
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+static EffaceableServiceState probeRealEffaceableService()
+{
+    OSDictionary *matching = IOService::serviceMatching("AppleEffaceableStorage");
+    if (!matching)
+        return EffaceableServiceState::kTransientError;
+    IOService *svc = IOService::copyMatchingService(matching);
+    matching->release();
+    if (!svc)
+        return EffaceableServiceState::kAbsent;
+    svc->release();
+    return EffaceableServiceState::kPresent;
+}
+
+static EffaceablePropertyState inspectOwnedNoEffaceableProperty(OSObject *expectedObj)
+{
+    IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+    if (!defaults)
+        return EffaceablePropertyState::kError;
+    OSObject *existing = defaults->copyProperty("no-effaceable-storage");
+    defaults->release();
+    if (!existing)
+        return EffaceablePropertyState::kMissing;
+    bool matches = false;
+    if (expectedObj) {
+        matches = (existing == expectedObj);
+    } else {
+        const OSData *data = OSDynamicCast(OSData, existing);
+        uint32_t val = 0;
+        if (data && data->getLength() == sizeof(val)) {
+            memcpy(&val, data->getBytesNoCopy(), sizeof(val));
+            matches = (val == 1u);
+        }
+    }
+    existing->release();
+    return matches ? EffaceablePropertyState::kOwnedMatch : EffaceablePropertyState::kExternal;
+}
+
+static EffaceableSetResult writeOwnedNoEffaceableProperty(bool enable, OSObject *expectedObj, OSObject **createdOut)
+{
+    if (createdOut)
+        *createdOut = nullptr;
+    IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+    if (!defaults)
+        return EffaceableSetResult::kFailed;
+    if (!enable) {
+        OSObject *existing = defaults->copyProperty("no-effaceable-storage");
+        if (!existing) {
+            defaults->release();
+            return EffaceableSetResult::kWritten;
+        }
+        const bool isOurs = !expectedObj || existing == expectedObj;
+        existing->release();
+        if (!isOurs) {
+            // Do not delete a property replaced by another driver; simply drop our ownership.
+            defaults->release();
+            return EffaceableSetResult::kWritten;
+        }
+        defaults->removeProperty("no-effaceable-storage");
+        OSObject *remaining = defaults->copyProperty("no-effaceable-storage");
+        if (remaining) {
+            remaining->release();
+            defaults->release();
+            return EffaceableSetResult::kFailed;
+        }
+        defaults->release();
+        return EffaceableSetResult::kWritten;
+    }
+    OSObject *existing = defaults->copyProperty("no-effaceable-storage");
+    if (existing) {
+        existing->release();
+        defaults->release();
+        return EffaceableSetResult::kAlreadyPresent;
+    }
+    const uint32_t one = 1;
+    OSData *data = OSData::withBytes(&one, sizeof(one));
+    bool ok = false;
+    if (data) {
+        ok = defaults->setProperty("no-effaceable-storage", data);
+        if (ok && createdOut) {
+            data->retain();
+            *createdOut = data;
+        }
+        data->release();
+    }
+    defaults->release();
+    return ok ? EffaceableSetResult::kWritten : EffaceableSetResult::kFailed;
+}
+#endif
+
+static bool isEffaceableReadyForApfsWrite()
+{
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    const EffaceablePropertyState propState = inspectOwnedNoEffaceableProperty(nullptr);
+    if (propState == EffaceablePropertyState::kOwnedMatch || propState == EffaceablePropertyState::kExternal)
+        return true;
+    return probeRealEffaceableService() == EffaceableServiceState::kPresent;
+#else
+    return hasRealEffaceableService();
+#endif
+}
+#else
+static bool isEffaceableReadyForApfsWrite()
+{
+    return true;
+}
+#endif
+
+class EffaceableWindow {
+    IOLock *fLock = nullptr;
+    thread_call_t fExpiry = nullptr;
+    bool fStarted = false;
+    bool fArming = false;
+    bool fPropOwned = false;
+    bool fPermanentSkip = false;
+    bool fInFlight = false;
+    bool fStopped = false;
+    uint32_t fWriteFailures = 0;
+    uint64_t fReqGen = 0;
+    uint64_t fAppliedGen = 0;
+    volatile uint64_t fNextRetryAbs = 0;
+    volatile uint8_t fOwnedHint = 0;
+    volatile uint8_t fSkipHint = 0;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+    OSObject *fOwnedObj = nullptr;
+#endif
+
+    static void probe(thread_call_param_t owner, thread_call_param_t)
+    {
+        static_cast<EffaceableWindow *>(owner)->drain(0);
+    }
+
+    static uint64_t intervalAbs(uint64_t seconds)
+    {
+        uint64_t interval = 0;
+        nanoseconds_to_absolutetime(seconds * NSEC_PER_SEC, &interval);
+        return interval;
+    }
+
+    static EffaceableServiceState queryRealService()
+    {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+        return probeRealEffaceableService();
+#else
+        return hasRealEffaceableService() ? EffaceableServiceState::kPresent : EffaceableServiceState::kAbsent;
+#endif
+    }
+
+    EffaceableSetResult removeOwnedPropertyOutsideLock()
+    {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+        IOLockLock(fLock);
+        OSObject *expected = fOwnedObj;
+        if (expected)
+            expected->retain();
+        IOLockUnlock(fLock);
+        const EffaceableSetResult res = writeOwnedNoEffaceableProperty(false, expected, nullptr);
+        if (expected)
+            expected->release();
+        return res;
+#else
+        return writeNoEffaceableProperty(false);
+#endif
+    }
+
+    // Converges /defaults/no-effaceable-storage to match the latest desktop/policy state without
+    // ever holding fLock across IORegistry, IOService, or thread_call operations.
+    void drain(uint64_t waitGen)
+    {
+        IOLockLock(fLock);
+        // A timer or a sync() caller may have been queued before stop().
+        if (fStopped) {
+            IOLockUnlock(fLock);
+            return;
+        }
+        if (fInFlight) {
+            if (waitGen == 0) {
+                ++fReqGen;
+                IOLockUnlock(fLock);
+                return;
+            }
+            while (fInFlight && fAppliedGen < waitGen && !fStopped)
+                IOLockSleep(fLock, &fAppliedGen, THREAD_UNINT);
+            if (fAppliedGen >= waitGen || fStopped || fInFlight) {
+                IOLockUnlock(fLock);
+                return;
+            }
+        }
+        fInFlight = true;
+        IOLockUnlock(fLock);
+
+        for (;;) {
+            IOLockLock(fLock);
+            const uint64_t snapGen = fReqGen;
+            IOLockUnlock(fLock);
+
+            uint64_t nextDelay = 0;
+            bool stopped = false;
+            for (;;) {
+                const bool desktopReady = native_aks_desktop_ready();
+                const bool dataReady = native_aks_data_ready();
+                const bool allowed = native_aks_effaceable_window_allowed();
+
+                IOLockLock(fLock);
+                stopped = fStopped;
+                const bool curOwned = fPropOwned;
+                const bool started = fStarted;
+                const bool skip = fPermanentSkip;
+                if (stopped) {
+                    IOLockUnlock(fLock);
+                    break;
+                }
+                if (!allowed) {
+                    if (!curOwned) {
+                        fPermanentSkip = true;
+                        __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+                        nextDelay = 0;
+                        IOLockUnlock(fLock);
+                        break;
+                    }
+                    IOLockUnlock(fLock);
+                    const EffaceableSetResult res = removeOwnedPropertyOutsideLock();
+                    IOLockLock(fLock);
+                    if (res == EffaceableSetResult::kWritten) {
+                        fPropOwned = false;
+                        fWriteFailures = 0;
+                        fPermanentSkip = true;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                        OSObject *oldObj = fOwnedObj;
+                        fOwnedObj = nullptr;
+#endif
+                        __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fOwnedHint, 0u, __ATOMIC_RELEASE);
+                        IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                        if (oldObj)
+                            oldObj->release();
+#endif
+                        continue;
+                    }
+                    stopped = fStopped;
+                    if (fWriteFailures < kEffaceableMaxFastRetries)
+                        ++fWriteFailures;
+                    const uint64_t retrySecs = (fWriteFailures >= kEffaceableMaxFastRetries)
+                                                   ? kEffaceableKeepAliveSeconds
+                                                   : kEffaceableProbeSeconds;
+                    const uint64_t delay = intervalAbs(retrySecs);
+                    __atomic_store_n(&fNextRetryAbs, mach_absolute_time() + delay, __ATOMIC_RELEASE);
+                    nextDelay = (!stopped && fStarted) ? delay : 0;
+                    IOLockUnlock(fLock);
+                    break;
+                }
+                if (skip) {
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    nextDelay = 0;
+                    IOLockUnlock(fLock);
+                    break;
+                }
+                const bool wantOwned = desktopReady && dataReady;
+                if (!wantOwned) {
+                    if (curOwned) {
+                        IOLockUnlock(fLock);
+                        const EffaceableSetResult res = removeOwnedPropertyOutsideLock();
+                        IOLockLock(fLock);
+                        if (res == EffaceableSetResult::kWritten) {
+                            fPropOwned = false;
+                            fWriteFailures = 0;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                            OSObject *oldObj = fOwnedObj;
+                            fOwnedObj = nullptr;
+#endif
+                            __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                            __atomic_store_n(&fOwnedHint, 0u, __ATOMIC_RELEASE);
+                            IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                            if (oldObj)
+                                oldObj->release();
+#endif
+                            continue;
+                        }
+                        stopped = fStopped;
+                        if (fWriteFailures < kEffaceableMaxFastRetries)
+                            ++fWriteFailures;
+                        const uint64_t retrySecs = (fWriteFailures >= kEffaceableMaxFastRetries)
+                                                       ? kEffaceableKeepAliveSeconds
+                                                       : kEffaceableProbeSeconds;
+                        const uint64_t delay = intervalAbs(retrySecs);
+                        __atomic_store_n(&fNextRetryAbs, mach_absolute_time() + delay, __ATOMIC_RELEASE);
+                        nextDelay = (!stopped && fStarted) ? delay : 0;
+                        IOLockUnlock(fLock);
+                        break;
+                    }
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    nextDelay = started ? intervalAbs(kEffaceableProbeSeconds) : 0;
+                    IOLockUnlock(fLock);
+                    break;
+                }
+                if (curOwned) {
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                    OSObject *expected = fOwnedObj;
+                    if (expected)
+                        expected->retain();
+                    IOLockUnlock(fLock);
+                    const EffaceablePropertyState propState = inspectOwnedNoEffaceableProperty(expected);
+                    if (expected)
+                        expected->release();
+                    IOLockLock(fLock);
+                    stopped = fStopped;
+                    if (stopped) {
+                        IOLockUnlock(fLock);
+                        break;
+                    }
+                    if (propState == EffaceablePropertyState::kOwnedMatch) {
+                        fWriteFailures = 0;
+                        __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                        nextDelay = fStarted ? intervalAbs(kEffaceableKeepAliveSeconds) : 0;
+                        IOLockUnlock(fLock);
+                        break;
+                    }
+                    if (propState == EffaceablePropertyState::kMissing) {
+                        fPropOwned = false;
+                        fWriteFailures = 0;
+                        OSObject *stale = fOwnedObj;
+                        fOwnedObj = nullptr;
+                        __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fOwnedHint, 0u, __ATOMIC_RELEASE);
+                        IOLockUnlock(fLock);
+                        if (stale)
+                            stale->release();
+                        continue;
+                    }
+                    if (propState == EffaceablePropertyState::kExternal) {
+                        fPropOwned = false;
+                        fWriteFailures = 0;
+                        fPermanentSkip = true;
+                        OSObject *stale = fOwnedObj;
+                        fOwnedObj = nullptr;
+                        __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fOwnedHint, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+                        nextDelay = 0;
+                        IOLockUnlock(fLock);
+                        if (stale)
+                            stale->release();
+                        break;
+                    }
+                    if (fWriteFailures < kEffaceableMaxFastRetries)
+                        ++fWriteFailures;
+                    const uint64_t retrySecs = (fWriteFailures >= kEffaceableMaxFastRetries)
+                                                   ? kEffaceableKeepAliveSeconds
+                                                   : kEffaceableProbeSeconds;
+                    const uint64_t delay = intervalAbs(retrySecs);
+                    __atomic_store_n(&fNextRetryAbs, mach_absolute_time() + delay, __ATOMIC_RELEASE);
+                    nextDelay = fStarted ? delay : 0;
+                    IOLockUnlock(fLock);
+                    break;
+#else
+                    fWriteFailures = 0;
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    nextDelay = started ? intervalAbs(kEffaceableKeepAliveSeconds) : 0;
+                    IOLockUnlock(fLock);
+                    break;
+#endif
+                }
+                IOLockUnlock(fLock);
+
+                const EffaceableServiceState svcState = queryRealService();
+                if (svcState == EffaceableServiceState::kPresent) {
+                    IOLockLock(fLock);
+                    fPermanentSkip = true;
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+                    nextDelay = 0;
+                    IOLockUnlock(fLock);
+                    break;
+                }
+                if (svcState == EffaceableServiceState::kTransientError) {
+                    IOLockLock(fLock);
+                    stopped = fStopped;
+                    if (fWriteFailures < kEffaceableMaxFastRetries)
+                        ++fWriteFailures;
+                    const uint64_t retrySecs = (fWriteFailures >= kEffaceableMaxFastRetries)
+                                                   ? kEffaceableKeepAliveSeconds
+                                                   : kEffaceableProbeSeconds;
+                    const uint64_t delay = intervalAbs(retrySecs);
+                    __atomic_store_n(&fNextRetryAbs, mach_absolute_time() + delay, __ATOMIC_RELEASE);
+                    nextDelay = (!stopped && fStarted) ? delay : 0;
+                    IOLockUnlock(fLock);
+                    break;
+                }
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                OSObject *createdObj = nullptr;
+                const EffaceableSetResult res = writeOwnedNoEffaceableProperty(true, nullptr, &createdObj);
+#else
+                const EffaceableSetResult res = writeNoEffaceableProperty(true);
+#endif
+                IOLockLock(fLock);
+                if (res == EffaceableSetResult::kWritten) {
+                    fPropOwned = true;
+                    fWriteFailures = 0;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                    OSObject *oldObj = fOwnedObj;
+                    fOwnedObj = createdObj;
+                    createdObj = nullptr;
+#endif
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    __atomic_store_n(&fOwnedHint, 1u, __ATOMIC_RELEASE);
+                    IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                    if (oldObj)
+                        oldObj->release();
+#endif
+                    continue;
+                }
+                if (res == EffaceableSetResult::kAlreadyPresent) {
+                    fPermanentSkip = true;
+                    __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+                    __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+                    nextDelay = 0;
+                    IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                    if (createdObj)
+                        createdObj->release();
+#endif
+                    break;
+                }
+                if (fWriteFailures < kEffaceableMaxFastRetries)
+                    ++fWriteFailures;
+                const uint64_t retrySecs = (fWriteFailures >= kEffaceableMaxFastRetries)
+                                               ? kEffaceableKeepAliveSeconds
+                                               : kEffaceableProbeSeconds;
+                const uint64_t delay = intervalAbs(retrySecs);
+                __atomic_store_n(&fNextRetryAbs, mach_absolute_time() + delay, __ATOMIC_RELEASE);
+                nextDelay = fStarted ? delay : 0;
+                IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                if (createdObj)
+                    createdObj->release();
+#endif
+                break;
+            }
+
+            if (!stopped && fExpiry) {
+                if (nextDelay)
+                    thread_call_enter1_delayed(fExpiry, nullptr, mach_absolute_time() + nextDelay);
+                else
+                    thread_call_cancel(fExpiry);
+            }
+
+            IOLockLock(fLock);
+            if (!fStopped && fReqGen != snapGen) {
+                IOLockUnlock(fLock);
+                continue;
+            }
+            fAppliedGen = snapGen;
+            fInFlight = false;
+            IOLockWakeup(fLock, &fAppliedGen, false);
+            IOLockWakeup(fLock, &fInFlight, false);
+            IOLockUnlock(fLock);
+            break;
+        }
+    }
+
+public:
+    bool init()
+    {
+        fLock = IOLockAlloc();
+        fExpiry = fLock ? thread_call_allocate(probe, this) : nullptr;
+        return fExpiry != nullptr;
+    }
+
+    void start()
+    {
+        if (!fLock || !fExpiry)
+            return;
+        IOLockLock(fLock);
+        if (fStopped || fStarted || fPermanentSkip) {
+            IOLockUnlock(fLock);
+            return;
+        }
+        fStarted = true;
+        // stop() must not finish cancelling before this initial enqueue.
+        fArming = true;
+        IOLockUnlock(fLock);
+        const bool allowed = native_aks_effaceable_window_allowed();
+        if (allowed)
+            thread_call_enter1_delayed(fExpiry, nullptr, mach_absolute_time() + intervalAbs(kEffaceableProbeSeconds));
+        IOLockLock(fLock);
+        if (!allowed && !fPropOwned) {
+            fPermanentSkip = true;
+            __atomic_store_n(&fNextRetryAbs, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+        }
+        fArming = false;
+        IOLockWakeup(fLock, &fArming, false);
+        IOLockUnlock(fLock);
+    }
+
+    void stop()
+    {
+        if (!fLock)
+            return;
+        IOLockLock(fLock);
+        const bool alreadyStopped = fStopped;
+        fStopped = true;
+        fStarted = false;
+        __atomic_store_n(&fSkipHint, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(fLock, &fAppliedGen, false);
+        while (fArming)
+            IOLockSleep(fLock, &fArming, THREAD_UNINT);
+        while (fInFlight)
+            IOLockSleep(fLock, &fInFlight, THREAD_UNINT);
+        const bool owned = fPropOwned;
+        IOLockUnlock(fLock);
+        if (!alreadyStopped && fExpiry)
+            thread_call_cancel_wait(fExpiry);
+        if (owned) {
+            const EffaceableSetResult res = removeOwnedPropertyOutsideLock();
+            if (res == EffaceableSetResult::kWritten) {
+                IOLockLock(fLock);
+                fPropOwned = false;
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                OSObject *oldObj = fOwnedObj;
+                fOwnedObj = nullptr;
+#endif
+                __atomic_store_n(&fOwnedHint, 0u, __ATOMIC_RELEASE);
+                IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+                if (oldObj)
+                    oldObj->release();
+#endif
+            }
+        }
+    }
+
+    void destroy()
+    {
+        if (!fLock)
+            return;
+        stop();
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
+        IOLockLock(fLock);
+        OSObject *leftover = fOwnedObj;
+        fOwnedObj = nullptr;
+        IOLockUnlock(fLock);
+        if (leftover)
+            leftover->release();
+#endif
+        if (fExpiry) {
+            thread_call_free(fExpiry);
+            fExpiry = nullptr;
+        }
+        IOLockFree(fLock);
+        fLock = nullptr;
+    }
+
+    bool hasOwnedHint() const
+    {
+        return __atomic_load_n(&fOwnedHint, __ATOMIC_ACQUIRE) != 0;
+    }
+
+    bool needsSyncHint() const
+    {
+        if (__atomic_load_n(&fOwnedHint, __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&fSkipHint, __ATOMIC_ACQUIRE) != 0)
+            return false;
+        const uint64_t retryAt = __atomic_load_n(&fNextRetryAbs, __ATOMIC_ACQUIRE);
+        // Skip both client-side desktop probes until Data can support the property.
+        return (retryAt == 0 || mach_absolute_time() >= retryAt) && native_aks_data_ready();
+    }
+
+    void sync()
+    {
+        if (!fLock)
+            return;
+        const uint64_t retryAt = __atomic_load_n(&fNextRetryAbs, __ATOMIC_ACQUIRE);
+        if (retryAt != 0 && mach_absolute_time() < retryAt)
+            return;
+        IOLockLock(fLock);
+        if (fStopped || (fPermanentSkip && !fPropOwned)) {
+            IOLockUnlock(fLock);
+            return;
+        }
+        const uint64_t targetGen = ++fReqGen;
+        IOLockUnlock(fLock);
+        drain(targetGen);
+    }
+
+    void trigger()
+    {
+        sync();
+    }
+
+    void clearIfDesktopGone()
+    {
+        if (!fLock || !hasOwnedHint())
+            return;
+        if (native_aks_desktop_ready() && native_aks_data_ready() && native_aks_effaceable_window_allowed())
+            return;
+        sync();
+    }
+};
+
 // Software key wrapping: 8-byte truncated SHA-256 MAC + SHA-256 counter-mode XOR stream.
 void wrapTag(const uint8_t key[SHA256_DIGEST_LENGTH], const uint8_t *plain, size_t n, uint8_t tag[kTagBytes])
 {
@@ -1340,6 +2119,7 @@ void wrapTag(const uint8_t key[SHA256_DIGEST_LENGTH], const uint8_t *plain, size
     SHA256_Update(&ctx, &label, 1);
     SHA256_Update(&ctx, plain, n);
     SHA256_Final(digest, &ctx);
+    wipe(&ctx, sizeof(ctx));
     memcpy(tag, digest, kTagBytes);
     wipe(digest, sizeof(digest));
 }
@@ -1361,6 +2141,7 @@ void wrapStream(const uint8_t key[SHA256_DIGEST_LENGTH], const uint8_t tag[kTagB
         SHA256_Update(&ctx, tag, kTagBytes);
         SHA256_Update(&ctx, counter, sizeof(counter));
         SHA256_Final(digest, &ctx);
+        wipe(&ctx, sizeof(ctx));
         for (size_t i = 0; i < SHA256_DIGEST_LENGTH && at + i < n; ++i)
             out[at + i] = in[at + i] ^ digest[i];
     }
@@ -2501,6 +3282,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     DeviceLock *fDevice = nullptr;
     GracePeriodStore *fGrace = nullptr;
     InstallationSecret *fSecret = nullptr;
+    EffaceableWindow *fEffaceable = nullptr;
     uint32_t fCaps = 0;
     uint32_t fUid = 0;
 
@@ -2579,6 +3361,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!isDeviceBag(args->scalarInput[0]))
             return kAksError;
         fDevice->lock(now, now ? 0 : fGrace->read());
+        if (fEffaceable)
+            fEffaceable->clearIfDesktopGone();
         return kIOReturnSuccess;
     }
 
@@ -2684,15 +3468,15 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         int32_t h = 0;
         if (!fStore || !normHandle(raw, h))
             return kAksError;
-        if (h == kStagingHandle) {
+        if (h >= kStagingHandle) {
             if (!hasCap(kCapBags) || forCrypto)
                 return kAksError;
             uint32_t uid = 0;
             bool unlocked = false;
-            if (!fStore->queryStaging(uid, unlocked))
+            if (!fStore->queryStaging(h, uid, unlocked))
                 return kAksError;
             uidOut = uid;
-            canonOut = kStagingHandle;
+            canonOut = h;
             unlockedOut = unlocked;
             return kIOReturnSuccess;
         }
@@ -2755,8 +3539,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         uint8_t plain[kMaxKeyBytes], key[SHA256_DIGEST_LENGTH], blob[kTagBytes + kMaxKeyBytes];
         size_t n = 0;
         IOReturn rc = readInput(args, plain, sizeof(plain), n);
-        if (rc != kIOReturnSuccess)
+        if (rc != kIOReturnSuccess) {
+            wipe(plain, sizeof(plain));
             return rc;
+        }
         if (!resolveCryptoKey(args->scalarInput[0], args->scalarInput[1], key)) {
             wipe(plain, sizeof(plain));
             return kAksError;
@@ -2779,8 +3565,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         uint8_t blob[kTagBytes + kMaxKeyBytes], plain[kMaxKeyBytes], key[SHA256_DIGEST_LENGTH], tag[kTagBytes];
         size_t n = 0;
         IOReturn rc = readInput(args, blob, sizeof(blob), n);
-        if (rc != kIOReturnSuccess)
+        if (rc != kIOReturnSuccess) {
+            wipe(blob, sizeof(blob));
             return rc;
+        }
         if (n <= kTagBytes) {
             wipe(blob, sizeof(blob));
             return kIOReturnBadArgument;
@@ -2799,6 +3587,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         wipe(key, sizeof(key));
         wipe(plain, sizeof(plain));
         wipe(blob, sizeof(blob));
+        wipe(tag, sizeof(tag));
         return rc;
     }
 
@@ -2829,6 +3618,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         SHA256_Update(&ctx, key, SHA256_DIGEST_LENGTH);
         SHA256_Update(&ctx, &label, 1);
         SHA256_Final(digest, &ctx);
+        wipe(&ctx, sizeof(ctx));
         wipe(key, sizeof(key));
         args->scalarOutputCount = 0;
         IOReturn rc = writeOutput(args, digest, 16);
@@ -2861,8 +3651,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!len || len > kMaxConfigBytes)
             return kIOReturnBadArgument;
         uint8_t der[kMaxConfigBytes];
-        if (copyin(static_cast<user_addr_t>(args->scalarInput[1]), der, static_cast<size_t>(len)) != 0)
+        if (copyin(static_cast<user_addr_t>(args->scalarInput[1]), der, static_cast<size_t>(len)) != 0) {
+            wipe(der, sizeof(der));
             return kIOReturnBadArgument;
+        }
         ConfigChange change;
         const bool parsed = parseConfigChange(der, static_cast<size_t>(len), change);
         rc = kIOReturnSuccess;
@@ -2903,6 +3695,23 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         return rc;
     }
 
+    // 仅在 /defaults/no-effaceable-storage 已暴露（完整进入桌面后）或存在真实可擦除存储服务时，
+    // 放行会紧接着写入 APFS 解锁记录的 FileVault/SecureToken 绑定与写操作，
+    // 避免开机登录期在磁盘留下已绑定的半成品 secureaccesstoken.plist 阻断后续桌面改密。
+    bool canWriteApfsUnlockRecord() const
+    {
+        if (fEffaceable) {
+            if (fEffaceable->hasOwnedHint())
+                return true;
+            if (fEffaceable->needsSyncHint() && native_aks_desktop_ready()) {
+                fEffaceable->sync();
+                if (fEffaceable->hasOwnedHint())
+                    return true;
+            }
+        }
+        return isEffaceableReadyForApfsWrite();
+    }
+
     // aks_fv_get_size (78): scalar type (1 = access token, 2 = verifier); struct in: SEQUENCE { params }; scalar out: size.
     IOReturn fvGetSize(IOExternalMethodArguments *args) const
     {
@@ -2932,6 +3741,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     {
         if (!hasCap(kCapFileVault))
             return kIOReturnNotPermitted;
+        if (!canWriteApfsUnlockRecord())
+            return kIOReturnNotReady;
         if (args->scalarInputCount != 3 || !args->scalarInput || args->scalarOutputCount != 0 ||
             (args->scalarInput[0] >> 32) != 0)
             return kIOReturnBadArgument;
@@ -2984,7 +3795,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             const uint8_t *bindKek = nullptr;
             rc = kIOReturnSuccess;
             if (items[2].len != 0) {
-                rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
+                if (!canWriteApfsUnlockRecord())
+                    rc = kIOReturnNotReady;
+                else
+                    rc = fvUnwrapVerifier(dev, items[2].data, items[2].len, items[1].data, items[1].len, kek);
                 bindKek = kek;
             }
             if (rc == kIOReturnSuccess) {
@@ -3008,6 +3822,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     {
         if (!hasCap(kCapFileVault))
             return kIOReturnNotPermitted;
+        if (!canWriteApfsUnlockRecord())
+            return kIOReturnNotReady;
         if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount != 0)
             return kIOReturnBadArgument;
         FvDerBuf der;
@@ -3100,7 +3916,9 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (!parseDerOctetSeq(der.data, der.len, items, 4) || !validFvParams(items[0])) {
             rc = kIOReturnBadArgument;
         } else if (op == kFvOpBindAccessToken) {
-            if (flags != 0 || items[1].len > kMaxSecretBytes) {
+            if (!canWriteApfsUnlockRecord()) {
+                rc = kIOReturnNotReady;
+            } else if (flags != 0 || items[1].len > kMaxSecretBytes) {
                 rc = kIOReturnBadArgument;
             } else if (!deviceKey(dev)) {
                 rc = kAksError;
@@ -3544,12 +4362,13 @@ class AppleKeyStoreUserClient final : public IOUserClient {
 
 public:
     void configure(UserBagStore *store, DeviceLock *device, GracePeriodStore *grace, InstallationSecret *secret,
-                   uint32_t caps, uint32_t uid)
+                   EffaceableWindow *effaceable, uint32_t caps, uint32_t uid)
     {
         fStore = store;
         fDevice = device;
         fGrace = grace;
         fSecret = secret;
+        fEffaceable = effaceable;
         fCaps = caps;
         fUid = uid;
     }
@@ -3559,7 +4378,15 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *disp, OSObject *target, void *ref) override
     {
+        if (fEffaceable) {
+            if (fEffaceable->hasOwnedHint() && !native_aks_desktop_ready())
+                fEffaceable->clearIfDesktopGone();
+            else if (fEffaceable->needsSyncHint() && native_aks_desktop_ready())
+                fEffaceable->sync();
+        }
         const IOReturn rc = dispatchExternalMethod(selector, args, disp, target, ref);
+        if (fEffaceable && fEffaceable->needsSyncHint() && native_aks_desktop_ready())
+            fEffaceable->sync();
         __atomic_fetch_add(&opd2404_aks_stats[0], 1ULL, __ATOMIC_RELAXED);
         if (rc == kAksUnsupported || rc == kIOReturnUnsupported) {
             __atomic_fetch_add(&opd2404_aks_stats[2], 1ULL, __ATOMIC_RELAXED);
@@ -3694,7 +4521,7 @@ public:
             int32_t req = 0;
             if (!normHandle(args->scalarInput[0], req))
                 return kAksError;
-            if (req == 0 || (req == -3 && fUid == 0)) {
+            if (req == 0 || (req == -3 && fUid < kMinUserUid)) {
                 args->scalarOutput[0] = kSystemHandle;
                 args->scalarOutputCount = 1;
                 return kIOReturnSuccess;
@@ -3826,9 +4653,11 @@ class AppleKeyStore final : public IOService {
     DeviceLock fDevice;
     GracePeriodStore fGrace;
     InstallationSecret fSecret;
+    EffaceableWindow fEffaceable;
 
     void destroy()
     {
+        fEffaceable.destroy();
         fStore.destroy();
         fDevice.destroy();
         fGrace.destroy();
@@ -3856,7 +4685,7 @@ class AppleKeyStore final : public IOService {
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client)
             return kIOReturnNoMemory;
-        client->configure(&fStore, &fDevice, &fGrace, &fSecret, caps, static_cast<uint32_t>(kauth_getuid()));
+        client->configure(&fStore, &fDevice, &fGrace, &fSecret, &fEffaceable, caps, static_cast<uint32_t>(kauth_getuid()));
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
             return kIOReturnError;
@@ -3877,7 +4706,7 @@ public:
     {
         if (!IOService::init(dictionary))
             return false;
-        if (!fStore.init() || !fDevice.init(this) || !fGrace.init() || !fSecret.init()) {
+        if (!fStore.init() || !fDevice.init(this) || !fGrace.init() || !fSecret.init() || !fEffaceable.init()) {
             destroy();
             return false;
         }
@@ -3894,7 +4723,14 @@ public:
             return false;
         }
         registerService();
+        fEffaceable.start();
         return true;
+    }
+
+    void stop(IOService *provider) override
+    {
+        fEffaceable.stop();
+        IOService::stop(provider);
     }
 
     void free() override

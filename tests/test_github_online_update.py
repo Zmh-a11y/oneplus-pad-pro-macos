@@ -174,8 +174,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63")
 
     def test_cli_prerelease_flag_forwarded(self):
-        with patch.object(ota, "perform_online_update") as mocked:
-            rc = ota.main(["--prerelease", "--dry-run", "--cache-dir", tempfile.gettempdir()])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ota, "perform_online_update") as mocked:
+            rc = ota.main(["--prerelease", "--dry-run", "--cache-dir", tmp])
         self.assertEqual(rc, 0)
         self.assertTrue(mocked.call_args.kwargs["allow_prerelease"])
 
@@ -252,7 +252,11 @@ class OnlineUpdateTests(unittest.TestCase):
             tmp.replace(b)
             return True
 
-        with patch.object(sys, "platform", "darwin"), patch.object(ota, "_swap_dirs", side_effect=exchange):
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(os, "sync", create=True),
+            patch.object(ota, "_swap_dirs", side_effect=exchange),
+        ):
             ota._publish_boot(candidate, self.current)
         self.assertTrue((self.current / "new").is_file())
         self.assertTrue((self.previous / "old").is_file())
@@ -333,7 +337,8 @@ class OnlineUpdateTests(unittest.TestCase):
         cache = self.base / "cache"
         cache.mkdir()
         (cache / "kernelcache.decompressed").write_bytes(b"fixture-kc")
-        return [sys.executable, "-I", "-S", "-B", "-u", str(binary), "--yes", "--esp-dir", str(self.esp),
+        py_flags = ["-B", "-u"] if (os.name == "nt" and not Path("/usr/bin/openssl").is_file()) else ["-I", "-S", "-B", "-u"]
+        return [sys.executable, *py_flags, str(binary), "--yes", "--esp-dir", str(self.esp),
                 "--release-dir", str(release), "--cache-dir", str(cache)]
 
     def _old_payloads(self, directory):
@@ -441,8 +446,8 @@ class OnlineUpdateTests(unittest.TestCase):
     def test_local_update_checks_every_present_file_and_all_required_archives(self):
         self._release_and_zipapp(with_extras=True)
         release = self.base / "release"
-        for name in ota._OLD_PAYLOADS:
-            (self.current / name).touch()
+        for name in ("kernel.macho", *ota._OLD_PAYLOADS):
+            (self.current / name).write_bytes(b"ok")
 
         def check():
             return ota.perform_online_update(release_dir=release, dry_run=True, esp_dir=self.esp,
@@ -495,7 +500,11 @@ class OnlineUpdateTests(unittest.TestCase):
     def test_wrong_adt_offset_rejected_before_prelink(self):
         command = self._release_and_zipapp(wrong_offset=True)
         self._old_payloads(self.current / "Payloads")
-        result = subprocess.run(command, cwd=self.base, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(
+            command, cwd=self.base, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ADT", result.stderr)
         self.assertNotIn("PROGRESS 68 prelink", result.stdout)

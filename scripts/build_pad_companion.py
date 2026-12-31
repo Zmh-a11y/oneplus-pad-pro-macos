@@ -21,11 +21,13 @@ else:
 
 SRC = build.ROOT / "userland/pad-companion/PadCompanion.m"
 UPDATE_ENTRY = build.ROOT / "userland/pad-companion/pad-update.py"
+DIAG_SRC = build.ROOT / "userland/pad-companion/pad-diag.sh"
 IDENT = "org.opd2404.companion"
 BINARY = "bin/pad-companion"
 PLIST = "Library/LaunchAgents/org.opd2404.companion.plist"
 UPDATE_BIN = "bin/pad-update"
-OPTIONAL_RESOURCES = (UPDATE_BIN,)
+DIAG_BIN = "bin/pad-diag.sh"
+OPTIONAL_RESOURCES = (UPDATE_BIN, DIAG_BIN)
 
 # 构建单文件自包含 bin/pad-update 所需的纯标准库源码文件清单
 _UPDATE_BUNDLE_FILES = (
@@ -49,6 +51,7 @@ _UPDATE_BUNDLE_FILES = (
     "installer/state.py",
     "scripts/__init__.py",
     "scripts/build_pad_audio_hal.py",
+    "scripts/build_pad_baa_compat.py",
     "scripts/build_pad_boot_switch.py",
     "scripts/build_pad_companion.py",
     "scripts/build_pad_osk.py",
@@ -153,6 +156,13 @@ def main():
     if (build.ROOT / "board.toml").is_file() and UPDATE_ENTRY.is_file():
         upd_bytes = build_self_contained_pad_update(out / UPDATE_BIN)
         files[UPDATE_BIN] = hashlib.sha256(upd_bytes).hexdigest()
+    if DIAG_SRC.is_file():
+        diag_dest = out / DIAG_BIN
+        diag_dest.parent.mkdir(parents=True, exist_ok=True)
+        diag_bytes = DIAG_SRC.read_bytes().replace(b"\r\n", b"\n")
+        diag_dest.write_bytes(diag_bytes)
+        os.chmod(diag_dest, 0o755)
+        files[DIAG_BIN] = hashlib.sha256(diag_bytes).hexdigest()
 
     report = dict(built=True, target="macos27", binary=BINARY, source=SRC.relative_to(build.ROOT).as_posix(),
                   project_version=project_ver, **info, files=files)

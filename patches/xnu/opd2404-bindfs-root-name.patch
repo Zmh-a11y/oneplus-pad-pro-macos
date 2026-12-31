@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Portions of the modified files carry Apple Public Source License Version 2.0 (APSL-2.0) headers.
+# Override va_name (ATTR_CMN_NAME) on bindfs root vnodes with the mount point basename from
+# f_mntonname instead of leaking the backing directory basename (for example "coreos" on
+# /System/Library/CoreServices or "video-plugins" on /System/Library/Video/Plug-Ins), which
+# caused LaunchServices to register system apps under nonexistent paths such as
+# /System/Library/coreos/*.app (DMG -10814, generic icons, wrong Dock handlers).
+# Also bump the stable bindfs FNV-1a salts in bind_vfsops.c to v2 so lossless upgrades
+# expose fresh f_fsid / ATTR_VOL_UUID values and lsd drops stale poisoned .csstore entries.
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -91,6 +91,53 @@ bindfs_default(__unused struct vnop_generic_args * args)
+ 	return ENOTSUP;
+ }
+ 
++static void
++bindfs_fixup_root_name(struct vnode * vp, struct vnode_attr * vap)
++{
++	if (vap == NULL) {
++		return;
++	}
++
++	/*
++	 * Read f_mntonname directly without calling vfs_vnodecovered()/vnode_get()
++	 * so getattr cannot re-enter vnode locks or deadlock during mount teardown.
++	 * This matches calc_varsize() in vfs_attrlist.c.
++	 */
++	struct mount * mp = (vp != NULL) ? vnode_mount(vp) : NULL;
++	struct vfsstatfs * sp = (mp != NULL) ? vfs_statfs(mp) : NULL;
++	if (vap->va_name == NULL || sp == NULL) {
++		VATTR_CLEAR_SUPPORTED(vap, va_name);
++		return;
++	}
++
++	const char * mnton = sp->f_mntonname;
++	size_t pathlen = 0;
++	while (pathlen < MAXPATHLEN && mnton[pathlen] != '\0') {
++		pathlen++;
++	}
++	while (pathlen > 0 && mnton[pathlen - 1] == '/') {
++		pathlen--;
++	}
++	if (pathlen == 0) {
++		VATTR_CLEAR_SUPPORTED(vap, va_name);
++		return;
++	}
++
++	size_t start = pathlen;
++	while (start > 0 && mnton[start - 1] != '/') {
++		start--;
++	}
++	size_t namelen = pathlen - start;
++	if (namelen == 0 || namelen >= MAXPATHLEN) {
++		VATTR_CLEAR_SUPPORTED(vap, va_name);
++		return;
++	}
++
++	memcpy(vap->va_name, mnton + start, namelen);
++	vap->va_name[namelen] = '\0';
++	VATTR_SET_SUPPORTED(vap, va_name);
++}
++
+ static int
+ bindfs_getattr(struct vnop_getattr_args * args)
+ {
+@@ -134,6 +181,12 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 					// The parent of the root is itself
+ 					VATTR_RETURN(args->a_vap, va_parentid, BIND_ROOT_INO);
+ 				}
++				if (VATTR_IS_ACTIVE(args->a_vap, va_name)) {
++					/* Override the backing directory basename (e.g. "coreos") with f_mntonname's basename (e.g. "CoreServices"). */
++					bindfs_fixup_root_name(args->a_vp, args->a_vap);
++				} else if (VATTR_IS_SUPPORTED(args->a_vap, va_name)) {
++					VATTR_CLEAR_SUPPORTED(args->a_vap, va_name);
++				}
+ 			} else if (parent != NULL && vnode_isvroot(parent)) {
+ 				if (VATTR_IS_ACTIVE(args->a_vap, va_parentid)) {
+ 					// This vnode's parent is the root.
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -103,7 +103,7 @@ bindfs_stable_boot_fsid(struct mount *mp)
+ 		return;
+ 	}
+ 	const int maj = major(sp->f_fsid.val[0]);
+-	const uint64_t h = bindfs_fnv1a64("unixnu-bindfs-fsid:", sp->f_mntonname);
++	const uint64_t h = bindfs_fnv1a64("unixnu-bindfs-fsid-v2:", sp->f_mntonname);
+ 	uint32_t minor_id = 0x100000u + (uint32_t)((h ^ (h >> 32)) % 0xE00000u);
+ 	fsid_t tfsid;
+ 	tfsid.val[1] = sp->f_fsid.val[1];
+@@ -120,8 +120,8 @@ bindfs_stable_boot_fsid(struct mount *mp)
+ static void
+ bindfs_stable_boot_uuid(const char *mntonname, uuid_t out)
+ {
+-	const uint64_t hi = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-hi:", mntonname);
+-	const uint64_t lo = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-lo:", mntonname);
++	const uint64_t hi = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-v2-hi:", mntonname);
++	const uint64_t lo = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-v2-lo:", mntonname);
+ 	for (int i = 0; i < 8; ++i) {
+ 		out[i] = (uint8_t)(hi >> (56 - i * 8));
+ 		out[8 + i] = (uint8_t)(lo >> (56 - i * 8));

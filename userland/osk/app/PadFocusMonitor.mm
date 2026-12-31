@@ -17,6 +17,8 @@ constexpr float kAxMessagingTimeoutSec = 0.04f;
 constexpr int64_t kBlankTapHideDebounceMs = 160;
 constexpr CFTimeInterval kDoubleTapMaxGapSec = 0.38;
 constexpr CGFloat kDoubleTapMaxDistPt = 36.0;
+constexpr CFTimeInterval kManualDismissCooldownSec = 0.45;
+constexpr CGFloat kRefocusTapTolerancePt = 14.0;
 
 struct AxSnapshot {
     BOOL ok = NO;
@@ -165,13 +167,17 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     NSUInteger _suppressedElementHash;
     InputContextKind _currentContext;
     NSRect _lastFocusedFrameInScreen;
+    BOOL _focusedFrameIsCaretOnly;
 
     // 已聚焦框双击重唤起检测与手动收起防反弹时间记录
     CFTimeInterval _lastTapSec;
     NSPoint _lastTapPt;
     CFTimeInterval _lastManualDismissSec;
+    CFTimeInterval _lastSoftHideSec;
+    CFTimeInterval _lastForceReopenSec;
     CFTimeInterval _lastImkActivateSec;
     CFTimeInterval _lastExternalTapUpSec;
+    uint64_t _focusEpoch;
 }
 
 - (instancetype)init {
@@ -181,6 +187,9 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _axQueue = dispatch_queue_create("org.opd2404.touchkeyboard.axfocus", attr);
         _currentContext = InputContextKind::Normal;
+        _lastManualDismissSec = -100.0;
+        _lastSoftHideSec = -100.0;
+        _lastForceReopenSec = -100.0;
     }
     return self;
 }
@@ -248,6 +257,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 - (void)stop {
     if (!_started) return;
     _started = NO;
+    ++_focusEpoch;
     [self cancelHideDebounce];
     if (_secureTimer) {
         dispatch_source_cancel(_secureTimer);
@@ -273,12 +283,30 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 #pragma mark - IMK 零 TCC 回调
 
+static BOOL isValidFocusOrCaretRect(NSRect r) {
+    if (NSEqualRects(r, NSZeroRect)) return NO;
+    if (!std::isfinite(r.origin.x) || !std::isfinite(r.origin.y) ||
+        !std::isfinite(r.size.width) || !std::isfinite(r.size.height)) {
+        return NO;
+    }
+    // IMK 客户端常上报零宽垂直光标 (x, y, 0, h)，NSIsEmptyRect() 会误判为空
+    return (r.size.width >= 0.0 && r.size.height > 0.0);
+}
+
+static NSRect normalizedFocusOrCaretRect(NSRect r) {
+    if (!isValidFocusOrCaretRect(r)) return NSZeroRect;
+    if (r.size.width < 2.0) r.size.width = 2.0;
+    return r;
+}
+
 - (void)notifyIMKActivatedTakesText:(BOOL)takesText caretRect:(NSRect)caretRect {
+    ++_focusEpoch;
     [self cancelHideDebounce];
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
     _imkEditable = takesText;
-    if (!NSEqualRects(caretRect, NSZeroRect)) {
-        _lastFocusedFrameInScreen = caretRect;
+    if (isValidFocusOrCaretRect(caretRect)) {
+        _lastFocusedFrameInScreen = normalizedFocusOrCaretRect(caretRect);
+        _focusedFrameIsCaretOnly = (caretRect.size.width < 24.0);
     }
     if ([self syncSecureEventInputForceReopen:NO]) {
         [self probeFocusedElementAsyncForceReopen:NO];
@@ -311,9 +339,10 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 - (void)notifyIMKDeactivated {
     _imkEditable = NO;
+    ++_focusEpoch;
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
     // 结合 IsSecureEventInputEnabled 防止密码框误收起，并统一通知键盘切换至密码保护态
-    if ([self syncSecureEventInputForceReopen:YES]) {
+    if ([self syncSecureEventInputForceReopen:NO]) {
         return;
     }
     [self scheduleBlankHideDebounce];
@@ -323,6 +352,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     _manuallyDismissed = YES;
     _suppressedElementHash = _lastElementHash;
     _lastManualDismissSec = CACurrentMediaTime();
+    ++_focusEpoch;
 }
 
 - (void)refreshContextAsync {
@@ -331,11 +361,12 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 #pragma mark - SecureEventInput 与空白点击防抖 / 双击重唤起
 
-// 统一密码态切换入口：确保任意路径首次观测到 SecureEventInput 激活时都立即通知键盘清空候选与缓冲
+// 统一密码态切换入口：确保任意路径首次观测到 SecureEventInput 激活或强制重唤起时立即通知键盘
 - (BOOL)syncSecureEventInputForceReopen:(BOOL)forceReopen {
     const BOOL nowSecure = IsSecureEventInputEnabled() ? YES : NO;
     if (nowSecure) {
-        const BOOL needNotify = (!_secureActive || _currentContext != InputContextKind::Password);
+        const BOOL transitioned = (!_secureActive || _currentContext != InputContextKind::Password);
+        const BOOL needNotify = (forceReopen || transitioned);
         _secureActive = YES;
         _currentContext = InputContextKind::Password;
         [self cancelHideDebounce];
@@ -346,7 +377,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
                       didUpdateEditable:YES
                                 context:InputContextKind::Password
                            focusedFrame:_lastFocusedFrameInScreen
-                            forceReopen:forceReopen];
+                            forceReopen:(forceReopen || transitioned)];
         }
         return YES;
     }
@@ -363,21 +394,128 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 }
 
 - (void)pollSecureEventInput {
-    [self syncSecureEventInputForceReopen:YES];
+    [self syncSecureEventInputForceReopen:NO];
+}
+
+- (BOOL)pointHitsCachedFocusedField:(NSPoint)loc {
+    if (!isValidFocusOrCaretRect(_lastFocusedFrameInScreen)) return NO;
+    const NSRect cached = normalizedFocusOrCaretRect(_lastFocusedFrameInScreen);
+    if (_focusedFrameIsCaretOnly) {
+        // 无 AX 权限下 IMK 仅返回光标小框，收敛在局部克制邻域内防止同行按钮或空白处误弹键盘
+        const CGFloat vertPad = (cached.size.height * 0.9 > kRefocusTapTolerancePt)
+            ? (cached.size.height * 0.9)
+            : kRefocusTapTolerancePt;
+        const NSRect lineBox = NSMakeRect(
+            cached.origin.x - 36.0,
+            cached.origin.y - vertPad,
+            cached.size.width + 36.0 + 120.0,
+            cached.size.height + vertPad * 2.0);
+        return NSPointInRect(loc, lineBox);
+    }
+    return NSPointInRect(loc, NSInsetRect(cached, -kRefocusTapTolerancePt, -kRefocusTapTolerancePt));
+}
+
+- (BOOL)pointHitsStrictDismissExemptRect:(NSPoint)loc {
+    if (!isValidFocusOrCaretRect(_lastFocusedFrameInScreen)) return NO;
+    const NSRect cached = normalizedFocusOrCaretRect(_lastFocusedFrameInScreen);
+    if (_focusedFrameIsCaretOnly) {
+        const CGFloat vertPad = (cached.size.height * 0.9 > kRefocusTapTolerancePt)
+            ? (cached.size.height * 0.9)
+            : kRefocusTapTolerancePt;
+        const NSRect strictBox = NSMakeRect(
+            cached.origin.x - 28.0,
+            cached.origin.y - vertPad,
+            cached.size.width + 56.0,
+            cached.size.height + vertPad * 2.0);
+        return NSPointInRect(loc, strictBox);
+    }
+    return NSPointInRect(loc, NSInsetRect(cached, -kRefocusTapTolerancePt, -kRefocusTapTolerancePt));
+}
+
+- (void)probeAxEditableAtScreenPoint:(NSPoint)loc fallbackCached:(BOOL)fallbackCached {
+    const uint64_t reqEpoch = _focusEpoch;
+    NSScreen *primary = NSScreen.screens.firstObject ?: NSScreen.mainScreen;
+    const CGFloat screenH = primary ? primary.frame.size.height : 0.0;
+    if (screenH <= 0.0) {
+        if (fallbackCached && [self pointHitsCachedFocusedField:loc]) {
+            _manuallyDismissed = NO;
+            _suppressedElementHash = 0;
+            _lastForceReopenSec = CACurrentMediaTime();
+            [self probeFocusedElementAsyncForceReopen:YES];
+        }
+        return;
+    }
+    const float axX = static_cast<float>(loc.x);
+    const float axY = static_cast<float>(screenH - loc.y);
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(_axQueue, ^{
+        BOOL hitEditable = NO;
+        BOOL axTimedOut = NO;
+        AXUIElementRef sysWide = AXUIElementCreateSystemWide();
+        if (sysWide) {
+            AXUIElementSetMessagingTimeout(sysWide, kAxMessagingTimeoutSec);
+            AXUIElementRef elem = NULL;
+            const AXError err = AXUIElementCopyElementAtPosition(sysWide, axX, axY, &elem);
+            if (err == kAXErrorSuccess && elem) {
+                AXUIElementRef cur = elem;
+                CFRetain(cur);
+                for (int depth = 0; depth < 3 && cur && !hitEditable; ++depth) {
+                    AXUIElementSetMessagingTimeout(cur, kAxMessagingTimeoutSec);
+                    NSString *role = copyAxStringAttr(cur, kAXRoleAttribute);
+                    NSString *subrole = copyAxStringAttr(cur, kAXSubroleAttribute);
+                    const BOOL axEditableAttr = copyAxBoolAttr(cur, CFSTR("AXEditable"));
+                    if (opd2404_osk_is_text_input_role(
+                            role.UTF8String, subrole.UTF8String, axEditableAttr ? true : false)) {
+                        hitEditable = YES;
+                        break;
+                    }
+                    CFTypeRef parentRef = NULL;
+                    if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentRef) == kAXErrorSuccess &&
+                        parentRef && CFGetTypeID(parentRef) == AXUIElementGetTypeID()) {
+                        CFRelease(cur);
+                        cur = (AXUIElementRef)parentRef;
+                    } else {
+                        if (parentRef) CFRelease(parentRef);
+                        break;
+                    }
+                }
+                if (cur) CFRelease(cur);
+                CFRelease(elem);
+            } else if (err == kAXErrorCannotComplete) {
+                axTimedOut = YES;
+            }
+            CFRelease(sysWide);
+        } else {
+            axTimedOut = YES;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
+            const BOOL shouldReopen = hitEditable || (axTimedOut && fallbackCached && [strong pointHitsCachedFocusedField:loc]);
+            if (!shouldReopen) return;
+            strong->_manuallyDismissed = NO;
+            strong->_suppressedElementHash = 0;
+            strong->_lastForceReopenSec = CACurrentMediaTime();
+            [strong probeFocusedElementAsyncForceReopen:YES];
+        });
+    });
 }
 
 - (void)handleBackgroundDirectTouch {
-    // 手动收起后的短窗口内跳过补发激活事件，防止触控余波把键盘重新顶出
-    if (_manuallyDismissed && (CACurrentMediaTime() - _lastManualDismissSec) < 0.85) {
+    const CFTimeInterval now = CACurrentMediaTime();
+    // 手动收起后的短窗口内跳过补发激活事件，防止触控余波把键盘重新顶出；
+    // 直触回调不携带实时手指坐标，严禁读取陈旧的 [NSEvent mouseLocation] 强行解除手动收起抑制。
+    if (_manuallyDismissed && (now - _lastManualDismissSec) < 0.85) {
         return;
     }
     // 无 AX 权限且默认关闭合成鼠标时，后台触控事件可零 TCC 感知用户点击屏幕
+    const uint64_t reqEpoch = _focusEpoch;
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
     __weak __typeof__(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
                    dispatch_get_main_queue(), ^{
         __strong __typeof__(weakSelf) strong = weakSelf;
-        if (!strong || !strong->_started) return;
+        if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
         [strong syncSecureEventInputForceReopen:NO];
         [strong probeFocusedElementAsyncForceReopen:NO];
     });
@@ -386,7 +524,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             __strong __typeof__(weakSelf) strong = weakSelf;
-            if (!strong || !strong->_started) return;
+            if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
             NSRunningApplication *frontApp = NSWorkspace.sharedWorkspace.frontmostApplication;
             if (!frontApp) return;
             const pid_t front = frontApp.processIdentifier;
@@ -405,6 +543,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
 - (void)handleExternalPointerDownAt:(NSPoint)loc now:(CFTimeInterval)now clickCount:(NSInteger)clickCount {
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
+    ++_focusEpoch;
     // 键盘区域外点击可能切换输入框或重定位光标/选区，立即失效历史 QuickType 词缓冲
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
 
@@ -415,10 +554,35 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     _lastTapPt = loc;
 
     if (isDoubleTap) {
-        // 已聚焦文本框双击重唤起：解除手动收起抑制
-        _manuallyDismissed = NO;
-        _suppressedElementHash = 0;
-        [self probeFocusedElementAsyncForceReopen:YES];
+        if (_manuallyDismissed && (now - _lastManualDismissSec) < kManualDismissCooldownSec) {
+            return;
+        }
+        // 双击重唤起须校验目标确为可编辑控件（有 AX 权限做实点探测，无权限须命中聚焦输入区）
+        if (AXIsProcessTrusted()) {
+            [self probeAxEditableAtScreenPoint:loc fallbackCached:YES];
+        } else if ((_imkEditable || _secureActive) && [self pointHitsCachedFocusedField:loc]) {
+            _manuallyDismissed = NO;
+            _suppressedElementHash = 0;
+            _lastForceReopenSec = now;
+            [self probeFocusedElementAsyncForceReopen:YES];
+        }
+        return;
+    }
+
+    // 手动收起后过了防反弹冷却期，单击同一已聚焦输入框区域应立即重新唤起键盘
+    if (_manuallyDismissed && (now - _lastManualDismissSec) >= kManualDismissCooldownSec) {
+        if (AXIsProcessTrusted()) {
+            // 有 AX 权限时始终以实点元素探测为准（仅在 AX 超时时回退缓存框），避免页面滚动后旧缓存框失准或误弹
+            [self probeAxEditableAtScreenPoint:loc fallbackCached:YES];
+        } else {
+            const BOOL insideFocusedBox = [self pointHitsCachedFocusedField:loc];
+            if (insideFocusedBox && (_imkEditable || _secureActive)) {
+                _manuallyDismissed = NO;
+                _suppressedElementHash = 0;
+                _lastForceReopenSec = now;
+                [self probeFocusedElementAsyncForceReopen:YES];
+            }
+        }
     }
 }
 
@@ -426,19 +590,48 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
     const CFTimeInterval tapSec = CACurrentMediaTime();
     _lastExternalTapUpSec = tapSec;
-    if (!AXIsProcessTrusted() && [self.delegate focusMonitorCanAutoDismissOnExternalTap:self]) {
-        __weak __typeof__(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            __strong __typeof__(weakSelf) strong = weakSelf;
-            if (!strong || !strong->_started) return;
-            if (strong->_lastExternalTapUpSec != tapSec) return;
-            if (strong->_lastImkActivateSec >= tapSec) return;
-            if ([strong syncSecureEventInputForceReopen:NO]) return;
-            if (![strong.delegate focusMonitorCanAutoDismissOnExternalTap:strong]) return;
-            strong->_imkEditable = NO;
-            [strong scheduleBlankHideDebounce];
-        });
+    const BOOL insideFocusedBox = [self pointHitsCachedFocusedField:loc];
+    const BOOL insideDismissExempt = [self pointHitsStrictDismissExemptRect:loc];
+    if (!AXIsProcessTrusted()) {
+        // 刚由按下事件或直触触发强制重唤起时，跳过本次抬手的外点自动收起竞态
+        if ((tapSec - _lastForceReopenSec) < kManualDismissCooldownSec) {
+            return;
+        }
+        // 无 AX 权限路径下，单击已聚焦输入框且已过冷却窗口时解除手动收起抑制并唤起键盘
+        if (_manuallyDismissed && (_imkEditable || _secureActive) && insideFocusedBox &&
+            (tapSec - _lastManualDismissSec) >= kManualDismissCooldownSec) {
+            _manuallyDismissed = NO;
+            _suppressedElementHash = 0;
+            _lastForceReopenSec = tapSec;
+            [self probeFocusedElementAsyncForceReopen:YES];
+            return;
+        }
+        if ([self.delegate focusMonitorCanAutoDismissOnExternalTap:self] && !insideDismissExempt) {
+            const uint64_t tapEpoch = _focusEpoch;
+            __weak __typeof__(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong __typeof__(weakSelf) strong = weakSelf;
+                if (!strong || !strong->_started || strong->_focusEpoch != tapEpoch) return;
+                if (strong->_lastExternalTapUpSec != tapSec) return;
+                if (strong->_lastManualDismissSec >= tapSec || strong->_lastSoftHideSec >= tapSec) return;
+                if (strong->_lastImkActivateSec >= tapSec) return;
+                if ((CACurrentMediaTime() - strong->_lastForceReopenSec) < kManualDismissCooldownSec) return;
+                if ([strong syncSecureEventInputForceReopen:NO]) return;
+                if (![strong.delegate focusMonitorCanAutoDismissOnExternalTap:strong]) return;
+                // 无 AX 权限路径下仅软隐藏键盘，保留 _imkEditable 由真实 IMK 失活清零，避免同框移光标后无法重唤起
+                strong->_manuallyDismissed = YES;
+                strong->_suppressedElementHash = strong->_lastElementHash;
+                strong->_lastSoftHideSec = CACurrentMediaTime();
+                ++strong->_focusEpoch;
+                [strong cancelHideDebounce];
+                [strong.delegate focusMonitor:strong
+                            didUpdateEditable:NO
+                                      context:strong->_currentContext
+                                 focusedFrame:NSZeroRect
+                                  forceReopen:NO];
+            });
+        }
     }
     [self probeFocusedElementAsyncForceReopen:NO];
 }
@@ -456,7 +649,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     _hideDebounceBlock = dispatch_block_create(static_cast<dispatch_block_flags_t>(0), ^{
         __strong __typeof__(weakSelf) strong = weakSelf;
         if (!strong) return;
-        if ([strong syncSecureEventInputForceReopen:YES]) {
+        if ([strong syncSecureEventInputForceReopen:NO]) {
             return;
         }
         if (!strong->_imkEditable && !strong->_axEditable) {
@@ -487,17 +680,20 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
                                                  : (zhActive ? InputContextKind::CJK : InputContextKind::Normal));
         _currentContext = fallbackCtx;
         if (!secureNow && _imkEditable) {
-            [self.delegate focusMonitor:self
-                      didUpdateEditable:YES
-                                context:fallbackCtx
-                           focusedFrame:_lastFocusedFrameInScreen
-                            forceReopen:forceReopen];
+            if (!_manuallyDismissed || forceReopen) {
+                [self.delegate focusMonitor:self
+                          didUpdateEditable:YES
+                                    context:fallbackCtx
+                               focusedFrame:_lastFocusedFrameInScreen
+                                forceReopen:forceReopen];
+            }
         } else if (!secureNow && !_imkEditable) {
             [self scheduleBlankHideDebounce];
         }
         return;
     }
 
+    const uint64_t reqEpoch = _focusEpoch;
     __weak __typeof__(self) weakSelf = self;
     dispatch_async(_axQueue, ^{
         AxSnapshot snap;
@@ -531,7 +727,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
 
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong __typeof__(weakSelf) strong = weakSelf;
-            if (!strong || !strong->_started) return;
+            if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
             [strong applyAxSnapshot:snap forceReopen:forceReopen];
         });
     });
@@ -548,6 +744,7 @@ static NSRect convertTopLeftToAppKitScreen(CGRect topLeftRect) {
     const NSRect appKitRect = convertTopLeftToAppKitScreen(snap.topLeftFrame);
     if (!NSEqualRects(appKitRect, NSZeroRect)) {
         _lastFocusedFrameInScreen = appKitRect;
+        _focusedFrameIsCaretOnly = NO;
     }
 
     const BOOL focusElementChanged = (snap.elementHash != 0 && snap.elementHash != _lastElementHash);

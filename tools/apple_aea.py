@@ -302,15 +302,20 @@ def _drain(jobs, out, done, digest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("inspect", "fetch-key", "decrypt"))
+    parser.add_argument("action", choices=("inspect", "fetch-key", "verify-key", "decrypt"))
     parser.add_argument("source", help="归档路径，- 表示标准输入")
     parser.add_argument("-o", "--output", default="-", help="目标路径，- 表示标准输出")
     parser.add_argument("--input-size", type=int, help="从标准输入解密时的归档字节数")
-    parser.add_argument("--proxy", help="HTTP(S) 代理地址")
+    parser.add_argument("--proxy", help="HTTP(S) 代理地址，direct 表示强制直连")
     parser.add_argument("--key-file", type=Path, help="本地 FCS PEM")
     parser.add_argument("--expected-sha256", help="明文摘要")
     args = parser.parse_args()
-    proxies = {"http": args.proxy, "https": args.proxy} if args.proxy else None
+    if args.proxy in ("direct", ""):
+        proxies = {}
+    elif args.proxy:
+        proxies = {"http": args.proxy, "https": args.proxy}
+    else:
+        proxies = None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler(proxies), AppleRedirect())
     stdin = args.source == "-"
     with nullcontext(sys.stdin.buffer) if stdin else open(args.source, "rb") as stream:
@@ -319,15 +324,19 @@ def main():
             print(json.dumps(dict(profile=profile, fields=sorted(values),
                                   fcs_url=values.get("com.apple.wkms.fcs-key-url", b"").decode())))
             return
-        if args.action == "decrypt" and serialization is None:
-            parser.error("解密需要 cryptography，请先运行 python -m pip install cryptography")
+        if args.action in ("verify-key", "decrypt") and serialization is None:
+            parser.error("验密或解密需要 cryptography，请先运行 python -m pip install cryptography")
+        if args.action in ("verify-key", "decrypt") and (profile & 0xFFFFFF != PROFILE_SYMMETRIC):
+            raise Invalid("不支持该 AEA 配置")
         size = args.input_size if stdin else os.fstat(stream.fileno()).st_size
         if args.action == "decrypt" and not size:
             parser.error("从标准输入解密时需要 --input-size")
         pem = args.key_file.read_bytes() if args.key_file else fcs_key_pem(values, opener.open)
+        if args.action == "verify-key":
+            archive_key(values, pem)
 
         def write(out):
-            if args.action == "fetch-key":
+            if args.action in ("fetch-key", "verify-key"):
                 out.write(pem)
                 return
             digest = decrypt(stream, out, archive_key(values, pem), profile, auth, size)

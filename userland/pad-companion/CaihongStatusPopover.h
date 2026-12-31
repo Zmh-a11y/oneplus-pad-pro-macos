@@ -37,8 +37,14 @@ typedef struct {
     BOOL updatingOnline;
     int otaPercent;
     int otaRunState; /* 0=idle, 1=running, 2=done, 3=error, 4=cancelled */
+    BOOL isRollback;
     PadUpdateState updateState;
     BOOL expandDetails;
+    int touchMode;
+    int pogoPalmMs;
+    BOOL touchWakeEnabled;
+    int perfProfile;
+    int autoSleepDelaySec;
     double refreshIntervalSec;
     CaihongBarDisplayPrefs barPrefs;
 } CaihongPanelControlState;
@@ -59,12 +65,19 @@ typedef struct {
 - (void)popoverSetTorchPercent:(int)percent;
 - (void)popoverSetNightShiftKelvin:(int)kelvin;
 - (void)popoverSetChargeLimitPercent:(int)percent;
+- (void)popoverSetTouchMode:(int)mode;
+- (void)popoverSetPogoPalmMs:(int)ms;
+- (void)popoverToggleTouchWake;
+- (void)popoverSetPerfProfile:(int)profile;
+- (void)popoverSetAutoSleepDelaySec:(int)seconds;
 - (void)popoverSetPanelAutoMinHz:(int)hz;
 - (void)popoverSetPanelHz:(int)hz;
 - (void)popoverToggleBetaChannel;
 - (void)popoverCheckUpdatesNow;
 - (void)popoverOnlineUpgradeNow;
 - (void)popoverShowUpdateWindow;
+- (void)popoverClearOtaState;
+- (void)popoverRetryRollback;
 - (void)popoverShowMaintenanceGuide;
 - (void)popoverExportDiagnostics;
 - (void)popoverRestartToTarget:(NSString *)target;
@@ -214,6 +227,10 @@ static inline NSTextField *CaihongMakeLabel(NSString *text, NSFont *font, NSColo
     return self;
 }
 - (BOOL)isFlipped { return YES; }
+- (void)setCustomFillColor:(NSColor *)customFillColor {
+    _customFillColor = customFillColor;
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect bounds = NSInsetRect(self.bounds, 0.5, 0.5);
@@ -464,7 +481,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
     for (unsigned i = 0u; i < count; ++i) {
         double ratio = vals[i] / peak;
-        if (ratio < 0.0) ratio = 0.0;
+        if (!isfinite(ratio) || ratio < 0.0) ratio = 0.0;
         if (ratio > 1.0) ratio = 1.0;
         NSPoint pt = NSMakePoint(startX + stepX * (CGFloat)i, 2.0 + (CGFloat)ratio * h);
         if (i == 0u) {
@@ -685,6 +702,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
              nextBootLabel:(NSString *)nextBootLabel
          hasPendingBootReq:(BOOL)hasPendingBoot;
 - (void)setCustomizeMode:(BOOL)customize;
+- (void)resetTransientLayoutStateAndRebuild:(BOOL)rebuild;
 @property (nonatomic, assign) BOOL transitioning;
 @property (nonatomic, readonly) BOOL isLiveScrolling;
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen;
@@ -772,10 +790,12 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _scrollView.drawsBackground = NO;
     _scrollView.hasVerticalScroller = YES;
     _scrollView.autohidesScrollers = YES;
+    _scrollView.scrollerStyle = NSScrollerStyleOverlay;
     _scrollView.borderType = NSNoBorder;
     _scrollView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _scrollView.wantsLayer = YES;
     _scrollView.contentView.wantsLayer = YES;
+    _scrollView.contentView.copiesOnScroll = NO;
 
     _contentView = [[CaihongFlippedView alloc] initWithFrame:NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, 560.0)];
     _contentView.wantsLayer = YES;
@@ -806,6 +826,27 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _scrollEndGen += 1u;
 }
 
+- (void)viewWillAppear {
+    [super viewWillAppear];
+    [self resetTransientLayoutStateAndRebuild:YES];
+}
+
+- (void)viewDidDisappear {
+    [super viewDidDisappear];
+    [self resetTransientLayoutStateAndRebuild:NO];
+}
+
+- (void)resetTransientLayoutStateAndRebuild:(BOOL)rebuild {
+    _scrollEndGen += 1u;
+    _liveScrolling = NO;
+    _layoutPending = NO;
+    if (rebuild) {
+        _lastLayoutKey = nil;
+        if (!self.isViewLoaded) (void)self.view;
+        [self rebuildLayout];
+    }
+}
+
 - (void)handleDidEndLiveScroll:(NSNotification *)notification {
     (void)notification;
     uint64_t gen = ++_scrollEndGen;
@@ -814,9 +855,11 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         __strong typeof(weakSelf) owner = weakSelf;
         if (!owner || owner->_scrollEndGen != gen) return;
         owner->_liveScrolling = NO;
-        if (owner->_contentView.window.isVisible && owner->_layoutPending) {
+        if (owner->_layoutPending) {
             owner->_layoutPending = NO;
-            [owner refreshLayoutWhenIdle];
+            if (owner->_contentView.window.isVisible) {
+                [owner refreshLayoutWhenIdle];
+            }
         }
     });
 }
@@ -854,13 +897,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 - (NSString *)currentLayoutKey {
     return [NSString stringWithFormat:
-        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d",
+        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d|s%d|m%d|t%d|g%d|w%d",
         _customizeMode ? 1 : 0,
         _ctrl.expandDetails ? 1 : 0,
         _ctrl.bootStatusKnown ? 1 : 0,
         _hasPendingBoot ? 1 : 0,
         _nextBootLabel ?: @"",
         _ctrl.otaRunState,
+        _ctrl.isRollback ? 1 : 0,
         _ctrl.updatingOnline ? 1 : 0,
         _ctrl.checkingUpdate ? 1 : 0,
         (int)_ctrl.updateState,
@@ -892,7 +936,12 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         _snap.pencil.attached ? 1 : 0,
         _snap.battery.external_power ? 1 : 0,
         _snap.memory.valid ? 1 : 0,
-        _snap.crashlogHasPanic ? 1 : 0];
+        _snap.crashlogHasPanic ? 1 : 0,
+        opd2404_auto_sleep_bucket_sec(_ctrl.autoSleepDelaySec),
+        opd2404_perf_profile_bucket(_ctrl.perfProfile),
+        opd2404_touch_mode_bucket(_ctrl.touchMode),
+        opd2404_pogo_palm_bucket_ms(_ctrl.pogoPalmMs),
+        _ctrl.touchWakeEnabled ? 1 : 0];
 }
 
 - (void)clearDynamicViewRefs {
@@ -1167,22 +1216,17 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     if (_memBar) {
         _memBar.primaryColor = memColor;
         _memBar.secondaryColor = [memColor colorWithAlphaComponent:0.38];
-        if (_snap.memory.valid && _snap.memory.total_bytes > 0u) {
-            double activeWired = (double)(_snap.memory.app_bytes + _snap.memory.wired_bytes) / (double)_snap.memory.total_bytes;
-            double comp = (double)_snap.memory.compressed_bytes / (double)_snap.memory.total_bytes;
-            _memBar.primaryFraction = activeWired;
-            _memBar.secondaryFraction = comp;
-        } else {
-            _memBar.primaryFraction = 0.0;
-            _memBar.secondaryFraction = 0.0;
-        }
+        double primaryFrac = 0.0, secondaryFrac = 0.0;
+        opd2404_memory_bar_fractions(_snap.memory, &primaryFrac, &secondaryFrac);
+        _memBar.primaryFraction = primaryFrac;
+        _memBar.secondaryFraction = secondaryFrac;
         [_memBar setNeedsDisplay:YES];
     }
     if (_memFootLbl) {
         char usedGb[24] = {0}, totGb[24] = {0};
         _memFootLbl.stringValue = _snap.memory.valid
             ? [NSString stringWithFormat:@"%s / %s",
-               opd2404_format_memory_gb(_snap.memory.used_bytes, usedGb, sizeof(usedGb)),
+               opd2404_format_memory_gb(opd2404_memory_display_used_bytes(_snap.memory), usedGb, sizeof(usedGb)),
                opd2404_format_memory_gb(_snap.memory.total_bytes, totGb, sizeof(totGb))]
             : @"-- / -- GB";
     }
@@ -1328,7 +1372,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     if (_otaStageLbl) {
         _otaStageLbl.stringValue = (_otaStage.length > 0)
             ? _otaStage
-            : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent];
+            : (_ctrl.isRollback
+               ? [NSString stringWithFormat:[self L:@"正在回退至上一引导版本 (%d%%)…" en:@"Rolling back (%d%%)…"], _ctrl.otaPercent]
+               : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent]);
     }
 }
 
@@ -1336,10 +1382,11 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     if (_layoutPending) return;
     if (self.transitioning || _liveScrolling || (_contentView.window.isVisible && CaihongInteractionInProgress())) {
         _layoutPending = YES;
+        uint64_t gen = _scrollEndGen;
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) owner = weakSelf;
-            if (!owner || owner->_liveScrolling) return;
+            if (!owner || owner->_scrollEndGen != gen || owner->_liveScrolling) return;
             owner->_layoutPending = NO;
             if (owner->_contentView.window.isVisible) [owner refreshLayoutWhenIdle];
         });
@@ -1577,19 +1624,17 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     CaihongCapsuleBarView *memBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 40.0, halfW - 20.0, 10.0)];
     memBar.primaryColor = memColor;
     memBar.secondaryColor = [memColor colorWithAlphaComponent:0.38];
-    if (_snap.memory.valid && _snap.memory.total_bytes > 0u) {
-        double activeWired = (double)(_snap.memory.app_bytes + _snap.memory.wired_bytes) / (double)_snap.memory.total_bytes;
-        double comp = (double)_snap.memory.compressed_bytes / (double)_snap.memory.total_bytes;
-        memBar.primaryFraction = activeWired;
-        memBar.secondaryFraction = comp;
-    }
+    double memPrimaryFrac = 0.0, memSecondaryFrac = 0.0;
+    opd2404_memory_bar_fractions(_snap.memory, &memPrimaryFrac, &memSecondaryFrac);
+    memBar.primaryFraction = memPrimaryFrac;
+    memBar.secondaryFraction = memSecondaryFrac;
     [memCard addSubview:memBar];
     _memBar = memBar;
 
     char usedGb[24] = {0}, totGb[24] = {0};
     NSString *memFootLStr = _snap.memory.valid
         ? [NSString stringWithFormat:@"%s / %s",
-           opd2404_format_memory_gb(_snap.memory.used_bytes, usedGb, sizeof(usedGb)),
+           opd2404_format_memory_gb(opd2404_memory_display_used_bytes(_snap.memory), usedGb, sizeof(usedGb)),
            opd2404_format_memory_gb(_snap.memory.total_bytes, totGb, sizeof(totGb))]
         : @"-- / -- GB";
     NSTextField *memFootL = CaihongMakeLabel(memFootLStr,
@@ -1842,7 +1887,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     y = [self buildUpdateCardAtY:y width:fullW];
 
     /* --------------------------------------------------------------------
-     * 8. 系统切换卡片（Android / UEFI 启动菜单 / Fastboot / 关机）
+     * 8. 系统切换卡片（Android / 启动菜单 / Fastboot / 关机）
      * -------------------------------------------------------------------- */
     y = [self buildBootSwitchCardAtY:y width:fullW];
 
@@ -1968,6 +2013,36 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                            action:@selector(onSegOskModeChanged:)
                            toCard:card atY:cy width:fullW];
 
+    /* 触控输入模式分段条（直触 / 触控板） */
+    cy = [self addSegmentRowTitle:[self L:@"触控模式" en:@"Touch Mode"]
+                           labels:@[[self L:@"直触" en:@"Direct"], [self L:@"触控板" en:@"Trackpad"]]
+                         selected:opd2404_touch_mode_bucket(_ctrl.touchMode)
+                           action:@selector(onSegTouchModeChanged:)
+                           toCard:card atY:cy width:fullW];
+
+    /* 磁吸键盘打字防误触分段条（关 / 标准 / 加强） */
+    {
+        int palmMs = opd2404_pogo_palm_bucket_ms(_ctrl.pogoPalmMs);
+        NSInteger palmSel = (palmMs == 0) ? 0 : (palmMs == 300 ? 1 : 2);
+        cy = [self addSegmentRowTitle:[self L:@"打字防误触" en:@"Palm Reject"]
+                               labels:@[[self L:@"关" en:@"Off"], [self L:@"标准" en:@"Standard"],
+                                        [self L:@"加强" en:@"Strong"]]
+                             selected:palmSel
+                               action:@selector(onSegPogoPalmChanged:)
+                               toCard:card atY:cy width:fullW];
+    }
+
+    /* 息屏点触亮屏开关 */
+    {
+        NSButton *wakeChk = [NSButton checkboxWithTitle:[self L:@"息屏点触亮屏" en:@"Tap screen to wake"]
+                                                 target:self action:@selector(onToggleTouchWake:)];
+        wakeChk.state = _ctrl.touchWakeEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+        wakeChk.font = [NSFont systemFontOfSize:11.0];
+        wakeChk.frame = NSMakeRect(10.0, cy + 2.0, fullW - 20.0, 18.0);
+        [card addSubview:wakeChk];
+        cy += 22.0;
+    }
+
     /* 旋屏自动收拢越界窗口与立即整理 */
     {
         NSButton *fitChk = [NSButton checkboxWithTitle:[self L:@"旋屏自动收拢窗口" en:@"Auto-fit windows on rotate"]
@@ -2040,6 +2115,29 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                toCard:card atY:cy width:fullW];
     }
 
+    /* 性能与温控模式分段条（节能 / 均衡 / 性能） */
+    {
+        int perf = opd2404_perf_profile_bucket(_ctrl.perfProfile);
+        cy = [self addSegmentRowTitle:[self L:@"性能模式" en:@"Power Mode"]
+                               labels:@[[self L:@"节能" en:@"Eco"], [self L:@"均衡" en:@"Balanced"],
+                                        [self L:@"性能" en:@"Boost"]]
+                             selected:perf
+                               action:@selector(onSegPerfProfileChanged:)
+                               toCard:card atY:cy width:fullW];
+    }
+
+    /* 息屏自动深睡延迟分段条 */
+    {
+        int sleepSec = opd2404_auto_sleep_bucket_sec(_ctrl.autoSleepDelaySec);
+        NSInteger sel = (sleepSec == 0) ? 0 : (sleepSec == 10 ? 1 : (sleepSec == 30 ? 2 : 3));
+        cy = [self addSegmentRowTitle:[self L:@"息屏深睡" en:@"Auto Sleep"]
+                               labels:@[[self L:@"关" en:@"Off"], [self L:@"10秒" en:@"10s"],
+                                        [self L:@"30秒" en:@"30s"], [self L:@"60秒" en:@"60s"]]
+                             selected:sel
+                               action:@selector(onSegAutoSleepChanged:)
+                               toCard:card atY:cy width:fullW];
+    }
+
     /* 磁吸键盘 Mac 键位与软键盘焦点联动开关行 */
     {
         NSString *macTitle = _snap.hasPogoMacKeys
@@ -2099,13 +2197,19 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
     NSString *statusTitle = [self L:@"系统更新与维护" en:@"Updates & Maintenance"];
     if (_ctrl.updatingOnline || _ctrl.otaRunState == 1) {
-        statusTitle = [self L:@"正在从 GitHub 在线更新…" en:@"Updating from GitHub…"];
+        statusTitle = _ctrl.isRollback
+            ? [self L:@"正在回退至上一引导版本…" en:@"Rolling Back Previous Boot…"]
+            : [self L:@"正在在线更新系统…" en:@"Updating System…"];
     } else if (_ctrl.otaRunState == 2) {
-        statusTitle = [self L:@"更新已完成，待重启生效" en:@"Update Ready to Restart"];
+        statusTitle = _ctrl.isRollback
+            ? [self L:@"已回退至上一引导版本，待重启生效" en:@"Rollback Ready to Restart"]
+            : [self L:@"新版本已写入，待重启生效" en:@"Update Ready to Restart"];
     } else if (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4) {
-        statusTitle = [self L:@"更新已暂停（可断点续传）" en:@"Update Paused (Resumable)"];
+        statusTitle = _ctrl.isRollback
+            ? [self L:@"版本回退未完成" en:@"Rollback Incomplete"]
+            : [self L:@"更新已暂停（可断点续传）" en:@"Update Paused (Resumable)"];
     } else if (_ctrl.checkingUpdate) {
-        statusTitle = [self L:@"正在检查 GitHub Releases…" en:@"Checking GitHub Releases…"];
+        statusTitle = [self L:@"正在检查更新…" en:@"Checking for Updates…"];
     } else if (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0) {
         statusTitle = [NSString stringWithFormat:[self L:@"发现新版本 %@" en:@"Update Available: %@"], _checkedTag];
     } else if (_ctrl.updateState == PAD_UPDATE_STATE_UP_TO_DATE && _checkedTag.length > 0) {
@@ -2126,7 +2230,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [card addSubview:betaChk];
     cy += 22.0;
 
-    /* GitHub OTA 实时下载/安装进度条（运行中、暂停可续传与完成待重启均显示） */
+    /* GitHub OTA 实时下载/安装或回退进度条 */
     if (_ctrl.updatingOnline || _ctrl.otaRunState >= 1) {
         CaihongCapsuleBarView *otaBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 8.0)];
         otaBar.primaryFraction = (_ctrl.otaRunState == 2) ? 1.0 : fmax(0.04, fmin(1.0, (double)_ctrl.otaPercent / 100.0));
@@ -2140,7 +2244,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
         NSString *stageTxt = (_otaStage.length > 0)
             ? _otaStage
-            : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent];
+            : (_ctrl.isRollback
+               ? [NSString stringWithFormat:[self L:@"正在回退至上一引导版本 (%d%%)…" en:@"Rolling back (%d%%)…"], _ctrl.otaPercent]
+               : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent]);
         NSTextField *stageLbl = CaihongMakeLabel(stageTxt, [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
                                                  [NSColor secondaryLabelColor], NSTextAlignmentLeft);
         stageLbl.frame = NSMakeRect(10.0, cy, fullW - 20.0, 15.0);
@@ -2152,68 +2258,105 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     CGFloat btnW = (fullW - 20.0 - 8.0) * 0.5;
     BOOL canUpgrade = (_ctrl.updateState == PAD_UPDATE_STATE_AVAILABLE && _checkedTag.length > 0);
     BOOL hasBoardState = (_ctrl.updatingOnline || _ctrl.otaRunState >= 1);
-    CaihongActionButton *updBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
-    updBtn.bordered = NO;
-    updBtn.emphasizedStyle = (hasBoardState || canUpgrade);
-    updBtn.enabled = hasBoardState || !_ctrl.checkingUpdate;
-    if (_ctrl.updatingOnline || _ctrl.otaRunState == 1) {
-        updBtn.buttonText = [self L:@"打开更新看板" en:@"Open Progress"];
-        updBtn.action = @selector(onShowUpdateWindow:);
-    } else if (_ctrl.otaRunState == 2) {
-        updBtn.buttonText = [self L:@"查看结果 / 重启" en:@"View & Restart"];
-        updBtn.action = @selector(onShowUpdateWindow:);
-    } else if (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4) {
-        updBtn.buttonText = [self L:@"查看 / 继续重试" en:@"Resume Update"];
-        updBtn.action = @selector(onShowUpdateWindow:);
-    } else if (canUpgrade) {
-        updBtn.buttonText = [self L:@"立即在线升级" en:@"Upgrade Now"];
-        updBtn.action = @selector(onOnlineUpgrade:);
-    } else {
-        updBtn.buttonText = [self L:@"检查 GitHub 更新" en:@"Check Updates"];
-        updBtn.action = @selector(onCheckUpdates:);
-    }
-    updBtn.target = self;
-    [card addSubview:updBtn];
+    BOOL isRollbackFailed = (_ctrl.isRollback && (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4));
 
-    CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
-    diagBtn.bordered = NO;
-    diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
-    diagBtn.target = self;
-    diagBtn.action = @selector(onExportDiagnostics:);
-    [card addSubview:diagBtn];
-    cy += 34.0;
-    PadMaintenancePreflight maintPf = {
-        .state = _ctrl.updateState,
-        .has_remote_tag = (_checkedTag.length > 0),
-        .remote_is_prerelease = _ctrl.allowPrerelease,
-        .can_reboot_to_menu = true
-    };
-    NSString *maintLabel = opd2404_maintenance_should_suggest_upgrade(&maintPf)
-        ? [self L:@"重装 / 升级维护指引（有新版）" en:@"Upgrade Guide (New)"]
-        : [self L:@"重装 / 升级维护指引" en:@"Upgrade & Maintenance Guide"];
-    if (!hasBoardState) {
-        CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
-        dashboard.bordered = NO;
-        dashboard.buttonText = [self L:@"打开更新看板" en:@"Open Update Dashboard"];
-        dashboard.target = self;
-        dashboard.action = @selector(onShowUpdateWindow:);
-        [card addSubview:dashboard];
+    if (isRollbackFailed) {
+        CaihongActionButton *clearBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
+        clearBtn.bordered = NO;
+        clearBtn.buttonText = [self L:@"关闭提示 / 恢复检查更新" en:@"Dismiss & Reset"];
+        clearBtn.target = self;
+        clearBtn.action = @selector(onClearOtaState:);
+        [card addSubview:clearBtn];
 
-        CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
-        guideBtn.bordered = NO;
-        guideBtn.buttonText = maintLabel;
-        guideBtn.target = self;
-        guideBtn.action = @selector(onShowMaintenanceGuide:);
-        [card addSubview:guideBtn];
+        CaihongActionButton *retryRbBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+        retryRbBtn.bordered = NO;
+        retryRbBtn.emphasizedStyle = YES;
+        retryRbBtn.buttonText = [self L:@"重新尝试回退" en:@"Retry Rollback"];
+        retryRbBtn.target = self;
+        retryRbBtn.action = @selector(onRetryRollback:);
+        [card addSubview:retryRbBtn];
+        cy += 34.0;
+
+        CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
+        diagBtn.bordered = NO;
+        diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
+        diagBtn.target = self;
+        diagBtn.action = @selector(onExportDiagnostics:);
+        [card addSubview:diagBtn];
+
+        CaihongActionButton *boardBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+        boardBtn.bordered = NO;
+        boardBtn.buttonText = [self L:@"查看回退详情" en:@"Rollback Details"];
+        boardBtn.target = self;
+        boardBtn.action = @selector(onShowUpdateWindow:);
+        [card addSubview:boardBtn];
         cy += 34.0;
     } else {
-        CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
-        guideBtn.bordered = NO;
-        guideBtn.buttonText = maintLabel;
-        guideBtn.target = self;
-        guideBtn.action = @selector(onShowMaintenanceGuide:);
-        [card addSubview:guideBtn];
+        CaihongActionButton *updBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
+        updBtn.bordered = NO;
+        updBtn.emphasizedStyle = (hasBoardState || canUpgrade);
+        updBtn.enabled = hasBoardState || !_ctrl.checkingUpdate;
+        if (_ctrl.updatingOnline || _ctrl.otaRunState == 1) {
+            updBtn.buttonText = _ctrl.isRollback
+                ? [self L:@"查看回退进度" en:@"Rollback Progress"]
+                : [self L:@"打开更新看板" en:@"Open Progress"];
+            updBtn.action = @selector(onShowUpdateWindow:);
+        } else if (_ctrl.otaRunState == 2) {
+            updBtn.buttonText = [self L:@"查看结果 / 重启" en:@"View & Restart"];
+            updBtn.action = @selector(onShowUpdateWindow:);
+        } else if (_ctrl.otaRunState == 3 || _ctrl.otaRunState == 4) {
+            updBtn.buttonText = [self L:@"查看 / 继续重试" en:@"Resume Update"];
+            updBtn.action = @selector(onShowUpdateWindow:);
+        } else if (canUpgrade) {
+            updBtn.buttonText = [self L:@"立即在线升级" en:@"Upgrade Now"];
+            updBtn.action = @selector(onOnlineUpgrade:);
+        } else {
+            updBtn.buttonText = [self L:@"检查更新" en:@"Check Updates"];
+            updBtn.action = @selector(onCheckUpdates:);
+        }
+        updBtn.target = self;
+        [card addSubview:updBtn];
+
+        CaihongActionButton *diagBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+        diagBtn.bordered = NO;
+        diagBtn.buttonText = [self L:@"导出诊断报告" en:@"Export Diagnostics"];
+        diagBtn.target = self;
+        diagBtn.action = @selector(onExportDiagnostics:);
+        [card addSubview:diagBtn];
         cy += 34.0;
+        PadMaintenancePreflight maintPf = {
+            .state = _ctrl.updateState,
+            .has_remote_tag = (_checkedTag.length > 0),
+            .remote_is_prerelease = _ctrl.allowPrerelease,
+            .can_reboot_to_menu = true
+        };
+        NSString *maintLabel = opd2404_maintenance_should_suggest_upgrade(&maintPf)
+            ? [self L:@"重装 / 升级维护指引（有新版）" en:@"Upgrade Guide (New)"]
+            : [self L:@"重装 / 升级维护指引" en:@"Upgrade & Maintenance Guide"];
+        if (!hasBoardState) {
+            CaihongActionButton *dashboard = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, btnW, 26.0)];
+            dashboard.bordered = NO;
+            dashboard.buttonText = [self L:@"打开更新看板" en:@"Open Update Dashboard"];
+            dashboard.target = self;
+            dashboard.action = @selector(onShowUpdateWindow:);
+            [card addSubview:dashboard];
+
+            CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0 + btnW + 8.0, cy, btnW, 26.0)];
+            guideBtn.bordered = NO;
+            guideBtn.buttonText = maintLabel;
+            guideBtn.target = self;
+            guideBtn.action = @selector(onShowMaintenanceGuide:);
+            [card addSubview:guideBtn];
+            cy += 34.0;
+        } else {
+            CaihongActionButton *guideBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(10.0, cy, fullW - 20.0, 26.0)];
+            guideBtn.bordered = NO;
+            guideBtn.buttonText = maintLabel;
+            guideBtn.target = self;
+            guideBtn.action = @selector(onShowMaintenanceGuide:);
+            [card addSubview:guideBtn];
+            cy += 34.0;
+        }
     }
 
     card.frame = NSMakeRect(kCaihongOuterPad, y, fullW, cy);
@@ -2259,7 +2402,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     const CGFloat btnW = (fullW - 20.0 - gap * 3.0) / 4.0;
     NSArray<NSDictionary *> *btns = @[
         @{ @"t": @"Android", @"sel": @"onBootAndroid:", @"d": @(NO) },
-        @{ @"t": [self L:@"UEFI 菜单" en:@"Boot Menu"], @"sel": @"onBootMenu:", @"d": @(NO) },
+        @{ @"t": [self L:@"启动菜单" en:@"Boot Menu"], @"sel": @"onBootMenu:", @"d": @(NO) },
         @{ @"t": @"Fastboot", @"sel": @"onBootFastboot:", @"d": @(NO) },
         @{ @"t": [self L:@"关机" en:@"Shut Down"], @"sel": @"onShutdown:", @"d": @(YES) },
     ];
@@ -2436,6 +2579,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 - (void)onCheckUpdates:(id)sender { (void)sender; [self.delegate popoverCheckUpdatesNow]; }
 - (void)onOnlineUpgrade:(id)sender { (void)sender; [self.delegate popoverOnlineUpgradeNow]; }
 - (void)onShowUpdateWindow:(id)sender { (void)sender; [self.delegate popoverShowUpdateWindow]; }
+- (void)onClearOtaState:(id)sender { (void)sender; [self.delegate popoverClearOtaState]; }
+- (void)onRetryRollback:(id)sender { (void)sender; [self.delegate popoverRetryRollback]; }
 - (void)onShowMaintenanceGuide:(id)sender { (void)sender; [self.delegate popoverShowMaintenanceGuide]; }
 - (void)onExportDiagnostics:(id)sender { (void)sender; [self.delegate popoverExportDiagnostics]; }
 - (void)onBootAndroid:(id)sender { (void)sender; [self.delegate popoverRestartToTarget:@"android"]; }
@@ -2490,6 +2635,33 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     static const int kPresets[3] = { 80, 90, 100 };
     NSInteger idx = sender.selectedSegment;
     if (idx >= 0 && idx < 3) [self.delegate popoverSetChargeLimitPercent:kPresets[idx]];
+}
+
+- (void)onSegTouchModeChanged:(NSSegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegment;
+    if (idx == 0 || idx == 1) [self.delegate popoverSetTouchMode:(int)idx];
+}
+
+- (void)onSegPogoPalmChanged:(NSSegmentedControl *)sender {
+    static const int kPresets[3] = { 0, 300, 500 };
+    NSInteger idx = sender.selectedSegment;
+    if (idx >= 0 && idx < 3) [self.delegate popoverSetPogoPalmMs:kPresets[idx]];
+}
+
+- (void)onToggleTouchWake:(id)sender {
+    (void)sender;
+    [self.delegate popoverToggleTouchWake];
+}
+
+- (void)onSegPerfProfileChanged:(NSSegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegment;
+    if (idx >= 0 && idx <= 2) [self.delegate popoverSetPerfProfile:(int)idx];
+}
+
+- (void)onSegAutoSleepChanged:(NSSegmentedControl *)sender {
+    static const int kPresets[4] = { 0, 10, 30, 60 };
+    NSInteger idx = sender.selectedSegment;
+    if (idx >= 0 && idx < 4) [self.delegate popoverSetAutoSleepDelaySec:kPresets[idx]];
 }
 
 - (void)onCustomizeChanged:(id)sender {

@@ -15,15 +15,16 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 ## 1. Compatibility & Pre-Flash
 
 ### 1. Which models and RAM configurations are supported? Will serial numbers collide?
-- End-to-end silicon verification is completed on **OnePlus Pad Pro China Edition (`OPD2404`, 16 GB + 512 GB, Snapdragon 8 Gen 3)**. Other 12 GB / 256 GB SKUs and global **OnePlus Pad 2 (`OPD2403`)** are checked automatically by hardware project ID and RAM capacity during preflight (8 GB SKUs are rejected due to 16 KiB page headroom).
+- End-to-end silicon verification is completed on **OnePlus Pad Pro China Edition (`OPD2404`, 16 GB + 512 GB, Snapdragon 8 Gen 3)**. Other 8 GB / 12 GB / 16 GB RAM configurations and global **OnePlus Pad 2 (`OPD2403`)** are checked automatically by model code and hardware project ID during preflight.
 - All personal serial numbers, MAC addresses, and private hardware identifiers are stripped from the repository. The installer derives a unique per-device ADT identity locally on your tablet so devices never collide.
 
 ### 2. Can I install from OxygenOS / ColorOS 15, 16, or a custom ROM?
 - Preflight checks rely on the hardware project ID, unlocked bootloader status, and stock boot image compatibility rather than locking to one minor build string.
-- If a custom ROM masks system properties, `inspect` falls back to `/sys/firmware/fdt` to read the real hardware project ID and detects Magisk / KernelSU / APatch `su` paths automatically.
-- Always run a read-only check first (writes nothing):
+- Host-side `inspect` reads Android system properties over ADB, detects Magisk / KernelSU / APatch `su` paths automatically, and reports connection mode, device model/serial, RAM/storage capacity, active slot and bootloader unlock state, plus partition layout and boot guard status (when Android Root is available or in Fastboot). If a custom ROM masks system properties, the on-tablet RAM installer preflight falls back to `/sys/firmware/fdt` to read the real hardware project ID.
+- Always run a read-only check first (writes nothing), and run `baseline-check` if you also want to verify the stock baseline and ARB downgrade safety:
   ```sh
   python3 scripts/pad_install.py inspect
+  python3 scripts/pad_install.py baseline-check
   ```
 
 ### 3. What does "unmerged Android OTA snapshot" or A/B slot tracking mean?
@@ -81,14 +82,23 @@ Click the tablet icon in the top-right menu bar:
   - **Mac Keyboard Layout & Stylus Anti-Drop / Idle Refresh (30 Hz / 120 Hz)**: Toggle keyboard modifier layout and adaptive refresh floor (gracefully disabled with hint on older kernels);
   - **Battery Charge Limit (80% / 90% / 100%)**: Set charge-cap presets with live charge policy & peak wattage status;
   - **Night Shift (Hardware Warm Color)**: Switch between Off / 4800K / 3800K / 3000K presets backed by DSPP color matrix;
+  - **Power Mode (Eco / Balanced / Boost)**: Switch performance and thermal tuning tiers directly without password prompts (automatically steps down from Boost under heavy thermal pressure while preserving hardware ceilings);
+  - **Auto Sleep (Off by default; 10s / 30s / 60s opt-in)**: Automatically enters deep sleep after screen-off when no sleep assertions, external displays (including HPD handshake), active USB host devices, or running online updates are present;
+  - **Touch Mode (Direct / Trackpad)**: Switch between direct touchscreen input and virtual trackpad mode with native multitouch gestures and automatic macOS tap-to-click setup;
+  - **Palm Reject (Off / Standard / Strong)**: Tune accidental trackpad palm rejection while typing on the official magnetic keyboard (wired Pogo or Bluetooth) without blocking shortcuts or clicks;
+  - **Tap screen to wake**: Toggle touch-to-wake while the screen is off; closing the magnetic cover always blocks touch input and accidental wakes;
   - **Independent Reverse Mouse / Trackpad Scroll**: Control mouse and trackpad scroll direction separately (with step-by-step Accessibility permission instructions if not yet granted).
-- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry including charge policy, Night Shift, and reboot-persistent crashlog summary `hw.opd2404_crashlog_status`, zero credentials; or run the sudo-free `pad-diag.sh --json` CLI), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (automatically falls back from `/releases/latest` 404 to `/releases` when only pre-releases exist).
+- **Diagnostics, Maintenance & Updates**: One-click **Export Hardware Diagnostics** (read-only telemetry including charge policy, Night Shift, and reboot-persistent crashlog summary `hw.opd2404_crashlog_status`, zero credentials; or run the sudo-free `pad-diag.sh --json` CLI), **Reinstall / Upgrade Maintenance** preflight submenu (installed version, remote version check, Releases link, local upgrade instructions, reboot to boot menu), and **Check for Updates** (tracks official stable releases only by default while filtering out drafts and pre-releases; opt in to the preview channel or pass `--prerelease` to receive pre-release builds).
 - **Dual-Boot Switching**: One-click reboot to Android, Boot Menu, or Fastboot.
 
 ### 4. How do auto-rotation (`pad-rotated`), rear torch (`pad-torch`), and Low Power Mode (`pad-powerd`) behave?
 - **Auto-Rotation & Display Scaling**: Rotates smoothly across 0° / 90° / 180° / 270° with touch/stylus coordinate sync and 4-way 6-speaker stereo channel remapping. The 12.1-inch 3K panel advertises `Display P3` wide color gamut, 5 Retina HiDPI scaling modes (150% / 175% / 200% / 225% / 250%, default 200%), 30 Hz idle refresh drop, and 120 Hz stylus anti-drop mode. Attaching the official magnetic keyboard via Pogo pins locks landscape (0°); detaching to Bluetooth mode restores free rotation after a 1.5 s debounce. On older kernels lacking touch-rotation sync, it stays in safe read-only mode. Check with `/private/var/ngpu/bin/pad-rotated --probe`.
 - **Rear Torch CLI**: Read status without sudo (`/private/var/ngpu/bin/pad-torch status`), or control with `sudo /private/var/ngpu/bin/pad-torch on 60 30` / `off`. Closing the lid or entering sleep shuts the torch off automatically.
-- **Low Power Mode & Critical Guard**: Enabling macOS Low Power Mode caps Adreno 750 GPU performance tier cleanly while preserving dynamic refresh rate; at `<= 3%` sustained net discharge, `pad-powerd` flushes filesystem caches and triggers protective sleep to prevent APFS corruption.
+- **Low Power Mode, Typing Palm Rejection & Critical Guard**: Enabling macOS Low Power Mode caps Adreno 750 GPU performance tier cleanly while preserving dynamic refresh rate; official magnetic keyboard typing automatically suppresses accidental trackpad contacts for 300 ms across both wired Pogo and Bluetooth modes (without blocking shortcuts, ongoing drags, or physical clicks); at `<= 3%` sustained net discharge, `pad-powerd` flushes filesystem caches and triggers protective sleep to prevent APFS corruption.
+
+### 5. What should I know about Apple Account sign-in and App Store downloads?
+- **Account sign-in**: Sign in with your Apple Account password plus a 6-digit trusted-device or SMS verification code. Because the tablet does not include an Apple Secure Enclave, Passkey prompts and Advanced Data Protection are not supported.
+- **App Store app availability**: Cross-region search and installation are supported for native `arm64` and Universal Mac apps. iPhone/iPad-only apps and Intel-only (`x86_64`) apps are not shown or cannot run due to platform and architecture limits.
 
 ---
 
@@ -96,15 +106,20 @@ Click the tablet icon in the top-right menu bar:
 
 ### 1. How do I switch between macOS and Android?
 1. **From macOS**: Click `PadCompanion` in the menu bar → Restart to Android / Boot Menu / Fastboot.
-2. **From rooted Android**: Run `sh pad-boot-switch.sh next macos`.
+2. **From rooted Android**: Run `sh userland/boot-switch/android/pad-boot-switch.sh next macos`.
 3. **Hardware keys on boot**: Hold **Volume Down** to boot stock Android directly via `Stage 0`; hold **Volume Up** to enter the 3K bilingual UEFI boot menu.
 
 ### 2. Do upgrades erase my macOS or Android data? Are pure-macOS or macOS-only reinstall options supported?
 - **No**. Upgrading via `PadCompanion`'s in-macOS live updater or `scripts/pad_install.py bootstrap --action upgrade` (`scripts\win_install.ps1 -Action upgrade`) updates only the bootloader, kernel, drivers, and companion services while preserving both macOS and Android user data.
-- The installer also supports a **pure-macOS single-OS maximized layout** for fresh installs and a **clean macOS reinstall while preserving Android data** maintenance option on existing dual-boot devices.
+- The installer also supports a **pure-macOS single-OS maximized layout** (`--pure-macos` / `-PureMacos`) for fresh installs and a **clean macOS reinstall while preserving Android data** (`--action reinstall` / `-Action reinstall`) maintenance option on existing dual-boot devices.
 
-### 3. How do I completely restore stock Android?
-Run the one-click restore flow (preview first):
+### 3. How do I completely restore stock Android? What is `export-undo` for?
+- **Stock backup locations by installation mode**:
+  - **`host-usb` mode (default USB host-assisted install)**: During initial installation, stock GPT and active-slot boot backups are saved **in both locations** — exported over USB and verified on your computer under `.cache/pad-installer/recovery/<session-id>/` and written to the tablet's `unixnu-boot` partition under `EFI/CAIHONG/backup/`.
+  - **`tablet-wifi` mode (Wi-Fi handoff to tablet)**: Stock backups are always written to `EFI/CAIHONG/backup/` on the tablet. A computer-side copy under `.cache/pad-installer/recovery/<session-id>/` is created only when starting from booted Android with Root access (so the host can read stock partitions beforehand); if started directly from Fastboot or without Android Root, only the tablet-side `EFI/CAIHONG/backup/` copy is created and the tool warns you to keep an independent backup.
+  - **`tablet-wizard` mode (on-tablet 3K touch wizard)**: Stock backups are likewise stored in `EFI/CAIHONG/backup/` on the tablet; a computer-side `.cache/pad-installer/recovery/<session-id>/` copy is created only when Android online preflight has Root access.
+- **`export-undo` verification vs. lifting reboot protection (`verified-hold`)**: The `export-undo` subcommand exports and verifies retained in-RAM pre-upgrade rollback images over USB if an upgrade transaction fails and activates reboot protection. **Passing export verification does not automatically clear reboot protection**: the tablet lifts the reboot block (`verified`) only when no boot-LUN hold or pending install state remains and the internal flash read-only lock is confirmed; if a hold or unconfirmed read-only state persists, the tablet returns `verified-hold`, keeping reboot protection active — keep power and USB connected and do not reboot until disk and partition state are verified.
+- To uninstall dual-boot and restore stock Android partitions and bootloader, run the one-click restore flow (preview first):
 ```sh
 python3 scripts/pad_install.py bootstrap --action restore --dry-run
 python3 scripts/pad_install.py bootstrap --action restore

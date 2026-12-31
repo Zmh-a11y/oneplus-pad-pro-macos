@@ -14,11 +14,35 @@ permissions:
   contents: read
 
 jobs:
+  native-checks:
+    uses: ./.github/workflows/host-tests.yml
+    with:
+      native_checks_only: true
+
   build-arm64-components:
     name: Build Stage 0 and ARM64 installer binaries
+    needs: native-checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build and run standalone C11 regression tests
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-result -Itests/boot_switch_stubs -I. \
+            tests/boot_switch_ota_rollback_test.c -lpthread -o "$RUNNER_TEMP/boot_switch_ota_rollback_test"
+          "$RUNNER_TEMP/boot_switch_ota_rollback_test"
+
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-result -I. \
+            tests/pad_github_update_security_test.c -o "$RUNNER_TEMP/pad_github_update_security_test"
+          "$RUNNER_TEMP/pad_github_update_security_test"
+      - name: Build and run standalone C++17 regression tests
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. -Ipackage \
+            tests/pad_bt_proto_regressions_test.cpp -o "$RUNNER_TEMP/pad_bt_proto_regressions_test"
+          "$RUNNER_TEMP/pad_bt_proto_regressions_test"
+
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -I. \
+            tests/pad_power_policy_eco_lpm_test.cpp -o "$RUNNER_TEMP/pad_power_policy_eco_lpm_test"
+          "$RUNNER_TEMP/pad_power_policy_eco_lpm_test"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

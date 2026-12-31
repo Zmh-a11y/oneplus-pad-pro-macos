@@ -237,7 +237,8 @@ def generate_seed_entries(settings, originals=None, *, now=None):
     guid = str(uuid.uuid4()).upper()
     record = dict(name=[name], realname=[name], uid=["501"], gid=["20"], home=["/" + home],
                   shell=["/bin/zsh"], generateduid=[guid], passwd=["********"],
-                  authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+                  authentication_authority=[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
+                                            ";DisabledTags;SecureToken"],
                   ShadowHashData=[shadow], _writers_passwd=[name], _writers_realname=[name], _writers_hint=[name])
     yield f"{USERS}/{name}.plist", _binary(record), 0o600, 0, 0
     # 仅格式化新 Data 时随账户写入。旧卷即使已有身份文件也不自动切换钥匙包来源。

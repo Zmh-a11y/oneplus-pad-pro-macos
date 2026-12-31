@@ -136,6 +136,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     double _morphTarget;
     pad::osk::Rect _morphFloatingStart;
     pad::osk::Rect _morphDockedEnd;
+    NSRect _morphScreenRect;
     CFTimeInterval _lastAnimTimestamp;
     CADisplayLink *_displayLink;
     dispatch_source_t _fallbackTimer;
@@ -420,6 +421,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)handleScreenChanged {
+    [self stopMorphAnimator];
     [_keyView resetAllTouches];
     [_hid releaseAllKeys];
     [self layoutForCurrentModeAnimated:NO];
@@ -529,6 +531,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)layoutForCurrentModeAnimated:(BOOL)animated {
     (void)animated;
+    [self stopMorphAnimator];
     NSScreen *scr = resolveBuiltinScreen();
     if (!scr) return;
     const pad::osk::Rect scrRect = rectFromNSRect(scr.frame);
@@ -591,6 +594,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _lastAnimTimestamp = CACurrentMediaTime();
 
     NSScreen *scr = resolveBuiltinScreen();
+    _morphScreenRect = scr ? scr.frame : NSZeroRect;
     if (scr && [scr respondsToSelector:@selector(displayLinkWithTarget:selector:)]) {
         _displayLink = [scr displayLinkWithTarget:self selector:@selector(onMorphDisplayLink:)];
         if (_displayLink) {
@@ -615,6 +619,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)stopMorphAnimator {
     _animatingMorph = NO;
+    _morphVelocity = 0.0;
     if (_displayLink) {
         [_displayLink invalidate];
         _displayLink = nil;
@@ -632,6 +637,12 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)stepMorphAnimation {
     if (!_animatingMorph) return;
+    NSScreen *scr = resolveBuiltinScreen();
+    if (scr && !NSEqualRects(_morphScreenRect, NSZeroRect) && !NSEqualRects(scr.frame, _morphScreenRect)) {
+        [self stopMorphAnimator];
+        [self layoutForCurrentModeAnimated:NO];
+        return;
+    }
     const CFTimeInterval now = CACurrentMediaTime();
     const double dt = std::max(0.002, now - _lastAnimTimestamp);
     _lastAnimTimestamp = now;
@@ -675,6 +686,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)hidePanelAnimated:(BOOL)animated {
+    [self stopMorphAnimator];
     [_callout hide];
     [_variantsPanel hide];
     [_modeMenu hide];
@@ -727,6 +739,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
                                ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
         NSRect caret = NSZeroRect;
         [client attributesForCharacterIndex:0 lineHeightRectangle:&caret];
+        if (!NSEqualRects(caret, NSZeroRect) && caret.size.height > 0.0 &&
+            caret.size.width >= 0.0 && caret.size.width < 2.0) {
+            caret.size.width = 2.0;
+        }
         [self->_focus notifyIMKActivatedTakesText:takesText caretRect:caret];
     });
 }
@@ -782,8 +798,11 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         [_topBar setQuickTypeCandidates:{}];
     }
 
-    if (!NSEqualRects(focusedFrameInScreen, NSZeroRect)) {
-        _focusedFrameInScreen = focusedFrameInScreen;
+    if (!NSEqualRects(focusedFrameInScreen, NSZeroRect) &&
+        focusedFrameInScreen.size.height > 0.0 && focusedFrameInScreen.size.width >= 0.0) {
+        NSRect normFrame = focusedFrameInScreen;
+        if (normFrame.size.width < 2.0) normFrame.size.width = 2.0;
+        _focusedFrameInScreen = normFrame;
         // 若处于悬浮迷你态且未由用户手工拖动定位，根据输入框矩形自动避让象限
         if (_effectiveMode == PresentationMode::Floating && !_hasUserFloatingOrigin) {
             [self layoutForCurrentModeAnimated:NO];
@@ -798,7 +817,10 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         if (!forceReopen && !_shown && (CACurrentMediaTime() - _lastManualDismissSec) < 0.65) {
             return;
         }
-        if (forceReopen) _manualForceShow = NO;
+        if (forceReopen) {
+            _manualForceShow = NO;
+            _lastManualShowSec = CACurrentMediaTime();
+        }
         [self showPanelAnimated:YES];
     } else {
         if (!_manualForceShow || (CACurrentMediaTime() - _lastManualShowSec) >= 0.35) {

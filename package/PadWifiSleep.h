@@ -86,7 +86,9 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
     const bool core_powered = (core_gdsc != 0xffffffffu) && ((core_gdsc & (1u << 31)) != 0u);
 
     if (core_powered) {
-        if (endpoint_reachable) {
+        const uint32_t live_dbg = ops->read32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_PORT_DEBUG0_OFF);
+        const bool link_in_l0 = (live_dbg != 0xffffffffu) && ((live_dbg & 0x3fu) == 0x11u);
+        if (endpoint_reachable && link_in_l0) {
             const uint32_t ep_id = ops->read32(ctx, kOpdWifiMmioCfg, 0u);
             if (ep_id == 0xffffffffu) {
                 all_ok = false;
@@ -95,6 +97,8 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
                     all_ok = false;
                 }
             }
+        } else if (endpoint_reachable) {
+            all_ok = false;
         }
         ops->write32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_MSI_EN_OFF, 0u);
         ops->write32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_MSI_MASK_OFF, 0xffffffffu);

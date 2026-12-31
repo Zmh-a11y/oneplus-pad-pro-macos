@@ -465,6 +465,7 @@ if direct_ufs:
     if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         dcvs_inputs = tree / "build/opd2404-a750-dma"
     shutil.copyfile(dcvs_inputs / "PadA750DcvsSource.h", ufs_source / "PadA750DcvsSource.h")
+    shutil.copyfile(device / "package/PadA750DcvsPolicy.h", ufs_source / "PadA750DcvsPolicy.h")
     shutil.copyfile(device / "package/PadA750JobPhases.inc", ufs_source / "PadA750JobPhases.inc")
     shutil.copyfile(device / "package/PadA750BlockCycles.inc", ufs_source / "PadA750BlockCycles.inc")
     shutil.copyfile(device / "package/PadUfsSmmu.h", ufs_source / "PadUfsSmmu.h")
@@ -646,6 +647,22 @@ if direct_ufs:
         "  static constexpr unsigned kBounces = 4;":
             "  static constexpr unsigned kBounces = 16;",
         "  online = true;\n  registerService ();":
+            "  {\n"
+            "    // 统一将板载 UFS 4.0（含系统卷、Data 卷与 Boot 卷）宣告为内置固定磁盘，\n"
+            "    // 避免 DiskArbitration、StorageKit 或第三方应用误判为可移除外置存储。\n"
+            "    // 使用标准 IOKit 字符串常量以兼容全部 macOS SDK。\n"
+            "    OSDictionary *proto = OSDictionary::withCapacity (2);\n"
+            '    OSString *interconnect = OSString::withCString ("UFS");\n'
+            '    OSString *location = OSString::withCString ("Internal");\n'
+            "    if (proto && interconnect && location &&\n"
+            '        proto->setObject ("Physical Interconnect", interconnect) &&\n'
+            '        proto->setObject ("Physical Interconnect Location", location)) {\n'
+            "      setProperty (kIOPropertyProtocolCharacteristicsKey, proto);\n"
+            "    }\n"
+            "    OSSafeReleaseNULL (location);\n"
+            "    OSSafeReleaseNULL (interconnect);\n"
+            "    OSSafeReleaseNULL (proto);\n"
+            "  }\n"
             "  if (dataPartition) {\n"
             '    setProperty ("IOMaximumByteCountRead", 4ULL * 1024ULL * 1024ULL, 64);\n'
             '    setProperty ("IOMaximumByteCountWrite", 4ULL * 1024ULL * 1024ULL, 64);\n'
@@ -788,10 +805,9 @@ if direct_ufs:
         wifi_module = device / "sources/UniXNU-sheng/drivers/Ath12kWifi"
         compose(device, wifi_inputs)
         flags += ["-DXNU_PAD_WIFI_STACK=1", "-I", str(wifi_package), "-I", str(wifi_module / "include")]
-    smmu_pr6 = device / ".cache/pad-metal-linux/opd2404-smmu4k-pr6"
-    smmu_dir = smmu_pr6 if (smmu_pr6 / "ArmSmmu4KLive.h").exists() else device / "sources/UniXNU/kits/ArmSmmu4K"
+    upstream = device / "sources/UniXNU"
+    smmu_dir = Path(os.environ.get("UNIXNU_PAD_SMMU_SOURCE", upstream / "kits/ArmSmmu4K")).resolve()
     if os.environ.get("UNIXNU_PAD_A750_GMU_DMA") == "1":
-        upstream = device / "sources/UniXNU"
         flags += ["-DXNU_PAD_A750_GMU_DMA=1", "-I", str(smmu_dir)]
     if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         flags += ["-DXNU_PAD_A750_GMU_FIRMWARE=1", "-I", str(tree / "build/opd2404-a750-dma"),

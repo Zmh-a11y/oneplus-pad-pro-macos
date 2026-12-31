@@ -99,6 +99,15 @@ def signed_package(module, folder):
             marker = b"opd2404-wifi-v3-service-r2" if module.IDENT == "org.opd2404.wifi-service" else b""
             binary, cdhash = signed_fixture(marker)
     files = {module.BINARY: binary}
+    if module.IDENT == companion.IDENT:
+        import zipfile
+        ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        upd_buf = io.BytesIO()
+        upd_buf.write(b"#!/usr/bin/env python3\n")
+        with zipfile.ZipFile(upd_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__main__.py", b"print('ok')\n")
+            zf.writestr("VERSION", (ver + "\n").encode("utf-8"))
+        files["bin/pad-update"] = upd_buf.getvalue()
     if hasattr(module, "RESOURCES"):
         for rel in module.RESOURCES:
             files[rel] = module.SRC.with_name(Path(rel).name).read_bytes()
@@ -111,7 +120,7 @@ def signed_package(module, folder):
         dest = folder / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-        if name == module.BINARY:
+        if name == module.BINARY or name == "bin/pad-update":
             dest.chmod(0o755)
         digests[name] = hashlib.sha256(data).hexdigest()
     report = dict(built=True, files=digests, cdhash=cdhash, sha256=digests[module.BINARY])
@@ -203,7 +212,7 @@ class TabletTests(unittest.TestCase):
                     return plistlib.loads((data / rel).read_bytes())
                 user = read("private/var/db/dslocal/nodes/Default/users/pad.plist")
                 self.assertEqual(user["uid"], ["501"])
-                self.assertNotIn(";DisabledTags;SecureToken", user["authentication_authority"])
+                self.assertIn(";DisabledTags;SecureToken", user["authentication_authority"])
                 shadow = plistlib.loads(user["ShadowHashData"][0])["SALTED-SHA512-PBKDF2"]
                 self.assertEqual(shadow["iterations"], 100000)
                 self.assertEqual(shadow["entropy"], hashlib.pbkdf2_hmac(

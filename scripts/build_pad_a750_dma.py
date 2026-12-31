@@ -22,7 +22,7 @@ from pad_a750_bo_sources import native_bo_sources
 from pad_a750_vm_sources import instrument_bo_map, native_vm_sources
 
 upstream = device / "sources/UniXNU"
-smmu = upstream / "kits/ArmSmmu4K"
+smmu = Path(os.environ.get("UNIXNU_PAD_SMMU_SOURCE", upstream / "kits/ArmSmmu4K")).resolve()
 out = tree / "build/opd2404-a750-dma"
 out.mkdir(parents=True, exist_ok=True)
 sources = [smmu / f"{name}.c" for name in (
@@ -173,7 +173,7 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         "++r->l2_blocks_mapped;":
             "++r->l2_blocks_mapped;__atomic_fetch_add(&pad_smmu_large_stats[0],1u,__ATOMIC_RELAXED);",
         "++r->l3_contiguous_runs;":
-            "++r->l3_contiguous_runs;__atomic_fetch_add(&pad_smmu_large_stats[2],1u,__ATOMIC_RELAXED);",
+            "{++r->l3_contiguous_runs;__atomic_fetch_add(&pad_smmu_large_stats[2],1u,__ATOMIC_RELAXED);}",
         "++r->l2_blocks_split;":
             "++r->l2_blocks_split;__atomic_fetch_add(&pad_smmu_large_stats[3],1u,__ATOMIC_RELAXED);",
         # Optimize verify_changed (!map && !after): skip repeated root->L2 walks when leaf_cache
@@ -296,7 +296,13 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
             h->pending_header = 0;
             return *error ? AdrenoHfiFirmwareError : AdrenoHfiSuccess;
         }
-        if(packet[2]) {*error=packet[2];return poison(h,AdrenoHfiFirmwareError);}""",
+        if(packet[2]) {
+            complete(); v[10] = (read + padded) & (WORDS - 1); publish();
+            h->pending_header = 0;
+            *error = packet[2];
+            return AdrenoHfiFirmwareError;
+        }""",
+        "uint32_t sequence=(h->sequence+1)%4095;": "uint32_t sequence=(h->sequence%4095u)+1u;",
         "m[1]!=168": "m[1]!=PAD_HFI_TABLE_DWORDS",
         "h->iova+(q+1)*4096": "h->iova+PAD_HFI_RING_DWORD_OFFSET*4+q*4096",
         "v[2]!=(0xa00|q)": "v[2]!=PAD_HFI_QUEUE_TYPE(q)",
@@ -312,6 +318,23 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
     sources += [board_loader, platform / "ShengGmuCommandDb.c", sheng / "ShengGmuVotes.c",
                 board_hfi, pm4 / "AdrenoPM4.c"]
     board_ring = compile_source_view(adreno / "NativeAdrenoRing.cpp", {
+        """        if(tries==200) {
+            native_adreno_wptr_fence[3]=native_adreno_wptr_fence[3]+1;
+            (void)io_.fence_status(io_.fence_cookie,1,&status);
+            return kIOReturnSuccess;   /* the stall handler gives WPTR again later */
+        }""":
+            """        if(tries==20) {
+            native_adreno_wptr_fence[3]=native_adreno_wptr_fence[3]+1;
+            if(!io_.fence_status(io_.fence_cookie,1,&status) &&
+               !io_.write32(io_.cookie,RingWptr,value) &&
+               !io_.barrier(io_.cookie) &&
+               !io_.fence_status(io_.fence_cookie,0,&status) &&
+               !(status&1u)) {
+                native_adreno_wptr_fence[1]=native_adreno_wptr_fence[1]+1;
+                return kIOReturnSuccess;
+            }
+            return kIOReturnTimeout;
+        }""",
         """    {
         const uint32_t slot=native_adreno_ring_log_count&3;
         const uint32_t total=(end-next_)&mask;
@@ -450,6 +473,7 @@ void fenceCall(""",
                 "                return dispatchWithScanoutWait(waitState,connection->live_,connection->core_,method,\n"
                 "                    input,input_size,output,output_size,lockWait,&timeoutLog);":
                     "                (void)waitState;\n"
+                    "                (void)&dispatchWithScanoutWait;\n"
                     "                return padDispatchProducer(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);",
             }, '#include "PadA750Progress.h"\nextern "C" { PadA750Progress opd2404_gpu_progress{}; }\n')
             alias_stats = {

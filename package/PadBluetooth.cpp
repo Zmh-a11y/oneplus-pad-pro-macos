@@ -44,7 +44,7 @@ namespace {
 using Registers = volatile uint32_t *;
 Registers gcc, uart, pins;
 qbt *controller;
-unsigned started, pending, request, irqMasked, depth;
+unsigned started, pending, request, irqMasked, depth, systemWakePending;
 bool irqAttached, configured, pinOwner, powerOwner, receiver, ready;
 bool flowEnabled, rxPaused;
 IOLock *modemLock;
@@ -452,23 +452,28 @@ void worker(void *,wait_result_t) {
     if(e){SET(error,e);thread_terminate(current_thread());return;}
     bool active=false;
     bool wasSleeping=false;
+    bool explicitPowerOff=false;
     unsigned autoRecoverCount=0;
     size_t emptyTxCapacity = 0;
     __atomic_store_n(&request,1,__ATOMIC_RELEASE);
     for(;;) {
         const bool sleepingNow = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
-        if (wasSleeping && !sleepingNow) {
+        const bool wakeRequested = __atomic_exchange_n(&systemWakePending, 0u, __ATOMIC_ACQ_REL) != 0u;
+        if ((wasSleeping || wakeRequested) && !sleepingNow) {
             // Wake from system sleep: if controller dropped or faulted across sleep,
             // trigger a clean reset and self-healing re-init automatically.
             autoRecoverCount = 0;
-            if (!ready) {
+            if (!ready && !explicitPowerOff) {
                 ADD(sleepRecoveries, 1);
-                __atomic_store_n(&request, 1u, __ATOMIC_RELEASE);
+                unsigned expectedZero = 0u;
+                (void)__atomic_compare_exchange_n(&request, &expectedZero, 1u, false,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             }
         }
         wasSleeping = sleepingNow;
         unsigned action=__atomic_exchange_n(&request,0,__ATOMIC_ACQ_REL);
         if(action==1) {
+            explicitPowerOff = false;
             if(!ready) {
                 // A timed-out FIFO abort retains its pin and clock ownership.
                 // Finish that abort before taking a new hardware snapshot.
@@ -490,6 +495,7 @@ void worker(void *,wait_result_t) {
             qbt_get_info(controller, &current);
             qbt_transport_power_result(true,e<0?-e:e,current.firmware,GET(baud));
         } else if(action==2) {
+            explicitPowerOff = true;
             int shutdown = ready ? qbt_shutdown(controller) : 0;
             int stopped = stop();
             e = stopped ? stopped : shutdown;
@@ -498,7 +504,7 @@ void worker(void *,wait_result_t) {
         }
         uint64_t deadline=UINT64_MAX;
         if(ready) {
-            const uint32_t nowMs = uint32_t(now(nullptr) / 1000000ULL);
+            uint32_t nowMs = uint32_t(now(nullptr) / 1000000ULL);
             bool attached=qbt_transport_active();
             if (attached != active) {
                 if (attached) {
@@ -515,8 +521,11 @@ void worker(void *,wait_result_t) {
                 active = attached;
             }
             pump(nullptr);
-            if (active) {
-                // 驱动 BLE lerdy/lesec、Multi-Adv/IRK/0x2005 串行化定时器；
+            nowMs = uint32_t(now(nullptr) / 1000000ULL);
+            if ((uint32_t)(nowMs - vscShim.lastRxNowMs) >= 0x80000000u) nowMs = vscShim.lastRxNowMs;
+            vscShim.drainRx(deliverShimRx);
+            if (active && vscShim.rxFreeSpace() >= 256u) {
+                // 为同一拍的合成 CC、LE 连接事件、lerdy 和 ATT 错误预留空间（峰值 152 B）。
                 // 串口硬件时钟门控由 qbt_core 单一持有（避免无信令关闭 GENI Master 时钟造成 TX 挂死）。
                 (void)vscShim.tick(nowMs);
             }
@@ -583,6 +592,7 @@ void worker(void *,wait_result_t) {
                 }
                 if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
                     if (!vscShim.txReady && !vscShim.txHave && !vscShim.scoSliceCount &&
+                        !vscShim.hasPartialFrame() && !vscShim.hasPendingWork() &&
                         qbt_transmit_capacity(controller) == emptyTxCapacity && idleTx(nullptr)) {
                         // Only this worker can take bytes out of either queue.
                         if (!opd2404_bt_tty_wire_idle()) deadline = 0;
@@ -629,6 +639,11 @@ extern "C" int opd2404_bt_modem_set(int mask, int bits) {
     IOLockUnlock(modemLock);
     return error;
 }
+extern "C" void opd2404_bt_system_wake(void) {
+    if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&systemWakePending, 1u, __ATOMIC_RELEASE);
+    wake(nullptr);
+}
 extern "C" void opd2404_bluetooth_start() {
     if(__atomic_exchange_n(&started,1,__ATOMIC_ACQ_REL)) return;
     thread_t t=THREAD_NULL;
@@ -661,7 +676,7 @@ extern "C" unsigned opd2404_bluetooth_report(char *out,size_t room) {
             "OPD2404 bt-shim: vsc=%u unique=%u std_err=%u last_err=%x scan_en=%x le_san=%u has_rand=%u "
             "acl_max=%u sco_tx=%u sco_rx=%u sco_enh=%u sco_wbs=%u madv_tx=%u rlist_ok=%u ibs_slp=%u",
             vscShim.vscCount, vscShim.vscUnique, vscShim.stdErrors, vscShim.lastStdError,
-            unsigned(vscShim.lastScanEnable), vscShim.leSanitizedCount, unsigned(vscShim.hasRandomAddress),
+            unsigned(vscShim.lastScanEnable), vscShim.leSanitizedCount, unsigned(pad_bt_has_rand_addr(&vscShim.engine)),
             vscShim.engine.acl_max_tx, vscShim.engine.sco_tx, vscShim.engine.sco_rx,
             vscShim.engine.sco_enh_xlated, unsigned(vscShim.engine.sco_wbs_hint),
             vscShim.engine.madv_tx_cmds, vscShim.engine.rlist_hw_ok, vscShim.ibs.slp_out);

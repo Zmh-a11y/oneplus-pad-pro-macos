@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
+import sys
 import tempfile
+
+MACOS_UPDATE_LOCK_PATH = Path("/private/var/db/opd2404-update/.install.lock")
 
 
 def sha256(data):
@@ -62,19 +67,100 @@ def save_json(path, obj, *, exclusive=False):
                  exclusive=exclusive)
 
 
+def _lock_stream(stream):
+    if os.name == "nt":
+        import msvcrt
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @contextmanager
 def work_lock(work):
     """进程退出后由系统释放，避免并发重入同一事务。"""
-    work.mkdir(parents=True, exist_ok=True)
-    with (work / ".install.lock").open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    work_dir = Path(work)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with (work_dir / ".install.lock").open("a+b") as stream:
+        _lock_stream(stream)
         yield
+
+
+def _fallback_update_lock_path() -> Path:
+    """非 root 无权写系统更新锁目录时，收敛至固定每用户临时锁路径，不随 --cache-dir 分裂。"""
+    base = Path(tempfile.gettempdir())
+    uid = os.geteuid() if hasattr(os, "geteuid") else None
+    folder = f"opd2404-update-lock-{uid}" if uid is not None else "opd2404-update-lock"
+    lock_dir = base / folder
+    if lock_dir.is_symlink():
+        raise ValueError("回退更新锁目录禁止符号链接")
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if uid is not None:
+        st = lock_dir.lstat()
+        if st.st_uid != uid:
+            raise ValueError("回退更新锁目录属主异常")
+        with suppress(OSError):
+            os.chmod(lock_dir, 0o700)
+    lock_file = lock_dir / ".install.lock"
+    if lock_file.is_symlink():
+        raise ValueError("回退更新锁文件禁止符号链接")
+    return lock_file
+
+
+def ensure_macos_update_dir(directory: Path) -> None:
+    """系统更新锁和运行时共用私有目录，不能依赖调用进程的 umask。"""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("系统更新目录禁止符号链接")
+    if not hasattr(os, "geteuid"):
+        return
+    uid = os.geteuid()
+    if st.st_uid != uid:
+        raise PermissionError(errno.EACCES, "系统更新目录属主异常", str(directory))
+    if st.st_mode & stat.S_IWOTH:
+        raise ValueError("系统更新目录不能对其他用户开放写权限")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(directory, 0o700, follow_symlinks=False)
+        except PermissionError:
+            if uid == 0:
+                raise
+
+
+@contextmanager
+def macos_update_lock(cache_dir):
+    """macOS 启动卷写锁固定收敛至系统锁文件，支持环境变量覆盖与非 root 无权写系统目录时的安全回退。"""
+    _ = cache_dir
+    override = os.environ.get("OPD2404_INSTALL_LOCK_PATH", "").strip()
+    if override:
+        target = Path(override)
+        if target.is_symlink() or target.parent.is_symlink():
+            raise ValueError("锁文件路径禁止符号链接")
+        if target.parent.resolve() == MACOS_UPDATE_LOCK_PATH.parent:
+            ensure_macos_update_dir(target.parent)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        stream = target.open("a+b")
+    elif sys.platform == "darwin":
+        try:
+            if MACOS_UPDATE_LOCK_PATH.is_symlink() or MACOS_UPDATE_LOCK_PATH.parent.is_symlink():
+                raise ValueError("系统更新锁路径禁止符号链接")
+            ensure_macos_update_dir(MACOS_UPDATE_LOCK_PATH.parent)
+            stream = MACOS_UPDATE_LOCK_PATH.open("a+b")
+        except OSError as exc:
+            if (exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS)
+                    or (hasattr(os, "geteuid") and os.geteuid() == 0)):
+                raise
+            fallback = _fallback_update_lock_path()
+            stream = fallback.open("a+b")
+    else:
+        fallback = _fallback_update_lock_path()
+        stream = fallback.open("a+b")
+    with stream:
+        _lock_stream(stream)
+        yield Path(stream.name)
 
 
 @dataclass

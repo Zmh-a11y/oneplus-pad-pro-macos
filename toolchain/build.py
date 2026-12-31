@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +15,32 @@ REVISION = "58c46bae21181fb4240cf964461bea738d96d50e"
 
 def run(*args, **kwargs):
     subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def _copy_entry_overwrite(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        os.symlink(os.readlink(src), dst)
+    elif src.is_dir():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        dst.mkdir(parents=True, exist_ok=True)
+        if not os.access(dst, os.W_OK):
+            os.chmod(dst, dst.stat().st_mode | 0o700)
+        for child in src.iterdir():
+            _copy_entry_overwrite(child, dst / child.name)
+        shutil.copystat(src, dst, follow_symlinks=False)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def main():
@@ -47,11 +74,7 @@ def main():
         if item.name == "llvm":
             continue
         destination = prefix / item.name
-        if item.is_dir():
-            shutil.copytree(item, destination, dirs_exist_ok=True, symlinks=True)
-        else:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, destination, follow_symlinks=False)
+        _copy_entry_overwrite(item, destination)
     run("cmake", "-G", "Ninja", "-S", source / "llvm", "-B", build,
         "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prefix / 'llvm'}",
         "-DCMAKE_C_COMPILER=/usr/bin/clang-21", "-DCMAKE_CXX_COMPILER=/usr/bin/clang++-21",
@@ -63,7 +86,8 @@ def main():
     wrapper = prefix / "CommandLineTools/usr/bin/clang"
     if wrapper.is_symlink():
         wrapper.unlink()
-    shutil.copy2(ROOT / "toolchain/clang-pad-wrapper", wrapper)
+    script = (ROOT / "toolchain/clang-pad-wrapper").read_bytes()
+    wrapper.write_bytes(script.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
     wrapper.chmod(0o755)
     (prefix / "pad-compiler.json").write_text(json.dumps(dict(
         llvm_revision=REVISION, patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest(),

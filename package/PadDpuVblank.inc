@@ -42,7 +42,6 @@ struct PadWbTarget {
 enum PadPanelOp : unsigned {
     PadSetRefresh=0, PadSetCabc, PadCapture, PadEndCapture, PadColdReset,
     PadSetHsic, PadSetDither, PadSetIgc, PadSetGamut, PadReleaseDma45, PadSetDim,
-    PadPenActivity,
 };
 extern "C" int opd2404_dpu_concurrent_wb __attribute__((weak_import));
 extern "C" volatile int opd2404_dpu_gc_override __attribute__((weak_import));
@@ -272,6 +271,7 @@ static struct {
     IOCommandGate *hzGate;
     OSObject *hzDisplay;
     IOInterruptEventSource *autoWakeSource;
+    bool penInRange;
     uint64_t lastInputAbs;
     const OriginalLegacySwapRequest *fenceOwner;
     uint64_t nextWait, activeWait;
@@ -305,16 +305,22 @@ extern "C" uint64_t opd2404_display_last_input_abs(void)
 // The GPU worker reads this ticket before it samples both rings under its
 // scheduler lock. A canceled or rearmed swap cannot inherit that sample.
 extern "C" void opd2404_cpufreq_activity(void) __attribute__((weak_import));
+extern "C" void opd2404_cpufreq_input_boost(uint32_t sourceMask) __attribute__((weak_import));
+extern "C" void opd2404_cpu_idle_note_input(void) __attribute__((weak_import));
+extern "C" void opd2404_gpu_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 static uint64_t padQuietSince;
 static uint32_t padQuietUbwc, padQuietLatched;
 static bool padQuietCompressed, padQuietMasked;
 
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask)
 {
-    if (&opd2404_cpufreq_activity) opd2404_cpufreq_activity();
+    if (&opd2404_cpufreq_input_boost) opd2404_cpufreq_input_boost(sourceMask);
+    else if (&opd2404_cpufreq_activity) opd2404_cpufreq_activity();
     __atomic_store_n(&padQuietSince, 0ULL, __ATOMIC_RELEASE);
     const bool isHumanInput = (sourceMask & 0x3u) != 0u;
     if (isHumanInput) {
+        if (&opd2404_cpu_idle_note_input) opd2404_cpu_idle_note_input();
+        if (&opd2404_gpu_input_activity) opd2404_gpu_input_activity(sourceMask);
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&padVblank.lastInputAbs, now, __ATOMIC_RELEASE);
     }
@@ -737,19 +743,26 @@ extern "C" int opd2404_dpu_set_hsic_run(uint32_t packed) {
     return padIssuePanelCommand(PadSetHsic, packed);
 }
 extern "C" int opd2404_dpu_set_dither_run(unsigned mode) {
-    return mode <= 3u ? padIssuePanelCommand(PadSetDither, mode) : -1;
+    return mode <= 4u ? padIssuePanelCommand(PadSetDither, mode) : -1;
 }
 extern "C" int opd2404_dpu_set_igc_run(unsigned mode) {
-    return mode <= 2u ? padIssuePanelCommand(PadSetIgc, mode) : -1;
+    return mode <= 4u ? padIssuePanelCommand(PadSetIgc, mode) : -1;
 }
 extern "C" int opd2404_dpu_set_gamut_run(unsigned mode) {
-    return mode <= 2u ? padIssuePanelCommand(PadSetGamut, mode) : -1;
+    return mode <= 4u ? padIssuePanelCommand(PadSetGamut, mode) : -1;
 }
 extern "C" int opd2404_dpu_set_dim_run(uint32_t argb) {
     return padIssuePanelCommand(PadSetDim, argb);
 }
 extern "C" void opd2404_panel_pen_activity(bool inRange) {
-    (void)padIssuePanelCommand(PadPenActivity, inRange ? 1u : 0u);
+    // Publish even in fixed-Hz mode. The workloop also samples this at latch.
+    __atomic_store_n(&padVblank.penInRange, inRange, __ATOMIC_RELEASE);
+    auto *lock = __atomic_load_n(&padVblank.lock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    const auto state = IOSimpleLockLockDisableInterrupt(lock);
+    if (padVblank.autoWakeSource && !padVblank.suspended)
+        padVblank.autoWakeSource->interruptOccurred(nullptr, nullptr, 0);
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
 }
 static bool padRmReleaseDpCb(void) {
     return padIssuePanelCommand(PadReleaseDma45, 0u) == 0;

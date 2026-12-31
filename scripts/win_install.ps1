@@ -5,12 +5,13 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("install", "upgrade", "restore", "status")]
+    [ValidateSet("install", "upgrade", "reinstall", "restore", "status")]
     [string]$Action = "",
 
     [switch]$TabletWifi,
     [switch]$LaunchWizard,
     [switch]$EraseAndroidData,
+    [switch]$PureMacos,
     [string]$Proxy = "",
     [string]$Serial = "",
     [string]$Ipsw = "",
@@ -34,6 +35,11 @@ param(
     [string]$MacosHost = "",
     [string]$MacosUser = "pad",
     [int]$MacosPort = 22,
+    [string]$Kernelcache = "",
+    [string]$PayloadDir = "",
+    [string]$ReleaseDir = "",
+    [string[]]$PublicKey = @(),
+    [switch]$RequireSignature,
     [switch]$Reboot,
     [switch]$DryRun,
     [switch]$Yes,
@@ -43,23 +49,45 @@ param(
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+# PowerShell ValidateSet 不区分大小写，统一转小写再传给大小写敏感的 Python argparse
+if ($Action)       { $Action = $Action.ToLowerInvariant() }
+if ($Transport)    { $Transport = $Transport.ToLowerInvariant() }
+if ($WifiSecurity) { $WifiSecurity = $WifiSecurity.ToLowerInvariant() }
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PadInstall = Join-Path $RepoRoot "scripts\pad_install.py"
+
+function Normalize-NativePathArg {
+    param([string]$PathValue)
+    if ([string]::IsNullOrEmpty($PathValue)) { return $PathValue }
+    # Windows PowerShell 5.1 调用原生程序时，含空格且末尾带 \ 的参数会被拼为 "...\" 从而吞并后续参数
+    if ($PathValue -match '^[A-Za-z]:\\+$') {
+        return $PathValue.Substring(0, 2) + '\.'
+    }
+    if ($PathValue -match '^\\+$') {
+        return '\.'
+    }
+    if ($PathValue.EndsWith('\')) {
+        return $PathValue.TrimEnd('\')
+    }
+    return $PathValue
+}
 
 function Show-Usage {
     Write-Host "一加平板 Pro macOS Windows 引导工具"
     Write-Host ""
     Write-Host "用法："
     Write-Host "  .\install-windows.bat [参数]"
-    Write-Host "  pwsh -File scripts\win_install.ps1 -Action install|upgrade|restore|status [参数]"
+    Write-Host "  pwsh -File scripts\win_install.ps1 -Action install|upgrade|reinstall|restore|status [参数]"
     Write-Host ""
     Write-Host "常用参数："
-    Write-Host "  -Action <操作>       install（首次安装）、upgrade（无损升级）、restore（恢复原厂）、status（状态查询）"
+    Write-Host "  -Action <操作>       install（首次安装）、upgrade（无损升级）、reinstall（保留 Android 仅干净重装 macOS）、restore（恢复原厂）、status（状态查询）"
     Write-Host "  -EraseAndroidData    首次安装时清空原有 Android 用户数据（默认保留原有 Android 数据并无损缩容）"
+    Write-Host "  -PureMacos           首次安装时启用纯 macOS 单系统空间最大化布局（清空原厂 Android 数据，仅保留最小 4 GiB 占位）"
     Write-Host "  -AndroidGib <数值>   指定保留给 Android 的容量（单位 GiB，最小 24，与 -DataGib 互斥）"
     Write-Host "  -DataGib <数值>      指定 macOS 数据分区容量（单位 GiB，最小 32，与 -AndroidGib 互斥）"
-    Write-Host "  -TabletWifi          引导平板触控安装向导并由平板直连 Wi-Fi 拉取修补，默认由电脑缓存后经 USB 推送"
-    Write-Host "  -LaunchWizard        在 Android 下完成加密数据分区在线预整理后，直接启动平板 3K 触控安装界面（由你在屏幕上自选容量、连网并确认安装）"
+    Write-Host "  -TabletWifi          在电脑命令行配置 Wi-Fi，经 USB 交接给平板，由平板联网下载并安装"
+    Write-Host "  -LaunchWizard        启动平板触控安装向导，在平板屏幕上分配容量、连接 Wi-Fi 并确认安装"
     Write-Host "  -Proxy <地址>        指定下载代理，例如 http://127.0.0.1:7897（默认自动读取系统代理）"
     Write-Host "  -Ipsw <路径或地址>   使用本地 macOS 镜像文件或自定义下载地址"
     Write-Host "  -InstallerImg <路径> 使用本地平板内存安装镜像"
@@ -70,6 +98,11 @@ function Show-Usage {
     Write-Host "  -MacosHost <IP>      免退回 Android：搭配 -Action upgrade 通过局域网 SSH 直推升级运行中的 macOS"
     Write-Host "  -MacosUser <名称>    搭配 -MacosHost 使用的平板 SSH 用户名（默认 pad）"
     Write-Host "  -MacosPort <端口>    搭配 -MacosHost 使用的平板 SSH 端口（默认 22）"
+    Write-Host "  -Kernelcache <路径>  搭配 -MacosHost 指定本地 KernelCache，可直接提供已解压的明文文件"
+    Write-Host "  -PayloadDir <目录>   搭配 -MacosHost 直接推送已组装的本地引导载荷，与 -RequireSignature 互斥"
+    Write-Host "  -ReleaseDir <目录>   搭配 -MacosHost 从本地发布目录校验并组装引导载荷"
+    Write-Host "  -PublicKey <路径>    受信 Ed25519 公钥 PEM 文件路径（可传入多个）"
+    Write-Host "  -RequireSignature    强制要求并校验发布清单 Ed25519 签名"
     Write-Host "  -Reboot              搭配 -MacosHost 升级完成后自动重启平板"
     Write-Host "  -DryRun              仅检查设备并预览执行步骤，不重启也不写入存储"
     Write-Host "  -Yes                 预览后直接执行，跳过交互确认"
@@ -205,12 +238,19 @@ Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
   ForEach-Object { pnputil.exe /restart-device $_.InstanceId | Out-Null }
 '@ | Set-Content -LiteralPath $fixScript -Encoding UTF8
         Write-Host "请在弹出的 Windows 管理员权限提示框中点击“是”以完成 USB 接口绑定..." -ForegroundColor Yellow
-        Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $fixScript) -Wait
+        $quotedFixScript = '"' + ($fixScript -replace '"', '\"') + '"'
+        $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $quotedFixScript) -PassThru -Wait
+        if (-not $proc -or $proc.ExitCode -ne 0) {
+            $exitCode = if ($proc) { $proc.ExitCode } else { -1 }
+            Write-Host "USB 接口绑定提权执行失败（退出码：$exitCode），请确认已同意管理员授权或手动安装 Google Android USB Driver。" -ForegroundColor Red
+            return
+        }
         & adb kill-server 2>$null | Out-Null
         Start-Sleep -Seconds 2
         & adb start-server 2>$null | Out-Null
         Write-Host "USB 接口绑定已完成。若平板屏幕弹出“允许 USB 调试吗？”，请勾选始终允许并点确定。" -ForegroundColor Green
     } catch {
+        Write-Host "USB 接口自动绑定失败：$($_.Exception.Message)" -ForegroundColor Yellow
     }
 }
 
@@ -251,9 +291,87 @@ if ($AndroidGib -gt 0 -and $DataGib -gt 0) {
     exit 2
 }
 
+if ($PureMacos -and ($AndroidGib -gt 0 -or $DataGib -gt 0)) {
+    Write-Host "-PureMacos 不能与 -AndroidGib 或 -DataGib 同时指定。" -ForegroundColor Red
+    exit 2
+}
+
+if ($PureMacos -and $Action -and $Action -ne "install") {
+    Write-Host "-PureMacos 仅适用于 -Action install。" -ForegroundColor Red
+    exit 2
+}
+
+if ($Action -eq "reinstall" -and $EraseAndroidData) {
+    Write-Host "仅重装 macOS（reinstall）不允许同时指定 -EraseAndroidData。" -ForegroundColor Red
+    exit 2
+}
+
 if (-not (Test-Path -LiteralPath $PadInstall)) {
     Write-Host "未找到核心引导脚本：$PadInstall" -ForegroundColor Red
     exit 1
+}
+
+$validPublicKeys = @($PublicKey | Where-Object { $_ -and $_.Trim() })
+if ($RequireSignature -and $validPublicKeys.Count -eq 0) {
+    Write-Host "启用 -RequireSignature 强制验签时必须同时通过 -PublicKey 提供受信 Ed25519 公钥路径。" -ForegroundColor Red
+    exit 2
+}
+
+$effectiveProxy = Detect-SystemProxy
+
+if ($MacosHost) {
+    if ($Action -and $Action -ne "upgrade") {
+        Write-Host "-MacosHost 仅适用于 -Action upgrade 局域网直推升级。" -ForegroundColor Red
+        exit 2
+    }
+    $Action = "upgrade"
+    $env:PYTHONUTF8 = "1"
+    $env:PYTHONIOENCODING = "utf-8:replace"
+    $needZstd = (-not $DryRun) -and (-not $PayloadDir)
+    $py = if ($DryRun) {
+        Find-Python
+    } elseif ($needZstd) {
+        Find-Python -RequireCrypto -RequireZstd
+    } else {
+        Find-Python -RequireCrypto
+    }
+    if (-not $py) {
+        if ($DryRun) {
+            Write-Host "未检测到 Python 3.11 或更高版本，请先安装 Python 并勾选添加到 PATH。" -ForegroundColor Red
+        } elseif ($needZstd) {
+            Write-Host "局域网直推升级校验与解压发布包需要 Python 3.11+ 以及 cryptography、zstandard 依赖（或系统已安装 zstd）。" -ForegroundColor Red
+            Write-Host "请先在命令行执行：python -m pip install cryptography zstandard" -ForegroundColor Yellow
+        } else {
+            Write-Host "局域网直推本地载荷需要 Python 3.11+ 以及 cryptography 依赖。" -ForegroundColor Red
+            Write-Host "请先在命令行执行：python -m pip install cryptography" -ForegroundColor Yellow
+        }
+        exit 1
+    }
+    Write-Host ""
+    Write-Host "Python 版本：$($py.Version)"
+    if ($effectiveProxy) {
+        Write-Host "下载代理：$effectiveProxy"
+    } else {
+        Write-Host "下载代理：直连"
+    }
+    $argsList = @($py.Prefix + @((Normalize-NativePathArg $PadInstall), "push-macos", "--host", $MacosHost, "--user", $MacosUser, "--port", [string]$MacosPort))
+    if ($effectiveProxy)    { $argsList += @("--proxy", $effectiveProxy) }
+    if ($Ipsw)              { $argsList += @("--ipsw", (Normalize-NativePathArg $Ipsw)) }
+    if ($Kernelcache)       { $argsList += @("--kernelcache", (Normalize-NativePathArg $Kernelcache)) }
+    if ($PayloadDir)        { $argsList += @("--payload-dir", (Normalize-NativePathArg $PayloadDir)) }
+    if ($ReleaseDir)        { $argsList += @("--release-dir", (Normalize-NativePathArg $ReleaseDir)) }
+    if ($ReleaseBase)       { $argsList += @("--release-base", $ReleaseBase) }
+    if ($Version)           { $argsList += @("--version", $Version) }
+    if ($CacheDir)          { $argsList += @("--cache-dir", (Normalize-NativePathArg $CacheDir)) }
+    foreach ($pk in $validPublicKeys) {
+        $argsList += @("--public-key", (Normalize-NativePathArg $pk))
+    }
+    if ($RequireSignature)  { $argsList += "--require-signature" }
+    if ($Reboot)            { $argsList += "--reboot" }
+    if ($DryRun)            { $argsList += "--dry-run" }
+    if ($Yes)               { $argsList += "--yes" }
+    & $py.Exe @argsList
+    exit $LASTEXITCODE
 }
 
 $py = Find-Python
@@ -265,8 +383,6 @@ if (-not $py) {
 if (-not (Ensure-PlatformTools)) {
     exit 1
 }
-
-$effectiveProxy = Detect-SystemProxy
 
 if ($TabletWifi -and $LaunchWizard) {
     Write-Host "-TabletWifi 与 -LaunchWizard 只能指定其中一项。" -ForegroundColor Red
@@ -282,11 +398,12 @@ $PromptPartitionSize = $false
 if (-not $Action) {
     Write-Host "一加平板 Pro macOS Windows 引导工具"
     Write-Host "----------------------------------------"
-    Write-Host "  1. 安装 macOS 双系统（电脑代理缓存 + USB 一键安装）"
-    Write-Host "  2. 启动平板屏幕触控安装向导（在平板屏幕上自选容量分配并联网安装）"
+    Write-Host "  1. 通过电脑命令行安装 macOS（可选 USB 推送或 Wi-Fi 交接）"
+    Write-Host "  2. 启动平板触控安装向导（在平板上分配容量、联网并确认安装）"
     Write-Host "  3. 无损升级 macOS（保留数据与上一版回退槽）"
-    Write-Host "  4. 恢复原厂 Android 分区与引导"
-    Write-Host "  5. 仅检查设备并预览安装计划"
+    Write-Host "  4. 仅干净重装 macOS（保留 Android 数据，清空并重建 macOS）"
+    Write-Host "  5. 恢复原厂 Android 分区与引导"
+    Write-Host "  6. 仅检查设备并预览安装计划"
     Write-Host "  0. 退出"
     Write-Host ""
     $choice = Read-Host "请选择操作编号 [1]"
@@ -295,29 +412,34 @@ if (-not $Action) {
         "1" { $Action = "install" }
         "2" { $Action = "install"; $LaunchWizard = $true }
         "3" { $Action = "upgrade" }
-        "4" { $Action = "restore" }
-        "5" { $Action = "install"; $DryRun = $true; $PromptPartitionSize = $true }
+        "4" { $Action = "reinstall" }
+        "5" { $Action = "restore" }
+        "6" { $Action = "install"; $DryRun = $true; $PromptPartitionSize = $true }
         "0" { exit 0 }
         default {
             Write-Host "无效选择：$choice" -ForegroundColor Red
             exit 2
         }
     }
-    if ($Action -eq "install" -and -not $EraseAndroidData) {
+    if ($Action -eq "install" -and -not $LaunchWizard -and -not $EraseAndroidData -and -not $PureMacos) {
         Write-Host ""
         Write-Host "原厂 Android 数据处理方式："
         Write-Host "  1. 保留原有 Android 数据并无损调整分区（默认推荐）"
         Write-Host "  2. 清空原有 Android 用户数据后重新分盘"
+        Write-Host "  3. 纯 macOS 单系统空间最大化（清空原有 Android 数据，仅保留最小 4 GiB 占位）"
         $dataChoice = Read-Host "请选择数据策略 [1]"
         if ($dataChoice.Trim() -eq "2") {
             $EraseAndroidData = $true
+        } elseif ($dataChoice.Trim() -eq "3") {
+            $PureMacos = $true
+            $EraseAndroidData = $true
         }
     }
-    if ($Action -in @("install", "upgrade") -and -not $TabletWifi -and -not $LaunchWizard) {
+    if ($Action -in @("install", "upgrade", "reinstall") -and -not $TabletWifi -and -not $LaunchWizard) {
         Write-Host ""
         Write-Host "下载与修补方式："
         Write-Host "  1. 电脑端下载缓存并通过 USB 推送至平板组装（默认）"
-        Write-Host "  2. 引导平板触控安装向导，由平板连接 Wi-Fi 独立拉取修补"
+        Write-Host "  2. 在电脑命令行配置 Wi-Fi，经 USB 交接给平板，由平板联网下载并安装"
         $modeChoice = Read-Host "请选择方式 [1]"
         if ($modeChoice.Trim() -eq "2") {
             $TabletWifi = $true
@@ -329,7 +451,7 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8:replace"
 
 Write-Host ""
-if ($Action -in @("install", "upgrade") -and -not $DryRun) {
+if ($Action -in @("install", "upgrade", "reinstall") -and -not $DryRun) {
     $needZstd = (-not $TabletWifi -and -not $LaunchWizard)
     $py = if ($needZstd) { Find-Python -RequireCrypto -RequireZstd } else { Find-Python -RequireCrypto }
     if (-not $py) {
@@ -338,7 +460,7 @@ if ($Action -in @("install", "upgrade") -and -not $DryRun) {
         exit 1
     }
 }
-if ($Action -in @("install", "upgrade", "restore") -and -not $DryRun) {
+if ($Action -in @("install", "upgrade", "reinstall", "restore") -and -not $DryRun) {
     Ensure-WindowsUsbDriver
 }
 
@@ -350,31 +472,20 @@ if ($effectiveProxy) {
 }
 
 if ($Action -eq "status") {
-    $argsList = @($py.Prefix + @($PadInstall, "status"))
+    $argsList = @($py.Prefix + @((Normalize-NativePathArg $PadInstall), "status"))
     if ($Serial) { $argsList += @("--serial", $Serial) }
     & $py.Exe @argsList
     exit $LASTEXITCODE
 }
 
-if ($Action -eq "upgrade" -and $MacosHost) {
-    $argsList = @($py.Prefix + @($PadInstall, "push-macos", "--host", $MacosHost, "--user", $MacosUser, "--port", [string]$MacosPort))
-    if ($effectiveProxy) { $argsList += @("--proxy", $effectiveProxy) }
-    if ($Ipsw)           { $argsList += @("--ipsw", $Ipsw) }
-    if ($ReleaseBase)    { $argsList += @("--release-base", $ReleaseBase) }
-    if ($Version)        { $argsList += @("--version", $Version) }
-    if ($CacheDir)       { $argsList += @("--cache-dir", $CacheDir) }
-    if ($Reboot)         { $argsList += "--reboot" }
-    if ($DryRun)         { $argsList += "--dry-run" }
-    if ($Yes)            { $argsList += "--yes" }
-    & $py.Exe @argsList
-    exit $LASTEXITCODE
-}
-
 $modeName = if ($LaunchWizard) { "tablet-wizard" } elseif ($TabletWifi) { "tablet-wifi" } else { "host-usb" }
-$argsList = @($py.Prefix + @($PadInstall, "bootstrap", "--action", $Action, "--mode", $modeName, "--transport", $Transport))
+$argsList = @($py.Prefix + @((Normalize-NativePathArg $PadInstall), "bootstrap", "--action", $Action.ToLowerInvariant(), "--mode", $modeName, "--transport", $Transport.ToLowerInvariant()))
 
 if ($Action -eq "install") {
-    if ($EraseAndroidData) {
+    if ($PureMacos) {
+        $argsList += "--pure-macos"
+        $argsList += "--erase-userdata"
+    } elseif ($EraseAndroidData) {
         $argsList += "--erase-userdata"
     } else {
         $argsList += "--keep-android-data"
@@ -382,24 +493,28 @@ if ($Action -eq "install") {
 }
 if ($effectiveProxy)  { $argsList += @("--proxy", $effectiveProxy) }
 if ($Serial)          { $argsList += @("--serial", $Serial) }
-if ($Ipsw)            { $argsList += @("--ipsw", $Ipsw) }
-if ($InstallerImg)    { $argsList += @("--installer-img", $InstallerImg) }
+if ($Ipsw)            { $argsList += @("--ipsw", (Normalize-NativePathArg $Ipsw)) }
+if ($InstallerImg)    { $argsList += @("--installer-img", (Normalize-NativePathArg $InstallerImg)) }
 if ($ReleaseBase)     { $argsList += @("--release-base", $ReleaseBase) }
 if ($Version)         { $argsList += @("--version", $Version) }
-if ($CacheDir)        { $argsList += @("--cache-dir", $CacheDir) }
+if ($CacheDir)        { $argsList += @("--cache-dir", (Normalize-NativePathArg $CacheDir)) }
 if ($Port)            { $argsList += @("--port", $Port) }
 if ($AndroidGib -gt 0){ $argsList += @("--android-gib", [string]$AndroidGib) }
 if ($DataGib -gt 0)   { $argsList += @("--data-gib", [string]$DataGib) }
 if ($WifiSsid)        { $argsList += @("--wifi-ssid", $WifiSsid) }
 if ($WifiPsk)         { $argsList += @("--wifi-psk", $WifiPsk) }
-if ($WifiSecurity)    { $argsList += @("--wifi-security", $WifiSecurity) }
+if ($WifiSecurity)    { $argsList += @("--wifi-security", $WifiSecurity.ToLowerInvariant()) }
 if ($TabletProxy)     { $argsList += @("--tablet-proxy", $TabletProxy) }
 if ($AccountUser)     { $argsList += @("--account-user", $AccountUser) }
 if ($AccountPassword) { $argsList += @("--account-password", $AccountPassword) }
 if ($NoAutoLogin)     { $argsList += "--no-auto-login" }
-if ($PromptPartitionSize -and $AndroidGib -le 0 -and $DataGib -le 0 -and -not $LaunchWizard) {
+if ($PromptPartitionSize -and -not $PureMacos -and $AndroidGib -le 0 -and $DataGib -le 0 -and -not $LaunchWizard) {
     $argsList += "--prompt-partition-size"
 }
+foreach ($pk in $validPublicKeys) {
+    $argsList += @("--public-key", (Normalize-NativePathArg $pk))
+}
+if ($RequireSignature){ $argsList += "--require-signature" }
 if ($DryRun)          { $argsList += "--dry-run" }
 if ($Yes)             { $argsList += "--yes" }
 

@@ -13,7 +13,10 @@ extern "C" int opd2404_backlight_step(int32_t) __attribute__((weak_import));
 extern "C" void opd2404_pogo_set_serial(IOService *, const char *);
 extern "C" void opd2404_pogo_battery(IOService *, uint8_t, uint8_t, uint8_t, int);
 extern "C" void opd2404_cover_wireless_set_provider(IOService *);
+extern "C" void opd2404_cover_wireless_release(void);
+extern "C" void opd2404_pogo_set_pad_releasing(IOService *, bool);
 extern "C" void opd2404_cover_wired_state(bool);
+extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
 
 extern "C" unsigned opd2404_hid_clients(IOService *);
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
@@ -28,7 +31,7 @@ struct PadPogoStats {
     unsigned stage, firmware, interface, clock, status, wake, power, bytes, frames;
     unsigned syncs, bad, attaches, reports, rejected, awakeAcks, presses, releases, clients;
     unsigned padFrames, padContacts, padBad, padMoves, padScrolls, padClicks, padTaps, padRejected;
-    unsigned padGestures, mediaKeys, padTouchReports, padLifts;
+    unsigned padGestures, mediaKeys, padTouchReports, padLifts, padPalmSuppressed;
     unsigned battValid, battLevel, battCharge, battRawState, battCurrentMa, battPackets, battQueries, battLastSub;
     unsigned irqReady, waits, timeouts, polls;
 };
@@ -251,9 +254,21 @@ extern "C" IOReturn opd2404_pogo_uart_write(void *se, void *txEnable, const uint
     return finished ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
-extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
+
+static inline bool pogoWiredInputBlocked()
+{
+    const bool lidClosed = opd2404_sensors_hall_closed && opd2404_sensors_hall_closed() != 0;
+    const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+    return lidClosed || sysSleeping;
+}
+
+static void pogoWakeDisplayForInput()
+{
+    if (opd2404_display_sleep_request && padDisplayAsleep() && !pogoWiredInputBlocked())
+        opd2404_display_sleep_request(false);
+}
 
 static void pogoWakeCover(IOService *keyboard)
 {
@@ -305,12 +320,21 @@ extern "C" int opd2404_pogo_set_power(int32_t enable)
 
 static PadPogoTrackpad pogoWirelessPad;
 
+static void pogoReleasePad(IOService *kb, PadPogoTrackpad &pad)
+{
+    if (pad.count || pad.buttons) {
+        opd2404_pogo_set_pad_releasing(kb, true);
+        (void)pad.submit(kb, nullptr, 0, 0);
+        opd2404_pogo_set_pad_releasing(kb, false);
+    }
+    pad = {};
+}
+
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *kb, const uint8_t *buf, size_t len)
 {
     if (!kb || !buf || !len) return;
     if (len == 1 && buf[0] == 0xff) {
-        (void)pogoWirelessPad.submit(kb, nullptr, 0, 0);
-        pogoWirelessPad = {};
+        pogoReleasePad(kb, pogoWirelessPad);
     } else if (len >= 2 && len <= 30) {
         pogoWirelessPad.update(kb, buf, static_cast<unsigned>(len));
     }
@@ -324,7 +348,10 @@ extern "C" int opd2404_pogo_pad_inject(const uint8_t *buf, size_t len)
     IOService *kb = pogoActiveKeyboard;
     PadPogoTrackpad *pad = pogoActivePad;
     int rc = ENXIO;
-    if (kb && pad) {
+    if (kb && pad && pogoWiredInputBlocked()) {
+        pogoReleasePad(kb, *pad);
+        rc = 0;
+    } else if (kb && pad) {
         __atomic_store_n(&pogoLastInjectTicks, pogoTicks(), __ATOMIC_RELEASE);
         if (len == 1 && buf[0] == 0xff) {
             rc = pad->submit(kb, nullptr, 0, 0) ? 0 : EIO;
@@ -443,6 +470,63 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     int lastBattMa = -1;
     bool haveBattLevel = false;
     uint64_t lastTx = 0, lastBattTx = 0, lastClients = 0, timerHz;
+
+    auto clearWiredResidual = [&](bool detach) {
+        const uint8_t released[8]{};
+        const bool releaseKeys = held || backAsEsc || searchHeld || capsPhysDown ||
+                                 capsHoldDeadline || memcmp(lastKeys, released, sizeof(lastKeys));
+        backAsEsc = searchHeld = searchCombo = capsPhysDown = false;
+        searchDownTicks = capsPressTicks = capsHoldDeadline = 0;
+        memset(lastKeys, 0, sizeof(lastKeys));
+        if (releaseKeys) (void)opd2404_pogo_keys(keyboard, released);
+        if (held) POGO_COUNT(releases);
+        held = false;
+        if (activeConsumer) {
+            (void)opd2404_pogo_consumer(keyboard, 0);
+            activeConsumer = 0;
+        }
+        IOLock *lock = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE);
+        if (lock) IOLockLock(lock);
+        if (detach) {
+            pogoActiveKeyboard = nullptr;
+            pogoActivePad = nullptr;
+        }
+        __atomic_store_n(&pogoLastInjectTicks, 0ULL, __ATOMIC_RELEASE);
+        pogoReleasePad(keyboard, pad);
+        if (lock) IOLockUnlock(lock);
+        needWakeAck = false;
+        wakeDeadline = 0;
+    };
+    auto detachCover = [&]() {
+        if (!keyboard) return;
+        opd2404_pogo_close(keyboard);
+        clearWiredResidual(true);
+        keyboard->terminate();
+        OSSafeReleaseNULL(keyboard);
+        opd2404_cover_wired_state(false);
+        coverLcdAsleep = false;
+        appliedLedSeq = lastLedTx = 0;
+        haveBattLevel = false;
+        lastBattMa = -1;
+        lastBattTx = 0;
+        battQueryStep = 0;
+        POGO_SET(clients, 0);
+        POGO_SET(battValid, 0);
+    };
+    // Track the display edge separately from the rate-limited cover command.
+    // A fresh physical press may wake the display only with the lid open and system awake.
+    bool wasDisplayAsleep = false, wasInputBlocked = false;
+    auto syncInputState = [&](bool wantCoverSleep) {
+        const bool blocked = pogoWiredInputBlocked();
+        if ((wantCoverSleep && !wasDisplayAsleep) || (blocked && !wasInputBlocked)) {
+            if (keyboard) clearWiredResidual(false);
+            else opd2404_cover_wireless_release();
+        }
+        wasDisplayAsleep = wantCoverSleep;
+        wasInputBlocked = blocked;
+        return blocked;
+    };
+
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timerHz));
     PadPogoPower supply(timerHz);
     supply.on(pogoTicks());
@@ -459,52 +543,14 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
         writeRegister(se, SE_IRQ_EN, GENI_IRQ_S | GENI_IRQ_M);
     }
     while (true) {
+        (void)syncInputState(padDisplayAsleep());
         uint64_t now = pogoTicks();
         const unsigned detect = readRegister(wake, 4) & 1;
         const bool allowPower = __atomic_load_n(&pogoPowerEnable, __ATOMIC_ACQUIRE) != 0;
         POGO_SET(wake, detect); POGO_SET(power, powered);
         if (!allowPower) {
             if (powered || keyboard) {
-                if (keyboard) {
-                    opd2404_pogo_close(keyboard);
-                    const uint8_t released[8]{};
-                    opd2404_pogo_keys(keyboard, released);
-                    if (activeConsumer) {
-                        opd2404_pogo_consumer(keyboard, 0);
-                        activeConsumer = 0;
-                    }
-                    backAsEsc = false;
-                    capsPhysDown = false;
-                    capsPressTicks = 0;
-                    capsHoldDeadline = 0;
-                    appliedLedSeq = 0;
-                    lastLedTx = 0;
-                    memset(lastKeys, 0, sizeof(lastKeys));
-                    if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
-                        IOLockLock(l);
-                        pogoActiveKeyboard = nullptr;
-                        pogoActivePad = nullptr;
-                        pad.submit(keyboard, nullptr, 0, 0);
-                        pad = {};
-                        IOLockUnlock(l);
-                    } else {
-                        pad.submit(keyboard, nullptr, 0, 0);
-                        pad = {};
-                    }
-                    keyboard->terminate();
-                    OSSafeReleaseNULL(keyboard);
-                    opd2404_cover_wired_state(false);
-                    held = false;
-                    coverLcdAsleep = false;
-                    needWakeAck = false;
-                    wakeDeadline = 0;
-                    haveBattLevel = false;
-                    lastBattMa = -1;
-                    lastBattTx = 0;
-                    battQueryStep = 0;
-                    POGO_SET(clients, 0);
-                    POGO_SET(battValid, 0);
-                }
+                detachCover();
                 writeRegister(rail, 4, 0);
                 powered = false;
                 supply.off(now);
@@ -550,6 +596,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                     if (!rx.feed(uint8_t(word))) continue;
                     supply.heard();
                     POGO_COUNT(frames);
+                    const bool blocked = syncInputState(padDisplayAsleep());
+                    if (blocked && rx.frame[3] >= 1 && rx.frame[3] <= 3) continue;
                     if (rx.frame[3] == 0x2f && rx.frame[4] >= 4) {
                         POGO_COUNT(syncs);
                         if (!keyboard) {
@@ -572,15 +620,15 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             const uint64_t injectTicks = __atomic_load_n(&pogoLastInjectTicks, __ATOMIC_ACQUIRE);
                             const bool injectActive = injectTicks && (now - injectTicks) < (timerHz / 2);
                             if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                            if (!injectActive && pad.count && rx.frame[5] == 5 && rx.frame[6] == 2)
+                            if (!blocked && !injectActive && pad.count && rx.frame[5] == 5 && rx.frame[6] == 2)
                                 pad.submit(keyboard, nullptr, 0, pad.buttons);
-                            if (!injectActive && (pad.count || pad.buttons) && rx.frame[5] == 1 && rx.frame[6] == 2)
+                            if (!blocked && !injectActive && (pad.count || pad.buttons) && rx.frame[5] == 1 && rx.frame[6] == 2)
                                 pad.submit(keyboard, nullptr, 0, 0);
                             if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
                         }
                         if (keyboard) pogoWirelessIdentity(keyboard, radioNode.get(), rx.frame + 5, rx.frame[4]);
-                        if (keyboard && !coverLcdAsleep && (attempts < 3 || needWakeAck) &&
-                            now - lastTx >= timerHz / 4) {
+                        if (keyboard && !blocked && !wasDisplayAsleep && !coverLcdAsleep &&
+                            (attempts < 3 || needWakeAck) && now - lastTx >= timerHz / 4) {
                             pogoWakeCover(keyboard);
                             lastTx = now;
                             if (attempts < 3) ++attempts;
@@ -688,57 +736,47 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                     } else if (keyboard && rx.frame[3] == 3) {
                         needWakeAck = false;
                         wakeDeadline = 0;
-                        const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
-                        if (!sysSleeping) {
-                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                            pad.update(keyboard, rx.frame + 5, rx.frame[4]);
-                            const bool activePad = (pad.count != 0 || pad.buttons != 0);
-                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
-                            if (activePad && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
-                                opd2404_display_sleep_request(false);
-                            }
-                        }
+                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
+                        pad.update(keyboard, rx.frame + 5, rx.frame[4]);
+                        const bool activePad = (pad.count != 0 || pad.buttons != 0);
+                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+                        if (activePad) pogoWakeDisplayForInput();
                     } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
                         needWakeAck = false;
                         wakeDeadline = 0;
-                        const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
-                        if (!sysSleeping) {
-                            const uint8_t *keys = rx.frame + 5;
-                            bool hasCaps = false;
-                            for (unsigned slot = 2; slot < 8; ++slot) {
-                                if (keys[slot] == 0x39) { hasCaps = true; break; }
-                            }
-                            const uint64_t minCapsTicks = (timerHz * 95u) / 1000u;
-                            if (hasCaps && !capsPhysDown) {
-                                if (capsHoldDeadline) {
-                                    // 存在尚未发出的 Caps Lock 展宽释放时，新按下前先补发释放帧防止快速连击合并吞键
-                                    capsHoldDeadline = 0;
-                                    submitMergedKeys(keyboard, now);
-                                }
-                                capsPhysDown = true;
-                                capsPressTicks = now;
-                                capsHoldDeadline = 0;
-                            } else if (!hasCaps && capsPhysDown) {
-                                capsPhysDown = false;
-                                if (now - capsPressTicks < minCapsTicks) {
-                                    capsHoldDeadline = capsPressTicks + minCapsTicks;
-                                } else {
-                                    capsHoldDeadline = 0;
-                                }
-                            }
-                            memcpy(lastKeys, keys, sizeof(lastKeys));
-                            if (submitMergedKeys(keyboard, now)) {
-                                POGO_COUNT(reports);
-                                bool down = keys[0] != 0 || backAsEsc;
-                                for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
-                                if (down && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
-                                    opd2404_display_sleep_request(false);
-                                }
-                                if (down && !held) POGO_COUNT(presses);
-                                if (!down && held) POGO_COUNT(releases);
-                                held = down;
-                            } else POGO_COUNT(rejected);
+                        const uint8_t *keys = rx.frame + 5;
+                        bool hasCaps = false;
+                        for (unsigned slot = 2; slot < 8; ++slot) {
+                            if (keys[slot] == 0x39) { hasCaps = true; break; }
                         }
+                        const uint64_t minCapsTicks = (timerHz * 95u) / 1000u;
+                        if (hasCaps && !capsPhysDown) {
+                            if (capsHoldDeadline) {
+                                // 存在尚未发出的 Caps Lock 展宽释放时，新按下前先补发释放帧防止快速连击合并吞键
+                                capsHoldDeadline = 0;
+                                submitMergedKeys(keyboard, now);
+                            }
+                            capsPhysDown = true;
+                            capsPressTicks = now;
+                            capsHoldDeadline = 0;
+                        } else if (!hasCaps && capsPhysDown) {
+                            capsPhysDown = false;
+                            if (!wasDisplayAsleep && now - capsPressTicks < minCapsTicks) {
+                                capsHoldDeadline = capsPressTicks + minCapsTicks;
+                            } else {
+                                capsHoldDeadline = 0;
+                            }
+                        }
+                        memcpy(lastKeys, keys, sizeof(lastKeys));
+                        if (submitMergedKeys(keyboard, now)) {
+                            POGO_COUNT(reports);
+                            bool down = keys[0] != 0 || backAsEsc;
+                            for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
+                            if (down) pogoWakeDisplayForInput();
+                            if (down && !held) POGO_COUNT(presses);
+                            if (!down && held) POGO_COUNT(releases);
+                            held = down;
+                        } else POGO_COUNT(rejected);
                     }
                 }
             }
@@ -752,13 +790,16 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             serviced = generation;
             armcpu_spi_mask(pogoIntid, false);
         }
+        const bool wantCoverSleep = padDisplayAsleep();
+        const bool blocked = syncInputState(wantCoverSleep);
         if (keyboard) {
-            if (capsHoldDeadline && now >= capsHoldDeadline) {
+            const bool coverAwake = !blocked && !wantCoverSleep && !coverLcdAsleep;
+            if (!blocked && !wantCoverSleep && capsHoldDeadline && now >= capsHoldDeadline) {
                 capsHoldDeadline = 0;
                 (void)submitMergedKeys(keyboard, now);
             }
-            const bool wantCoverSleep = opd2404_gop_asleep && opd2404_gop_asleep();
-            if (wantCoverSleep != coverLcdAsleep && now - lastTx >= timerHz / 40) {
+            if (wantCoverSleep != coverLcdAsleep && (wantCoverSleep || !blocked) &&
+                now - lastTx >= timerHz / 40) {
                 if (wantCoverSleep) {
                     pogoSleepCover(keyboard);
                     needWakeAck = false;
@@ -771,10 +812,10 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                 }
                 coverLcdAsleep = wantCoverSleep;
                 lastTx = now;
-            } else if (!coverLcdAsleep && needWakeAck && now - lastTx >= timerHz / 4) {
+            } else if (coverAwake && needWakeAck && now - lastTx >= timerHz / 4) {
                 pogoWakeCover(keyboard);
                 lastTx = now;
-            } else if (!coverLcdAsleep && !needWakeAck && now - lastTx >= timerHz / 50) {
+            } else if (coverAwake && !needWakeAck && now - lastTx >= timerHz / 50) {
                 uint64_t reqSeq = 0;
                 uint8_t targetCaps = 0;
                 bool hasReq = false;
@@ -798,7 +839,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             // Poll cover battery level (0x08) and charge current (0x09) periodically
             // once awake handshake finishes and no active touch burst is in progress.
             const uint64_t pollInterval = lastBattTx ? 30 * timerHz : 3 * timerHz;
-            if (!coverLcdAsleep && !needWakeAck && attempts >= 3 && !pad.count && !held &&
+            if (coverAwake && !needWakeAck && attempts >= 3 && !pad.count && !held &&
                 now - lastTx >= timerHz && now - lastBattTx >= pollInterval) {
                 pogoQueryBattery(keyboard, (battQueryStep & 1) ? 0x09 : 0x08);
                 ++battQueryStep;
@@ -813,53 +854,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             POGO_SET(clients, opd2404_hid_clients(keyboard));
             lastClients = now;
         }
-        const bool coverSleepHold = (keyboard && coverLcdAsleep) ||
-            (opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress());
+        const bool coverSleepHold = (keyboard && (coverLcdAsleep || wantCoverSleep)) || blocked;
         if (coverSleepHold || needWakeAck) supply.heard();
         const bool wakeAckExpired = keyboard && !coverSleepHold && needWakeAck && wakeDeadline && now >= wakeDeadline;
         if (wakeAckExpired || supply.dead(now)) {
-            if (keyboard) {
-                opd2404_pogo_close(keyboard);
-                const uint8_t released[8]{};
-                opd2404_pogo_keys(keyboard, released);
-                if (activeConsumer) {
-                    opd2404_pogo_consumer(keyboard, 0);
-                    activeConsumer = 0;
-                }
-                backAsEsc = false;
-                searchHeld = false;
-                searchCombo = false;
-                capsPhysDown = false;
-                capsPressTicks = 0;
-                capsHoldDeadline = 0;
-                appliedLedSeq = 0;
-                lastLedTx = 0;
-                memset(lastKeys, 0, sizeof(lastKeys));
-                if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
-                    IOLockLock(l);
-                    pogoActiveKeyboard = nullptr;
-                    pogoActivePad = nullptr;
-                    pad.submit(keyboard, nullptr, 0, 0);
-                    pad = {};
-                    IOLockUnlock(l);
-                } else {
-                    pad.submit(keyboard, nullptr, 0, 0);
-                    pad = {};
-                }
-                keyboard->terminate();
-                OSSafeReleaseNULL(keyboard);
-                opd2404_cover_wired_state(false);
-                held = false;
-                coverLcdAsleep = false;
-                needWakeAck = false;
-                wakeDeadline = 0;
-                haveBattLevel = false;
-                lastBattMa = -1;
-                lastBattTx = 0;
-                battQueryStep = 0;
-                POGO_SET(clients, 0);
-                POGO_SET(battValid, 0);
-            }
+            detachCover();
             writeRegister(rail, 4, 0);
             powered = false;
             supply.off(now);
@@ -890,11 +889,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
         writeRegister(se, SE_GENI_M_IRQ_EN, 0);
         armcpu_spi_mask(pogoIntid, true);
     }
-    if (keyboard) {
-        opd2404_pogo_close(keyboard);
-        keyboard->terminate();
-        keyboard->release();
-    }
+    detachCover();
 }
 
 static void pogoRun(IOService *provider)

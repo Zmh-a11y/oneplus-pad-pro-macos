@@ -37,7 +37,9 @@ bool opd2404_gpu_sleep_ready() __attribute__((weak_import));
 bool opd2404_glink_system_sleep(bool);
 extern "C" void opd2404_sensors_system_sleep(bool);
 extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
+extern "C" int opd2404_sensors_refresh_hall_on_wake(void) __attribute__((weak_import));
 bool opd2404_clamshell_eligible(void);
+void opd2404_clamshell_reevaluate(void);
 void opd2404_pencil_system_sleep(bool);
 bool opd2404_smem_sleep_item(volatile uint8_t *, uint16_t, uint16_t, uint32_t *, uint32_t *);
 }
@@ -75,6 +77,8 @@ extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 extern "C" void opd2404_internal_panel_sleep_request(bool sleep) __attribute__((weak_import));
+extern "C" void opd2404_external_dp_sleep_request(bool sleep) __attribute__((weak_import));
+extern "C" void opd2404_bt_system_wake(void) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
 extern "C" bool opd2404_external_power_connected(void) __attribute__((weak_import));
@@ -488,9 +492,11 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
             opd2404_wifi_system_did_wake(false);
         }
+        if (opd2404_bt_system_wake) {
+            opd2404_bt_system_wake();
+        }
         break;
     case kIOMessageSystemWillPowerOn: {
-        __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
         if (root && src != kWakeNone) {
             const char *reason = (src == kWakeHall) ? "OPD2404 Hall Lid"
@@ -501,11 +507,14 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         break;
     }
     case kIOMessageSystemHasPoweredOn: {
-        __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         __atomic_fetch_add(&gHasPoweredOnMsgs, 1U, __ATOMIC_RELAXED);
         if (&opd2404_wdt_sleep_resume) {
             opd2404_wdt_sleep_resume();
         }
+        const bool lidClosed = (&opd2404_sensors_refresh_hall_on_wake != nullptr)
+            ? (opd2404_sensors_refresh_hall_on_wake() != 0)
+            : ((&opd2404_sensors_hall_closed != nullptr) && opd2404_sensors_hall_closed() != 0);
+        __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         opd2404_pencil_system_sleep(false);
         opd2404_sensors_system_sleep(false);
         (void)opd2404_glink_system_sleep(false);
@@ -514,12 +523,32 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             opd2404_cpu_idle_set_sleep_pause(false);
         }
         const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
-        const bool lidClosed = (&opd2404_sensors_hall_closed != nullptr) &&
-                               opd2404_sensors_hall_closed() != 0;
-        const bool keepDark = lidClosed && !opd2404_clamshell_eligible() &&
+        const bool clamshell = lidClosed && opd2404_clamshell_eligible();
+        const bool keepDark = lidClosed && !clamshell &&
                               src != kWakeHall && src != kWakePower;
-        if (!keepDark && &opd2404_display_sleep_request && (!&opd2404_gop_asleep || opd2404_gop_asleep())) {
-            opd2404_display_sleep_request(false);
+        if (clamshell) {
+            const uint32_t prevClamshell = __atomic_exchange_n(&gClamshellActive, 1U, __ATOMIC_ACQ_REL);
+            if (prevClamshell == 0U) {
+                __atomic_fetch_add(&gClamshellEntries, 1U, __ATOMIC_RELAXED);
+            }
+            if (&opd2404_internal_panel_sleep_request &&
+                (!&opd2404_gop_asleep || !opd2404_gop_asleep())) {
+                opd2404_internal_panel_sleep_request(true);
+            }
+            if (&opd2404_external_dp_sleep_request) {
+                opd2404_external_dp_sleep_request(false);
+            }
+        } else {
+            if (__atomic_load_n(&gClamshellActive, __ATOMIC_ACQUIRE) != 0U) {
+                __atomic_store_n(&gClamshellActive, 0U, __ATOMIC_RELEASE);
+            }
+            if (keepDark) {
+                if (&opd2404_display_sleep_request) {
+                    opd2404_display_sleep_request(true);
+                }
+            } else if (&opd2404_display_sleep_request && (!&opd2404_gop_asleep || opd2404_gop_asleep())) {
+                opd2404_display_sleep_request(false);
+            }
         }
         if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
             opd2404_wifi_system_did_wake(true);
@@ -528,6 +557,9 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             root->requestUserActive(root, src == kWakeHall ? "OPD2404 Hall Lid" :
                                          (src == kWakeCharger ? "OPD2404 Charger Plug" :
                                          (src == kWakePower ? "OPD2404 Power Button" : "OPD2404 PlatformWake")));
+        }
+        if (opd2404_bt_system_wake) {
+            opd2404_bt_system_wake();
         }
         break;
     }
@@ -710,7 +742,9 @@ extern "C" void opd2404_clamshell_reevaluate(void)
 {
     if (__atomic_load_n(&gClamshellActive, __ATOMIC_ACQUIRE) != 0U && !opd2404_clamshell_eligible()) {
         __atomic_store_n(&gClamshellActive, 0U, __ATOMIC_RELEASE);
-        if (&opd2404_display_sleep_request) {
+        if (&opd2404_gop_asleep && opd2404_gop_asleep() && &opd2404_external_dp_sleep_request) {
+            opd2404_external_dp_sleep_request(true);
+        } else if (&opd2404_display_sleep_request) {
             opd2404_display_sleep_request(true);
         }
     }

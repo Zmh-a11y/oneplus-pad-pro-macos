@@ -4,8 +4,8 @@ schema_version = 1
 [sources.nativemetal]
 repository = "UniXNU/NativeMetal"
 url = "https://github.com/UniXNU/NativeMetal.git"
-commit = "7634a87c3d356a65a22dac755a8c1d69215c922a"
-tree = "26274a3d9a11e7aed69cc69b45f05dd05f45bb35"
+commit = "2ff51c48d99817a3ae586108388e8a3af4cd219b"
+tree = "0245d005669de5a69357f85417a443576a0caf46"
 default_path = "../NativeMetal"
 require_clean = true
 cargo_locked = true

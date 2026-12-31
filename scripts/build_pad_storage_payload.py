@@ -1119,16 +1119,29 @@ def build_direct(ctx, base, checkpoint, panic_bounds=None, graphics_console=Fals
         image = payload.build(ctx, kernel)
     payload.finish_build(ctx)
     target = ROOT / "out/ufs-100g" / (f"unixnu-boot-{checkpoint}.fat" if checkpoint else "unixnu-boot.fat")
+    root_image = base / "storage/userdata/userdata-root.img"
+    root_target = target.with_name("unixnu-root.img")
+    if target.exists() and target.samefile(image):
+        raise SystemExit("Unexpected UFS boot target aliasing build output")
+    if not root_image.exists():
+        raise SystemExit(f"Missing UFS root image: {root_image}")
+    if target.exists() and target.samefile(root_image):
+        raise SystemExit("Unexpected UFS boot target aliasing root image")
+    if root_target.exists():
+        if not root_target.samefile(root_image):
+            raise SystemExit("Unexpected existing UFS root image")
+        if target.exists() and target.samefile(root_target):
+            raise SystemExit("Unexpected UFS boot target aliasing root target")
     temporary = target.with_suffix(".pending")
     temporary.unlink(missing_ok=True)
     os.link(image, temporary)
-    temporary.replace(target)
-    root_image = base / "storage/userdata/userdata-root.img"
-    root_target = target.with_name("unixnu-root.img")
-    if not root_target.exists():
-        os.link(root_image, root_target)
-    elif not root_target.samefile(root_image):
-        raise SystemExit("Unexpected existing UFS root image")
+    try:
+        if not root_target.exists():
+            os.link(root_image, root_target)
+        temporary.replace(target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     report = dict(boot=str(target), root=str(root_target), data=data["output"],
                   memory_window_bytes=high - upper_start, memory_envelope=[low, high],
                   cpu_count=len(inventory["cpus"]), configured_cpu_count=cpu_limit or len(inventory["cpus"]),
@@ -1189,7 +1202,7 @@ def main():
     parser.add_argument("--gpu-stock-dvfs", action="store_true",
                         help="Allow stock common A750 clock levels after GMU battery-current limiting is acknowledged")
     parser.add_argument("--triple-buffer", action="store_true",
-                        help="Enable the signed Metal driver's compositor buffering option for direct scanout")
+                        help="Deprecated compatibility option, accepted and ignored")
     parser.add_argument("--free-wakeup", action="store_true",
                         help="Use the signed Metal driver's 120 Hz compositor wakeup policy")
     parser.add_argument("--dpu-scanout", type=int, choices=(1, 2),
@@ -1358,14 +1371,12 @@ def main():
         parser.error("--gpu-average-bw requires stock GPU DVFS")
     if opts.gpu_system_cache and not opts.a750_graphics:
         parser.error("--gpu-system-cache requires native A750 graphics")
-    if opts.turnip_render and not opts.a750_metal_runtime:
-        parser.error("--turnip-render requires the Metal runtime")
+    if opts.turnip_render and (not opts.a750_graphics or not opts.a750_metal_runtime):
+        parser.error("--turnip-render requires native A750 graphics and the Metal runtime")
     if opts.dpu_scanout and (not opts.a750_graphics or not opts.direct_ufs):
         parser.error("--dpu-scanout requires direct UFS and native graphics")
-    if opts.triple_buffer and (opts.dpu_scanout != 2 or not opts.panel_120hz or not opts.a750_metal_runtime):
-        parser.error("--triple-buffer requires 120 Hz direct scanout and the Metal runtime")
-    if opts.free_wakeup and not opts.triple_buffer:
-        parser.error("--free-wakeup requires the direct-scanout triple-buffer configuration")
+    if opts.free_wakeup and (opts.dpu_scanout != 2 or not opts.panel_120hz or not opts.a750_metal_runtime):
+        parser.error("--free-wakeup requires 120 Hz direct scanout and the Metal runtime")
     if opts.panel_register_trace and (not opts.direct_ufs or opts.checkpoint != "graphics-console-trace"):
         parser.error("--panel-register-trace requires the direct UFS graphics console trace")
     if opts.stay_in_macos:
@@ -1456,7 +1467,7 @@ def main():
                 defaults = ctx.board.setdefault("adt", {}).setdefault("defaults", {})
                 defaults.setdefault("u32", {})["opd2404-desktop-window-seconds"] = opts.desktop_window
         if opts.scanout_capture:
-            # 常驻桌面同时开启两项 CA 选项时将截帧开关与截帧时刻一起放入 ADT。
+            # 常驻桌面开启 CA free wakeup 时将截帧开关与截帧时刻一起放入 ADT。
             if opts.stay_in_macos and opts.free_wakeup:
                 ctx.board["adt"]["defaults"]["u32"]["opd2404-scanout-capture"] = 1
             else:
@@ -1546,16 +1557,17 @@ def main():
         if opts.a750_graphics:
             # The firmware GOP starts at 60 Hz. Follow the selected physical
             # panel mode when publishing vertical blanking to the compositor.
+            # When opd2404-panel-120hz=1 is set in ADT, native_legacy_refresh_hz()
+            # ignores vsync=; only emit vsync=60 on legacy 60 Hz fallback builds.
             ctx.board["payload"]["kernel_args"].extend([
                 "opd2404-a750-graphics=1", "opd2404-framebuffer-power=1",
-                "vsync=120" if opts.panel_120hz else "vsync=60",
             ])
+            if not opts.panel_120hz:
+                ctx.board["payload"]["kernel_args"].append("vsync=60")
             if opts.a750_metal_flow is not None:
                 ctx.board["payload"]["kernel_args"].append(f"metal-flow={opts.a750_metal_flow}")
             if opts.turnip_render:
                 ctx.board["payload"]["kernel_args"].append(f"tu-debug={opts.turnip_render}")
-            if opts.triple_buffer:
-                ctx.board["payload"]["kernel_args"].append("ca-triple-buffer=1")
             if opts.free_wakeup:
                 ctx.board["payload"]["kernel_args"].append("ca-free-wakeup=1")
             if opts.a750_metal_telemetry:

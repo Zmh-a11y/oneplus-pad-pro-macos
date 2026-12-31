@@ -724,10 +724,11 @@ static void padWriteNvramMsgbuf(bool emergency)
     const int total = size > kMaxTotal ? kMaxTotal : size;
     const int first = size - total;
     int pos = first;
-    for (unsigned idx = 0; idx < 4u && pos < size; ++idx) {
+    unsigned written = 0u;
+    while (written < 4u && pos < size) {
         memset(&padMsgChunkBuf, 0, sizeof(padMsgChunkBuf));
         memcpy(padMsgChunkBuf.magic, "PADBTMSG", 8);
-        padMsgChunkBuf.chunkIndex = idx;
+        padMsgChunkBuf.chunkIndex = written;
         int out = 0;
         while (pos < size && out < kChunkCap) {
             const char c = messages->msg_bufc[(next + pos) % size];
@@ -736,8 +737,13 @@ static void padWriteNvramMsgbuf(bool emergency)
         }
         padMsgChunkBuf.textBytes = static_cast<uint32_t>(out);
         if (out > 0) {
-            (void)opd2404_nvram_slot_write(4u + idx, &padMsgChunkBuf, emergency);
+            (void)opd2404_nvram_slot_write(4u + written, &padMsgChunkBuf, emergency);
+            ++written;
         }
+    }
+    if (written < 4u) {
+        memset(&padMsgChunkBuf, 0, sizeof(padMsgChunkBuf));
+        (void)opd2404_nvram_slot_write(4u + written, &padMsgChunkBuf, emergency);
     }
     __atomic_store_n(&padMsgBufLock, 0u, __ATOMIC_RELEASE);
 }
@@ -858,7 +864,7 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
         (void)native_adreno_fences(&gpuSub, &gpuDone);
     }
 #endif
-    size_t used = static_cast<size_t>(snprintf(sample.text, sizeof(sample.text),
+    const int headLen = snprintf(sample.text, sizeof(sample.text),
         "OPD2404 LIVE: seq=%u uptime_ms=%llu desktop=%u client_pid=%d frames=%u copies=%llu "
         "aks=%u/%u gpu_ready=%u gpu_fence=%u:%u wdtd_ext=%u boot_stage=%d ufs_p=%u ufs_l=%u\n",
         sample.sequence, static_cast<unsigned long long>(uptimeMs),
@@ -877,7 +883,10 @@ static void padWriteNvramLiveHeartbeat(uint64_t uptimeMs)
         __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED),
         gHost.poisoned ? 1u : 0u,
-        __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u));
+        __atomic_load_n(&gPadUnsaved.lost, __ATOMIC_ACQUIRE) ? 1u : 0u);
+    size_t used = headLen > 0
+        ? (static_cast<size_t>(headLen) < sizeof(sample.text) ? static_cast<size_t>(headLen) : sizeof(sample.text) - 1)
+        : 0;
     if (used + 128 < sizeof(sample.text)) {
         used += opd2404_copy_display_wait_samples(sample.text + used, sizeof(sample.text) - used);
     }
@@ -1289,9 +1298,13 @@ static void padWriteGpuHangTrace(uint32_t completed)
     uint64_t uptimeMs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
     uptimeMs /= 1000000ULL;
-    size_t used = snprintf(sample.text, sizeof(sample.text) - 512,
+    const size_t headCap = sizeof(sample.text) - 512;
+    const int headLen = snprintf(sample.text, headCap,
         "OPD2404 GPU HANG PRE-RESET: seq=%u uptime_ms=%llu completed=%u\n",
         seq, static_cast<unsigned long long>(uptimeMs), completed);
+    size_t used = headLen > 0
+        ? (static_cast<size_t>(headLen) < headCap ? static_cast<size_t>(headLen) : headCap - 1)
+        : 0;
     if (used < sizeof(sample.text)) {
         used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
     }
@@ -1386,21 +1399,21 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
         uintptr_t frames[24];
         const unsigned frameCount = backtrace(frames, sizeof(frames) / sizeof(frames[0]), nullptr, nullptr);
         size_t used = sample.textBytes;
-        used += snprintf(sample.text + used, sizeof(sample.text) - used,
+        padAppendFmt(sample.text, sizeof(sample.text), used,
             "\nOPD2404 panic stack: slide=0x%llx frames=", static_cast<unsigned long long>(vm_kernel_slide));
         for (unsigned index = 0; index < frameCount && used + 24 < sizeof(sample.text); ++index) {
-            used += snprintf(sample.text + used, sizeof(sample.text) - used,
+            padAppendFmt(sample.text, sizeof(sample.text), used,
                 " 0x%llx", static_cast<unsigned long long>(frames[index]));
         }
         const uint64_t uplError = __atomic_load_n(&padUplLastError, __ATOMIC_ACQUIRE);
         if (used + 128 < sizeof(sample.text)) {
-            used += snprintf(sample.text + used, sizeof(sample.text) - used,
+            padAppendFmt(sample.text, sizeof(sample.text), used,
                 "\nOPD2404 ubc_upl_map errors=%u last_kr=%u upl_bytes=%u\n",
                 __atomic_load_n(&padUplErrorCount, __ATOMIC_RELAXED),
                 static_cast<unsigned>(uplError), static_cast<unsigned>(uplError >> 32));
         }
         if (used + 180 < sizeof(sample.text) && __atomic_load_n(&padUplRangeState, __ATOMIC_ACQUIRE) == 2) {
-            used += snprintf(sample.text + used, sizeof(sample.text) - used,
+            padAppendFmt(sample.text, sizeof(sample.text), used,
                 "OPD2404 shared VA bytes=%llu free=%llu largest=%llu entries=%llu largest_tag=%llu tag_bytes=%llu\n",
                 padUplRange[0], padUplRange[1], padUplRange[2], padUplRange[3], padUplRange[4], padUplRange[5]);
         }
@@ -2087,7 +2100,8 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
         uint64_t uptimeMs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
         uptimeMs /= 1000000ULL;
-        size_t used = snprintf(sample.text, sizeof(sample.text) - 512,
+        const size_t headCap = sizeof(sample.text) - 512;
+        const int headLen = snprintf(sample.text, headCap,
             "OPD2404 WATCHDOG RESET: reason=%s uptime_ms=%llu gpu_fence=%u:%u wdtd_ext=%u wdtd_age_ms=%llu "
             "wdtd_dis=%u refreshes=%u boot_stage=%d\n",
             reason ? reason : "unknown",
@@ -2098,6 +2112,9 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
             __atomic_load_n(&opd2404_watchdog_disable_count, __ATOMIC_RELAXED),
             __atomic_load_n(&padWatchdogRefreshes, __ATOMIC_RELAXED),
             __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED));
+        size_t used = headLen > 0
+            ? (static_cast<size_t>(headLen) < headCap ? static_cast<size_t>(headLen) : headCap - 1)
+            : 0;
         if (used < sizeof(sample.text)) {
             used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
         }
@@ -2293,7 +2310,8 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
             source="scheduler";
     }
 #endif
-    return static_cast<unsigned>(snprintf(out, cap,
+    if (!out || !cap) return 0;
+    const int n = snprintf(out, cap,
         "enabled=%u pmic_wdt=%d(apid=%d,own=%d,ts=%02x:%02x,init=%u/%u/%02x/%02x/%02x/%02x:%02x,cur=%u/%u/%02x/%02x,ie=%02x,rt=%02x,lat=%02x,psh=%02x:%02x,pets=%u,err=%u,late=%u,tries=%u) "
         "sdi=%d(fn=%llx,res=%llx) bark_irq=%u bark_core=%u bark_router=%llx timer_wdt=%u cpu0_chk=%u cpu0_age_ms=%llu "
         "dload_scm=%d imem=%x->%x tcsr=%x->%x(rc=%d) refreshes=%u wdtd_ext=%u wdtd_dis=%u wdtd_age_ms=%llu "
@@ -2332,7 +2350,12 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         __atomic_load_n(&padWatchdogGpuProgress, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(armLeftMs),
         __atomic_load_n(&opd2404_watchdog_force_freeze, __ATOMIC_RELAXED),
-        __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
+        __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED));
+    if (n <= 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    return static_cast<unsigned>(static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1);
 }
 
 
@@ -2695,6 +2718,9 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
             liveUptimeMs /= 1000000ULL;
             if (liveUptimeMs <= 180000ULL) {
                 padWriteNvramLiveHeartbeat(liveUptimeMs);
+            } else {
+                // 启动 3 分钟后仍周期性轻量刷新桌面就绪态，确保注销/桌面进程退出时即时同步（不写闪存）。
+                opd2404_refresh_desktop_session();
             }
             unsigned autoVerifySec = 0;
             if (PE_parse_boot_argn("opd2404-autoverify-sec", &autoVerifySec, sizeof(autoVerifySec)) &&

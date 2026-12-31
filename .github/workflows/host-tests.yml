@@ -5,36 +5,38 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      native_checks_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: host-tests-${{ github.ref }}
+  group: host-tests-${{ github.ref }}-${{ github.workflow }}
   cancel-in-progress: true
 
 jobs:
-  host-tests:
-    name: Host checks and unit tests
+  policy-checks:
+    name: Freestanding headers and C++ policy tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install ARM64 cross-compiler and host test tools
+      - name: Check standalone freestanding policy headers
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross dosfstools mtools
-      - name: Install Python test dependencies
-        run: python3 -m pip install --no-cache-dir cryptography
-      - name: Check POSIX shell script syntax
-        run: |
-          sh -n boot/installer/init
-          sh -n boot/installer/udhcpc.script
-          sh -n scripts/pad_remote_boot.sh
-          sh -n userland/boot-switch/android/pad-boot-switch.sh
-          sh -n userland/pad-companion/pad-diag.sh
+          shared=(package/PadAlsFilter.h package/PadPogoPalmPolicy.h
+                  package/PadTouchTrackpadPolicy.h package/PadBluetoothProto.h)
+          for header in "${shared[@]}"; do
+            printf '#include "%s"\n' "$header" | gcc -std=c11 -Wall -Wextra -Werror -ffreestanding -fsyntax-only -x c -
+          done
+          for header in "${shared[@]}" package/PadA750DcvsPolicy.h package/PadBatteryHeat.h \
+                        package/PadCpuFreqPolicy.h package/PadCpuIdlePolicy.h \
+                        package/PadDpuRm.h package/PadDpuSurface.h; do
+            printf '#include "%s"\n' "$header" | g++ -std=c++17 -Wall -Wextra -Werror -ffreestanding -fsyntax-only -x c++ -
+          done
       - name: Check freestanding C/C++ headers
         run: |
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c - <<'EOF'
@@ -85,6 +87,65 @@ jobs:
           #endif
           int main() { return 0; }
           EOF
+      - name: Build and run standalone C++17 policy tests
+        run: |
+          for source in tests/pad_a750_dcvs_policy.cpp tests/pad_cpufreq_policy.cpp \
+                        tests/pad_cpuidle_policy.cpp tests/pad_dpu_rm.cpp tests/pad_dpu_surface.cpp; do
+            binary="$RUNNER_TEMP/$(basename "$source" .cpp)"
+            g++ -std=c++17 -Wall -Wextra -Werror -Ipackage "$source" -o "$binary"
+            "$binary"
+          done
+
+  macos-objc-syntax:
+    name: macOS Objective-C and Objective-C++ syntax
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check ARC and blocks against the macOS SDK
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -fsyntax-only -Wall -Wextra -Ipackage \
+            userland/powerd/pad-powerd.m userland/wifi-service/pad-wifi-service.m \
+            userland/pad-companion/PadCompanion.m userland/rotate/pad-rotated.m \
+            package/coverd/coverd_bt.m
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -fsyntax-only -Wall -Wextra -std=c++17 -Ipackage \
+            package/baa-compat/BaaCompat.mm package/ids-compat/IdsCompat.mm \
+            package/music-bridge/MusicBridge.mm package/music-bridge/MusicEmeController.mm \
+            package/music-bridge/MusicFairPlayController.mm
+      - name: Check on-screen keyboard and input method sources
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -fsyntax-only -Wall -Wextra -Iuserland/osk \
+            userland/osk/pad-osk.m userland/osk/TouchKeyboard.m
+          xcrun --sdk macosx clang -fobjc-arc -fblocks -fsyntax-only -Wall -Wextra -std=c++17 \
+            -Iuserland/osk -Iuserland/osk/engine -Iuserland/osk/app \
+            userland/osk/app/PadFocusMonitor.mm userland/osk/app/PadHidInjector.mm \
+            userland/osk/app/PadLiquidGlass.mm userland/osk/app/PadMultiTouchView.mm \
+            userland/osk/app/PadTopBarView.mm userland/osk/app/TouchKeyboardMain.mm
+      - name: Check macOS boot-switch C syntax
+        run: |
+          xcrun --sdk macosx clang -std=c11 -Wall -Wextra -fsyntax-only -Iuserland/pad-companion userland/boot-switch/boot-switch.c
+
+  host-tests:
+    name: Host checks and unit tests
+    if: ${{ !inputs.native_checks_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ARM64 cross-compiler and host test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross dosfstools mtools
+      - name: Install Python test dependencies
+        run: python3 -m pip install --no-cache-dir cryptography
+      - name: Check POSIX shell script syntax
+        run: |
+          sh -n boot/installer/init
+          sh -n boot/installer/udhcpc.script
+          sh -n scripts/pad_remote_boot.sh
+          sh -n userland/boot-switch/android/pad-boot-switch.sh
+          sh -n userland/pad-companion/pad-diag.sh
       - name: Cross-compile Stage 0 and static ARM64 installer binaries
         run: |
           make -C boot/stage0 OUT=/tmp/stage0-out
@@ -112,6 +173,7 @@ jobs:
 
   windows-cp1252-smoke:
     name: Windows cp1252 strict smoke tests
+    if: ${{ !inputs.native_checks_only }}
     runs-on: windows-latest
     env:
       PYTHONIOENCODING: cp1252:strict
@@ -133,4 +195,6 @@ jobs:
             tests.test_wave6_codex_r2_installer_closure `
             tests.test_wave7_ci_and_parallel_download `
             tests.test_upstream_pins_and_gpu_provenance `
-            tests.test_ram_storage_tier_matrix
+            tests.test_ram_storage_tier_matrix `
+            tests.test_ota_rollback `
+            tests.test_github_online_update

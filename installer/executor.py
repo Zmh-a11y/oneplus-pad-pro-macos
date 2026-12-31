@@ -15,7 +15,8 @@ from . import baseline, boot_guard, boot_slot
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
 from .layout import (
-    GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout, plan_verified_v2_at_esp_lba,
+    GPT, SECTOR, detect_layout, parse_gpt, plan_at_esp_lba, plan_layout,
+    plan_verified_v2_at_esp_lba, pure_macos_esp_lba,
 )
 from .state import InstallState, atomic_write, file_sha256, save_json, sha256, work_lock
 
@@ -534,7 +535,10 @@ class _Transaction:
         )
         blank_restore = (operation == "restore-android" and _opt(opts, "erase_userdata") is True
                          and self.info.get("ota_unknown_reason") == "metadata_blank")
-        _preflight(self.info, allow_erased_metadata=resuming_erased or blank_restore)
+        blank_update = (operation == "update"
+                        and self.info.get("ota_unknown_reason") == "metadata_blank"
+                        and not self.info.get("ota_snapshot_pending"))
+        _preflight(self.info, allow_erased_metadata=resuming_erased or blank_restore or blank_update)
         self.slot = normalize_slot(self.info["current_slot"])
         if self.execute:
             for directory in (work / "backup", _opt(opts, "backup")):
@@ -556,6 +560,16 @@ class _Transaction:
         self.blank_restore = blank_restore and self.layout == "installed_v2"
         if blank_restore:
             _need(self.blank_restore or resuming_erased, "空白 metadata 仅允许恢复已安装的双系统")
+        is_pure_v2 = False
+        if self.layout == "installed_v2":
+            try:
+                is_pure_v2 = self.before.by_name("unixnu-boot").first_lba == pure_macos_esp_lba(self.before)
+            except (KeyError, ValueError):
+                is_pure_v2 = False
+        self.blank_update = blank_update and is_pure_v2
+        if blank_update:
+            _need(self.blank_update or resuming_erased, "空白 metadata 仅允许升级纯 macOS 布局")
+        self.allow_erased_metadata = bool(resuming_erased or self.blank_restore or self.blank_update)
 
     def start(self, target, folder, inputs):
         manifest = str((folder / "manifest.json").resolve()) if folder else None
@@ -1023,7 +1037,11 @@ def _commit_update(tx, changes):
 
     def check_target():
         live = t.query()
-        _preflight(live, expected_slot=tx.slot)
+        _preflight(
+            live,
+            expected_slot=tx.slot,
+            allow_erased_metadata=getattr(tx, "allow_erased_metadata", False),
+        )
         _need(live["serial"] == state.serial and t.read_gpt() == _raw(tx.before),
               "升级期间设备或 GPT 发生变化")
         t.require_recovery()
@@ -1209,6 +1227,9 @@ def _restore(tx):
                allow_erased_metadata=erased_meta or tx.blank_restore)
     verify_restore_source(t, folder, live_restore, target_slot, hashes, force=force,
                           allow_modified_init_boot=allow_modified_init_boot)
+    on_restore_start = _opt(opts, "on_restore_start")
+    if callable(on_restore_start):
+        on_restore_start()
     for name in triplet:
         filename = name + ".img"
         if "restore_" + name in tx.state.completed_steps:

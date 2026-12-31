@@ -42,7 +42,7 @@
  }
 --- a/nw_mainline.c
 +++ b/nw_mainline.c
-@@ -493,9 +493,11 @@
+@@ -644,9 +644,11 @@
    packet->length = length; packet->context = context; packet->reader = reader; packet->release = release;
    return queue_packet(packet);
  }
@@ -54,30 +54,82 @@
      lx_shared_spin_lock(&boundary_lock); struct tx_packet *item = tx_head;
      bool allowed = !stopping && status.state == NW_STA_UP && item && item->epoch == epoch;
      if (item) { tx_head = item->next; if (!tx_head) tx_tail = NULL; tx_count--; tx_bytes -= item->length; }
-@@ -551,6 +553,7 @@
+@@ -702,6 +704,7 @@
    }
    lx_shared_spin_unlock(&boundary_lock);
    if (timed_out) complete_join(operation_id, NW_RES_TIMEOUT);
 +  if (nw_wifi_held()) return; /* leave radio, join and scan requests queued */
    bool power_pending, power_enabled; unsigned power_revision;
-   lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
+   lx_shared_spin_lock(&boundary_lock); ui_wake = false; power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
    if (power_pending) {
-@@ -636,7 +639,7 @@
+@@ -849,7 +852,7 @@
  void nw_mainline_poll(void) {
    /* ndo_start_xmit is a nonblocking softirq entry in Linux. Let data move
     * through firmware/control waits; it never acquires the wiphy mutex. */
--  if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
-+  if (nw_mainline_pending() && !stopping && !nw_wifi_held()) queue_work(system_bh_wq, &transmit_work);
+-  if (nw_mainline_tx_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
++  if (nw_mainline_tx_pending() && !stopping && !nw_wifi_held()) queue_work(system_bh_wq, &transmit_work);
  }
  void nw_mainline_shutdown(void) {
-   lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); clear_connection(NW_STA_OFF); epoch++;
+   lx_shared_spin_lock(&boundary_lock); stopping = true; ui_wake = false; join_waiting = false; memzero_explicit(&ui, sizeof(ui)); ++ui_seq; clear_connection(NW_STA_OFF); epoch++;
 --- a/nw_wifi.c
 +++ b/nw_wifi.c
-@@ -231,15 +231,31 @@
+@@ -37,6 +37,8 @@
+ /* The first WMI command that times out: the copy engines' ring positions (host and device side) and the WMI credits are logged, then the device is
+  * asked for its RAM dump, which shows where the firmware stands. */
+ static int g_wmi_stuck;
++static bool wmi_stuck_cooldown;
++static u64 wmi_stuck_rearm_at;
+ static void ring_state(struct ath12k_base *ab, int p) {
+   struct ath12k_ce_pipe *pipe = &ab->ce.ce_pipe[p];
+   if (pipe->src_ring) {
+@@ -101,15 +103,19 @@
+   lx_log(3, "stuck: no aer capability");
+ }
+ static void wmi_stuck(void) {
+-  if (g_wmi_stuck != 1 || !g_hw) return;
+-  g_wmi_stuck = 2;
++  if (READ_ONCE(wmi_stuck_cooldown) || !g_hw) return;
++  int events = __atomic_exchange_n(&g_wmi_stuck, 0, __ATOMIC_ACQ_REL);
++  if (events <= 0) return;
++  WRITE_ONCE(wmi_stuck_cooldown, true);
+   struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab;
+   for (int p = 1; p <= 4; p++) ring_state(ab, p);
+   lx_log(3, "stuck: wmi credits %d, mhi ee %d state %d", ab->htc.endpoint[ATH12K_HTC_EP_2].tx_credits, ath12k_pci_priv(ab)->mhi_ctrl->ee,
+          ath12k_pci_priv(ab)->mhi_ctrl->dev_state);
+   pci_state();
+   ddr_check(ab);
+-  lx_log(3, "stuck: asking for the RAM dump: %d", mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl));
++  int rddm_rc = mhi_force_rddm_mode(ath12k_pci_priv(ab)->mhi_ctrl);
++  lx_log(3, "stuck: asking for the RAM dump: %d", rddm_rc);
++  wmi_stuck_rearm_at = lx_now_ms() + (rddm_rc ? 10000ULL : 15000ULL);
+ }
+ /* The driver's counts of transmit completions: by the module that released the frame, the firmware's status and the queue manager's reason. */
+ void nw_wifi_tx_reasons(char *b, int n) {
+@@ -193,11 +199,14 @@
+     }
+     if (o) lx_log(6, "%s", b);
+     p += tl; } }
++static int log_tap_done;
++static bool was_held;
+ static void log_tap(int level, const char *line) {
+-  static int done; (void)level;
+-  if (!g_wmi_stuck && has_text(line, "wmi command") && has_text(line, "timeout")) g_wmi_stuck = 1;
+-  if (done || !has_text(line, "MHI_CB_EE_RDDM") || !nw_board || !nw_board->bar) return;
+-  done = 1;
++  (void)level;
++  if (!READ_ONCE(wmi_stuck_cooldown) && has_text(line, "wmi command") && has_text(line, "timeout") &&
++      __atomic_load_n(&g_wmi_stuck, __ATOMIC_ACQUIRE) < 64) __atomic_fetch_add(&g_wmi_stuck, 1, __ATOMIC_ACQ_REL);
++  if (log_tap_done || !has_text(line, "MHI_CB_EE_RDDM") || !nw_board || !nw_board->bar) return;
++  log_tap_done = 1;
+   const volatile u8 *m = nw_board->bar; u32 bhi = readl(m + 0x28);
+   if (bhi >= nw_board->bar_len) bhi = 0x100;
+   lx_log(3, "rddm: mhistatus %08x mhictrl %08x ee %08x bhi-status %08x err %08x dbg %08x %08x %08x",
+@@ -231,15 +240,32 @@
      lx_irq_raise(nw_board->irq_base + bit);
    }
  }
 +bool nw_wifi_held(void);
++void opd2404_wifi_ps_reset(void);
  unsigned nw_wifi_wait_ms(unsigned maximum) {
 -  return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum);
 +  return !nw_wifi_held() && (nw_mainline_pending() || nw_wifi_control_pending()) ? 0 : lx_next_wait_ms(maximum);
@@ -106,22 +158,39 @@
    r = lx_init_cfg80211_init(); if (r) goto fail;
    cfg_started = true;
    r = lx_init_ieee80211_init(); if (r) goto fail;
-@@ -285,7 +301,9 @@
+@@ -285,7 +311,25 @@
  /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
   * lx_pump's own result is no guide, every handler is offered a look on each call. */
  int nw_wifi_step(void) {
 -  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
-+  static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run();
-+  if (nw_wifi_held()) return lx_next_wait_ms(1000) == 0;
++  static unsigned last_frames; nw_wifi_control_poll(); lx_pump();
++  if (was_held && !nw_wifi_held()) {
++    was_held = false;
++    log_tap_done = 0;
++    __atomic_store_n(&g_wmi_stuck, 0, __ATOMIC_RELEASE);
++    WRITE_ONCE(wmi_stuck_cooldown, false);
++    wmi_stuck_rearm_at = 0;
++    /* The first resumed mainline pass must check PS against the new firmware. */
++    opd2404_wifi_ps_reset();
++  }
++  nw_mainline_run();
++  if (nw_wifi_held()) { was_held = true; wmi_stuck_rearm_at = 0; return lx_next_wait_ms(1000) == 0; }
++  if (READ_ONCE(wmi_stuck_cooldown) && wmi_stuck_rearm_at && lx_now_ms() >= wmi_stuck_rearm_at) {
++    lx_log(4, "stuck: rddm recovery inactive after cooldown, re-arming wmi stuck detector");
++    __atomic_store_n(&g_wmi_stuck, 0, __ATOMIC_RELEASE);
++    WRITE_ONCE(wmi_stuck_cooldown, false);
++    wmi_stuck_rearm_at = 0;
++  }
 +  wmi_stuck();
    static u64 next_signal;
    if (g_hw && lx_now_ms() >= next_signal) {
      next_signal = lx_now_ms() + 1000;
-@@ -296,6 +314,7 @@
+@@ -296,6 +340,8 @@
    return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
  void nw_wifi_stop(void) {
    nw_mainline_shutdown(); nw_wifi_control_shutdown();
 +  nw_wifi_hold_while(NULL);
++  was_held = false; log_tap_done = 0; __atomic_store_n(&g_wmi_stuck, 0, __ATOMIC_RELEASE); WRITE_ONCE(wmi_stuck_cooldown, false); wmi_stuck_rearm_at = 0;
    if (pci_started) { ath12k_wifi7_pci_exit(); pci_started = false; }
    if (qrtr_started) { nw_qrtr_mhi_unregister(); qrtr_started = false; }
    if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }

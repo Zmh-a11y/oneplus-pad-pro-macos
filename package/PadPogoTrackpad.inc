@@ -6,7 +6,10 @@
 // Falls back to 8-byte 0x02 relative mouse packets before macOS leashes multitouch mode.
 extern "C" bool opd2404_pogo_touch_report(IOService *, const uint8_t *, size_t);
 extern "C" bool opd2404_pogo_mt_enabled(IOService *);
+#include "PadPogoPalmPolicy.h"
 extern "C" bool opd2404_pogo_touchpad_disabled(IOService *);
+extern "C" int opd2404_pogo_get_palm_ms(void);
+extern "C" uint64_t opd2404_pogo_last_typing_ms(IOService *);
 
 struct PadPogoTrackpad {
     struct Point {
@@ -24,6 +27,7 @@ struct PadPogoTrackpad {
 
     Point active[5]{};
     unsigned count = 0;
+    PadPogoPalmState palmState{};
     uint8_t buttons = 0;
     uint64_t startNs = 0;
     uint64_t lastMs = 0;
@@ -152,6 +156,7 @@ struct PadPogoTrackpad {
 
         havePrev1 = false;
         accX = accY = 0;
+        palmState.suppressing_touch = false;
 
         if (!hadContacts && !changed) return true;
 
@@ -169,7 +174,7 @@ struct PadPogoTrackpad {
         } else if (changed) {
             ok = sendLegacyMouse(service, target, 0, 0);
         }
-        count = 0;
+        if (ok) count = 0;
         return ok;
     }
 
@@ -206,6 +211,15 @@ struct PadPogoTrackpad {
         const uint8_t rawFlags = p[size - 1] & 3u;
         const uint8_t nextButton = rawFlags ? 1u : 0u;
         const uint64_t pktNs = nowNs();
+        const int palmMs = opd2404_pogo_get_palm_ms();
+        if (opd2404_pogo_palm_should_suppress_with_button(
+                &palmState, count != 0, n, buttons != 0, nextButton,
+                pktNs / 1000000ULL,
+                opd2404_pogo_last_typing_ms(service),
+                palmMs > 0 ? static_cast<uint32_t>(palmMs) : 0u)) {
+            POGO_COUNT(padPalmSuppressed);
+            return;
+        }
         if (n > 0 && n == count && nextButton == buttons &&
             lastPacketNs && (pktNs - lastPacketNs) < 6000000ULL) {
             bool identical = true;
@@ -231,19 +245,25 @@ struct PadPogoTrackpad {
 
         if (nextButton && !buttons) POGO_COUNT(padClicks);
 
+        bool commitContacts = true;
         if (opd2404_pogo_mt_enabled(service)) {
             uint8_t fingers[10 * 9];
             unsigned outCount = 0;
+            bool makeSent = false;
             // If fingers and physical click arrive on the exact same first packet,
             // announce contacts first (btn=0) so MTParser evaluates 2-finger / corner
             // secondary-click state before the 0x31 FW button edge fires.
             if (count == 0 && n > 0 && nextButton && !buttons) {
                 for (unsigned i = 0; i < n; ++i)
                     packFinger(fingers + i * 9u, next[i], kStateMake, false);
-                (void)sendMtFrame(service, 0, fingers, n);
-                for (unsigned i = 0; i < n; ++i)
-                    packFinger(fingers + i * 9u, next[i], kStateTouch, true);
-                outCount = n;
+                makeSent = sendMtFrame(service, 0, fingers, n);
+                if (makeSent) {
+                    for (unsigned i = 0; i < n; ++i)
+                        packFinger(fingers + i * 9u, next[i], kStateTouch, true);
+                    outCount = n;
+                } else {
+                    commitContacts = false;
+                }
             } else {
                 for (unsigned i = 0; i < n; ++i) {
                     const uint8_t st = contains(active, count, next[i].id) ? kStateTouch : kStateMake;
@@ -256,7 +276,7 @@ struct PadPogoTrackpad {
                     ++outCount;
                 }
             }
-            if (outCount || nextButton != buttons) {
+            if (outCount || (commitContacts && nextButton != buttons)) {
                 if (n == 1) POGO_COUNT(padMoves);
                 else if (n == 2) POGO_COUNT(padScrolls);
                 else if (n >= 3) POGO_COUNT(padGestures);
@@ -264,6 +284,7 @@ struct PadPogoTrackpad {
                 // so FIFO catch-up bursts never compress dt to 1 ms and trigger an 8x cursor jump.
                 const bool pureMove = (n > 0 && n == count && outCount == n && nextButton == buttons);
                 const bool sent = sendMtFrame(service, nextButton, fingers, outCount, pureMove ? 6 : 1);
+                if (!sent && !makeSent) commitContacts = false;
                 // After all fingers lift, emit a 0-contact idle frame (+10 ms) so gesture/tap timers close cleanly.
                 if (sent && n == 0 && outCount > 0)
                     (void)sendMtFrame(service, nextButton, nullptr, 0, 10);
@@ -299,11 +320,15 @@ struct PadPogoTrackpad {
             }
             if (dx || dy || fallbackButtons != buttons) {
                 if (dx || dy) POGO_COUNT(padMoves);
-                (void)sendLegacyMouse(service, fallbackButtons, dx, dy);
+                if (!sendLegacyMouse(service, fallbackButtons, dx, dy) && n == 0 && count > 0) {
+                    commitContacts = false;
+                }
             }
         }
 
-        if (n) memcpy(active, next, n * sizeof(Point));
-        count = n;
+        if (commitContacts) {
+            if (n) memcpy(active, next, n * sizeof(Point));
+            count = n;
+        }
     }
 };

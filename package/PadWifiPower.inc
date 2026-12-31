@@ -350,7 +350,12 @@ extern "C" bool opd2404_wifi_suspend_pci(void)
         padWifiSuspendWrite,
         padWifiSuspendSleep,
     };
-    const bool endpointLive = (padWifiPower.step >= 10 && padWifiPower.ltssm == 0x11 && cfg != nullptr);
+    const uint32_t liveCore = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    const uint32_t liveDbg = ((liveCore != UINT32_MAX) && (liveCore & (1u << 31)))
+        ? read32(ctx.bases[kOpdWifiMmioDbi], OPD2404_WIFI_DBI_PORT_DEBUG0_OFF)
+        : 0u;
+    const bool endpointLive = (padWifiPower.step >= 10 && cfg != nullptr &&
+                               liveDbg != UINT32_MAX && (liveDbg & 0x3fu) == 0x11u);
     const bool ok = opd2404_wifi_pci_suspend_sequence(&ops, &ctx, endpointLive);
     padWifiPower.core = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
     padWifiPower.domain = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PHY_GDSC_OFF);

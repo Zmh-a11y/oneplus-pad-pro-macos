@@ -114,7 +114,7 @@ int main(void) {
         daemon_src = (ROOT / "userland/powerd/pad-powerd.m").read_text(encoding="utf-8")
         self.assertIn("static bool trigger_protective_sleep", daemon_src)
         self.assertIn("opd2404_power_on_sleep_result(&gGuard, monotonic_ms(), ok);", daemon_src)
-        self.assertIn("opd2404_lpm_needs_retry(&gLpm, gDesiredLpm)", daemon_src)
+        self.assertIn("opd2404_lpm_needs_retry(&gLpm, wantEco)", daemon_src)
 
     def test_wave4a_hidpi_5_modes_in_legacy_display(self):
         src = (ROOT / "package/PadLegacyDisplay.cpp").read_text(encoding="utf-8")
@@ -152,11 +152,12 @@ int main(void) {
         self.assertIn("padObservePenActivity", panel)
 
         pen = (ROOT / "package/PadPanelPen.inc").read_text(encoding="utf-8")
-        self.assertIn("opd2404_panel_pen_activity(true)", pen)
-        self.assertIn("opd2404_panel_pen_activity(false)", pen)
+        self.assertIn("padPanelPenSetRange(1u);", pen)
+        self.assertIn("padPanelPenSetRange(0u);", pen)
+        self.assertIn("opd2404_panel_pen_activity(next != 0u);", pen)
 
         vblank = (ROOT / "package/PadDpuVblank.inc").read_text(encoding="utf-8")
-        self.assertIn("PadPenActivity", vblank)
+        self.assertIn("padVblank.penInRange", vblank)
         self.assertIn("opd2404_panel_pen_activity", vblank)
 
     def test_wave4a_sleep_charger_wake_usb_filter_and_clamshell(self):
