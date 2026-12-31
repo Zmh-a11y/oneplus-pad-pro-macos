@@ -372,11 +372,28 @@ void phyInit() {
     }
 }
 
+static bool gUtmiPipeSelected = false;
+
+// Mainline Linux drivers/usb/dwc3/dwc3-qcom.c: dwc3_qcom_select_utmi_clk().
+// QSCRATCH_GENERAL_CFG (+0x08): bit 8 = PIPE_UTMI_CLK_DIS, bit 0 = PIPE_UTMI_CLK_SEL,
+// bit 3 = PIPE3_PHYSTATUS_SW. Required whenever QMP USB3 PHY PIPE clock is unavailable
+// (including 4-lane DisplayPort Pin Assignment C/E where QMP powers down USB3 PCS).
 void selectUtmiClock() {
+    if (!gScratch.va) return;
     volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
     *cfg = *cfg | (1u << 8); barrier(); IOSleep(1);
     *cfg = *cfg | 1u | (1u << 3); barrier(); IOSleep(1);
     *cfg = *cfg & ~(1u << 8); barrier();
+    __atomic_store_n(&gUtmiPipeSelected, true, __ATOMIC_RELEASE);
+}
+
+void selectPipeClock() {
+    if (!gScratch.va) return;
+    volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
+    *cfg = *cfg | (1u << 8); barrier(); IOSleep(1);
+    *cfg = *cfg & ~(1u | (1u << 3)); barrier(); IOSleep(1);
+    *cfg = *cfg & ~(1u << 8); barrier();
+    __atomic_store_n(&gUtmiPipeSelected, false, __ATOMIC_RELEASE);
 }
 
 void vbusOverride(bool on) {
@@ -1440,20 +1457,39 @@ extern "C" void qcom_dwc3_altmode(uint16_t svid, uint8_t, uint8_t, uint8_t,
 }
 
 extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
+    // 4-lane DisplayPort (mode=2) dedicates all four QMP lanes to DP and stops the
+    // QMP USB3 PCS PIPE clock. Switch DWC3 QSCRATCH to UTMI-as-PIPE BEFORE switching
+    // QMP COM mode so USB 2.0 hubs/peripherals stay alive and xHCI HCRST/CNR never hangs.
+    if (dpActive && fourLane) {
+        selectUtmiClock();
+    }
     Region phy = {};
     if (!mapRegion(phy, kQmpPhy, 0x3000)) return;
     volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(phy.va);
     auto rd = [&](uint32_t o) -> uint32_t { return *reinterpret_cast<volatile uint32_t *>(base + o); };
     auto wr = [&](uint32_t o, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(base + o) = v; barrier(); };
     wr(kPadQmpComPower, rd(kPadQmpComPower) | 1u);
-    wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+    if (dpActive) {
+        wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+    }
     const uint32_t mode = dpActive ? (fourLane ? 2u : 3u) : 1u;
     wr(kPadQmpComMode, mode);
     const uint32_t clr = dpActive ? (fourLane ? 0x3u : 0xfu) : 0xcu;
     wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~clr);
     wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
     wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
+    const bool usb3Ready = (rd(kPadQmpStatus) & (1u << 6)) == 0u;
     phy.map->release();
+
+    if (__atomic_load_n(&gUtmiPipeSelected, __ATOMIC_ACQUIRE)) {
+        if (!dpActive && gGcc.va && !(&opd2404_dp_phy_active && opd2404_dp_phy_active())) {
+            const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
+            gSuperSpeed = qmpInit(ori >= 0, ori == 1);
+            if (gSuperSpeed) selectPipeClock();
+        } else if (dpActive && !fourLane && usb3Ready) {
+            selectPipeClock();
+        }
+    }
 }
 
 extern "C" void qcom_dwc3_orientation(int orientation, uint32_t muxCtrl) {

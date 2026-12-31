@@ -411,6 +411,7 @@ struct DpState {
     uint32_t hwVersion = 0;
     bool phyAuxReady = false;
     bool phyPowered = false;
+    bool phyComDpMode = false;
     uint32_t phyCReady = 0, phyCmn = 0, phyStat = 0;
     uint32_t auxCfgIdx = 0;
     uint32_t auxOk = 0, auxErr = 0, auxLastStat = 0;
@@ -919,6 +920,7 @@ void phyWriteTbl(uintptr_t base, const RegPair *tbl, size_t n) {
 }
 
 void phyEnsureComDpMode(bool fourLane, bool reverse) {
+    gDp.phyComDpMode = true;
     if (&qcom_qmp_set_dp_mode) {
         qcom_qmp_set_dp_mode(true, fourLane, reverse);
     } else {
@@ -2494,6 +2496,13 @@ void dpTeardownLocked() {
     gDp.dpcdOk = false;
     gDp.mainlinkReady = false;
     gDp.tpgEnabled = false;
+    gDp.phyAuxReady = false;
+    if (gDp.phyComDpMode) {
+        gDp.phyComDpMode = false;
+        if (&qcom_qmp_set_dp_mode) {
+            qcom_qmp_set_dp_mode(false, false, false);
+        }
+    }
     gDp.stage = 1;
 }
 
