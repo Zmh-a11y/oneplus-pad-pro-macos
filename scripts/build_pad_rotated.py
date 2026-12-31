@@ -17,7 +17,7 @@ PLIST = "Library/LaunchAgents/org.opd2404.rotated.plist"
 
 def main():
     flags = ("-fobjc-arc", "-fblocks", "-Wno-deprecated-declarations", "-Wno-unused-parameter",
-             "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "IOKit")
+             "-framework", "AppKit", "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "IOKit")
     build.build_signed(__doc__, "pad-rotated", SRC, IDENT, BINARY, (PLIST,), flags)
 
 

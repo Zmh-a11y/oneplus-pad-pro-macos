@@ -82,7 +82,9 @@ class Track2BtAudioTests(unittest.TestCase):
     def test_cpp17_pad_audio_volume_and_dsp_curve(self):
         with tempfile.TemporaryDirectory() as tmp:
             dsp_obj = Path(tmp) / "PadAudioDsp.o"
-            exe = Path(tmp) / "pad_audio_volume_hal_test"
+            exe = Path(tmp) / ("pad_audio_volume_hal_test.exe" if sys.platform == "win32" else "pad_audio_volume_hal_test")
+            # The Windows CRT already supplies math functions. MSVC has no m.lib.
+            math_lib = [] if sys.platform == "win32" else ["-lm"]
             subprocess.run(
                 [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DKERNEL",
                  "-I", str(ROOT / "package"), "-c", str(ROOT / "package/PadAudioDsp.c"),
@@ -92,7 +94,7 @@ class Track2BtAudioTests(unittest.TestCase):
             subprocess.run(
                 [CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                  "-I", str(ROOT / "package"), str(ROOT / "tests/pad_audio_volume_hal_test.cpp"),
-                 str(dsp_obj), "-lm", "-o", str(exe)],
+                 str(dsp_obj), *math_lib, "-o", str(exe)],
                 check=True,
             )
             out = subprocess.check_output([str(exe)], text=True, timeout=10)

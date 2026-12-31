@@ -52,6 +52,8 @@ STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL   *mGop;
 STATIC struct picker_layout           mLayout;
 STATIC BOOLEAN                        mActive;
 STATIC BOOLEAN                        mUsePrevSlot;
+STATIC UINT32                         mMacAttempts;
+STATIC UINT32                         mLastPhase;
 STATIC enum picker_lang               mLang;
 STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBlitBuf[PAD_UI_OS_ICON_PX * PAD_UI_OS_ICON_PX];
 
@@ -251,12 +253,16 @@ PadUiPickerInit (
   IN UINT32                        EntryCount,
   IN UINT32                        UtilMask,
   IN BOOLEAN                       UsePrevSlot,
+  IN UINT32                        MacAttempts,
+  IN UINT32                        LastPhase,
   IN enum picker_lang              InitialLang
   )
 {
   mActive      = FALSE;
   mGop         = Gop;
   mUsePrevSlot = UsePrevSlot;
+  mMacAttempts = MacAttempts;
+  mLastPhase   = LastPhase;
   mLang        = (InitialLang == PICKER_LANG_EN) ? PICKER_LANG_EN : PICKER_LANG_ZH;
 
   if (Gop == NULL) {
@@ -447,12 +453,29 @@ PadUiPickerDrawNotice (
   )
 {
   CONST CHAR8  *Msg;
+  CHAR8        Detail[192];
+  UINTN        Y;
 
   if (!mActive) {
     return;
   }
   Msg = picker_notice_text (mLang, NoticeId);
   DrawCenteredBand (mLayout.notice_y, Msg, mPalette[COL_AMBER]);
+  // Two 61px text bands fit above the cards even at the minimum height.
+  // Clear the extra line when returning from a failed explicit boot.
+  Y = mLayout.notice_y + (mLayout.h >= 1000U ? PICKER_BAND_H : 52U);
+  if (mMacAttempts == 0 || (NoticeId != PICKER_NOTICE_NONE &&
+      NoticeId != PICKER_NOTICE_PREV_FALLBACK && NoticeId != PICKER_NOTICE_PAUSED_MACOS)) {
+    DrawCenteredBand (Y, NULL, mPalette[COL_MUTED]);
+    return;
+  }
+  AsciiSPrint (Detail, sizeof (Detail),
+               mLang == PICKER_LANG_EN ? "macOS × %u · Last stage %a · %a" :
+                                         "macOS %u 次未确认 · 上次进度 %a · %a",
+               mMacAttempts, picker_boot_phase (mLang, mLastPhase),
+               picker_boot_action (mLang, NoticeId, mLastPhase));
+  DrawCenteredBand (Msg == NULL ? mLayout.notice_y : Y, Detail,
+                    mPalette[Msg == NULL ? COL_AMBER : COL_MUTED]);
 }
 
 VOID EFIAPI

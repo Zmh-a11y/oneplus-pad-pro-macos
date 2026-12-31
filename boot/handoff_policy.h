@@ -28,6 +28,15 @@
 #define PAD_MAINTENANCE_REQUEST   "\\EFI\\MAINT\\oneshot.req"
 #define PAD_STAGE0_MAILBOX_BASE   0x81CF2000ULL
 
+/* XNU arm64 Boot_Video packs the UI scale minus one at bits 16..23.
+ * Encode only the native panel with plain GOP depth. Never derive pixel
+ * stride from this field or override an existing rotation/scale policy. */
+static inline stage0_u64 pad_boot_video_depth(stage0_u64 width, stage0_u64 height, stage0_u64 depth)
+{
+    return width == PICKER_PANEL_W && height == PICKER_PANEL_H && depth == 32u
+        ? depth | (1u << 16) : depth;
+}
+
 static inline int pad_consume_stage0_record(volatile void *mailbox_base, struct stage0_record *out)
 {
     /* 共用 +0x40 槽的校验、清除 magic 和写屏障。无效记录不交给菜单。 */
@@ -81,20 +90,82 @@ static inline enum pad_darwin_slot pad_darwin_select_slot(stage0_u32 boot_bin_at
         ? PAD_SLOT_PREV : PAD_SLOT_PRIMARY;
 }
 
-static inline int pad_darwin_record_attempt(const struct boot_guard_io *io, int used_prev)
+static inline int pad_darwin_store_attempt(const struct boot_guard_io *io,
+                                           struct boot_guard_state *state, int used_prev)
 {
-    struct boot_guard_state state;
-    struct boot_guard next;
-    if (!io || !io->read || !io->write) return -1;
-    boot_guard_load(io, &state);
-    next = state.g;
+    struct boot_guard next = state->g;
     next.launcher = 0;
     if (!used_prev)
         next.boot_bin = boot_guard_inc(next.boot_bin);
     else if (next.boot_bin < BOOT_GUARD_MAX_ATTEMPTS)
         next.boot_bin = BOOT_GUARD_MAX_ATTEMPTS;
     next.macos = boot_guard_inc(next.macos);
-    return boot_guard_store(io, &state, &next);
+    return boot_guard_store(io, state, &next);
+}
+
+static inline int pad_darwin_record_attempt(const struct boot_guard_io *io, int used_prev)
+{
+    struct boot_guard_state state;
+    if (!io || !io->read || !io->write) return -1;
+    boot_guard_load(io, &state);
+    return pad_darwin_store_attempt(io, &state, used_prev);
+}
+
+/* macos_nvram slot 9, PadBootTraceSample. Never render strings read from disk.
+ * Require a complete first line, the binary/text heartbeat sequence and the
+ * exact guard generation recorded by DarwinBoot. Older kernels have no tag. */
+#define PAD_BOOT_LIVE_SLOT 9u
+static inline int pad_live_decimal(const boot_guard_u8 *p, unsigned n, boot_guard_u32 *out)
+{
+    unsigned i;
+    boot_guard_u32 v = 0;
+    if (!n || n > 10u) return 0;
+    for (i = 0; i < n; ++i) {
+        unsigned d = (unsigned)p[i] - '0';
+        if (d > 9u || v > (0xffffffffu - d) / 10u) return 0;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return 1;
+}
+
+static inline unsigned pad_live_phase(const boot_guard_u8 *page, unsigned bytes,
+                                       const struct boot_guard_state *state)
+{
+    static const char header[] = "OPD2404 LIVE: ";
+    static const char *const keys[] = {"seq=", "phase=", "guard_seq="};
+    const boot_guard_u8 *text;
+    boot_guard_u32 fields[3] = {0, 0, 0};
+    unsigned n, i, seen = 0;
+    if (!page || bytes != BOOT_GUARD_SLOT_BYTES || !state || state->slot < 0 ||
+        !state->g.macos || !state->g.boot_bin || state->g.macos == BOOT_GUARD_CAP) return 0;
+    for (i = 0; i < 8u; ++i)
+        if (page[i] != (boot_guard_u8)"PADBTLIV"[i]) return 0;
+    if (boot_guard_get32(page + 8) != 0x3430344cu || boot_guard_get32(page + 12) != 0x4f504432u)
+        return 0;
+    n = boot_guard_get32(page + 20);
+    if (n < sizeof(header) || n >= bytes - 32u) return 0;
+    text = page + 32;
+    for (i = 0; header[i]; ++i)
+        if (text[i] != (boot_guard_u8)header[i]) return 0;
+    while (i < n && text[i] != '\n') {
+        unsigned k, begin = i;
+        while (i < n && text[i] != ' ' && text[i] != '\n') {
+            if (text[i] < 33u || text[i] > 126u) return 0;
+            ++i;
+        }
+        for (k = 0; k < 3u; ++k) {
+            unsigned j = 0;
+            while (keys[k][j] && begin + j < i && text[begin + j] == (boot_guard_u8)keys[k][j]) ++j;
+            if (keys[k][j]) continue;
+            if ((seen & (1u << k)) || !pad_live_decimal(text + begin + j, i - begin - j, &fields[k])) return 0;
+            seen |= 1u << k;
+        }
+        if (i < n && text[i] == ' ') ++i;
+    }
+    if (i == n || seen != 7u || !fields[0] || fields[0] != boot_guard_get32(page + 16) ||
+        fields[2] != state->sequence || fields[1] > 8u) return 0;
+    return fields[1];
 }
 
 static inline int pad_id_equal(const char *a, const char *b)
@@ -139,6 +210,8 @@ struct pad_menu_decision {
     int menu_countdown_sec;
     enum picker_notice_id notice_id;
     int use_prev_slot;
+    unsigned macos_attempts;
+    unsigned last_phase;
 };
 
 static inline struct pad_menu_decision pad_apply_handoff_policy(
@@ -146,7 +219,7 @@ static inline struct pad_menu_decision pad_apply_handoff_policy(
     int current_countdown_sec, const struct stage0_record *handoff,
     const struct boot_guard *guard, int has_macos_prev)
 {
-    struct pad_menu_decision d = {0, current_countdown_sec, PICKER_NOTICE_NONE, 0};
+    struct pad_menu_decision d = {0, current_countdown_sec, PICKER_NOTICE_NONE, 0, 0, 0};
     const char *chosen;
     int macos;
     if (!entry_ids || !entry_count) {
@@ -185,6 +258,12 @@ static inline struct pad_menu_decision pad_apply_handoff_policy(
     d.use_prev_slot = macos && guard &&
         pad_darwin_select_slot(guard->boot_bin, has_macos_prev) == PAD_SLOT_PREV;
     if (d.notice_id == PICKER_NOTICE_NONE) {
+        if (macos && guard && guard->macos) {
+            d.macos_attempts = guard->macos;
+            /* Leave time to read diagnostics and interrupt a zero-timeout retry. */
+            if (d.menu_countdown_sec >= 0 && d.menu_countdown_sec < 5)
+                d.menu_countdown_sec = 5;
+        }
         if (pad_entry_should_pause(chosen, guard, has_macos_prev)) {
             d.menu_countdown_sec = -1;
             d.notice_id = macos ? PICKER_NOTICE_PAUSED_MACOS : PICKER_NOTICE_PAUSED_LINUX;

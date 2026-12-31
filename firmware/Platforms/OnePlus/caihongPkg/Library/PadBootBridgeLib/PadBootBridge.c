@@ -133,6 +133,15 @@ TransferSlot (PAD_DISK *Disk, unsigned Slot, UINT8 *Read, CONST UINT8 *Write)
     if (!EFI_ERROR (Status)) {
       Status = Block->FlushBlocks (Block);
     }
+    // A successful transfer alone must not authorize a handoff. Read the
+    // alternate slot back, leaving the last known-good record untouched.
+    if (!EFI_ERROR (Status)) {
+      ZeroMem (Page, BOOT_GUARD_SLOT_BYTES);
+      Status = Block->ReadBlocks (Block, Disk->MediaId, Lba, BOOT_GUARD_SLOT_BYTES, Page);
+      if (!EFI_ERROR (Status) && CompareMem (Write, Page, BOOT_GUARD_RECORD_BYTES) != 0) {
+        Status = EFI_CRC_ERROR;
+      }
+    }
   } else {
     Status = Block->ReadBlocks (Block, Disk->MediaId, Lba, BOOT_GUARD_SLOT_BYTES, Page);
     if (!EFI_ERROR (Status)) {
@@ -173,21 +182,18 @@ PadBootBridgeConsumeHandoff (OUT struct stage0_record *Record)
   return (BOOLEAN)pad_consume_stage0_record ((volatile void *)(UINTN)PAD_STAGE0_MAILBOX_BASE, Record);
 }
 
-EFI_STATUS EFIAPI
-PadBootBridgeReadGuard (OUT struct boot_guard *Guard)
+STATIC EFI_STATUS
+LoadGuardState (OUT struct boot_guard_state *State)
 {
-  struct boot_guard_state State;
   EFI_STATUS Status = PadBootBridgeInit ();
-  boot_guard_zero (Guard);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  boot_guard_load (&mGuard, &State);
-  *Guard = State.g;
+  boot_guard_load (&mGuard, State);
   if (EFI_ERROR (mDisk.FatalError)) {
     return mDisk.FatalError;
   }
-  if (State.slot >= 0) {
+  if (State->slot >= 0) {
     // 单槽可读且 CRC 有效时，清除单槽读错误并允许后续写入另一冗余槽。
     mDisk.Error = EFI_SUCCESS;
     return EFI_SUCCESS;
@@ -202,37 +208,65 @@ PadBootBridgeReadGuard (OUT struct boot_guard *Guard)
   if (EFI_ERROR (mDisk.SlotReadErr[1])) {
     return mDisk.SlotReadErr[1];
   }
-  return EFI_SUCCESS;
+  // Even a fresh install has a CRC-checked sequence 1 record. Do not
+  // manufacture one from two corrupt records before menu evaluation.
+  return EFI_COMPROMISED_DATA;
 }
 
 EFI_STATUS EFIAPI
-PadBootBridgeRecordDarwinAttempt (IN BOOLEAN UsedPrev)
+PadBootBridgeReadGuard (OUT struct boot_guard *Guard)
 {
-  EFI_STATUS Status = PadBootBridgeInit ();
+  struct boot_guard_state State;
+  EFI_STATUS Status = LoadGuardState (&State);
+  boot_guard_zero (Guard);
+  if (!EFI_ERROR (Status)) {
+    *Guard = State.g;
+  }
+  return Status;
+}
+
+EFI_STATUS EFIAPI
+PadBootBridgeRecordDarwinAttempt (IN BOOLEAN UsedPrev, OUT UINT32 *Sequence)
+{
+  struct boot_guard_state State;
+  EFI_STATUS Status = LoadGuardState (&State);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  return pad_darwin_record_attempt (&mGuard, UsedPrev) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  if (pad_darwin_store_attempt (&mGuard, &State, UsedPrev) != 0) {
+    return EFI_DEVICE_ERROR;
+  }
+  *Sequence = State.sequence;
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS EFIAPI
 PadBootBridgeRecordLinuxAttempt (VOID)
 {
-  EFI_STATUS Status = PadBootBridgeInit ();
+  struct boot_guard_state State;
+  struct boot_guard Next;
+  EFI_STATUS Status = LoadGuardState (&State);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  return boot_guard_note_linux (&mGuard) ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  Next = State.g;
+  Next.launcher = 0;
+  Next.linux_os = boot_guard_inc (Next.linux_os);
+  return boot_guard_store (&mGuard, &State, &Next) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
 EFI_STATUS EFIAPI
 PadBootBridgeClearLauncher (VOID)
 {
-  EFI_STATUS Status = PadBootBridgeInit ();
+  struct boot_guard_state State;
+  struct boot_guard Next;
+  EFI_STATUS Status = LoadGuardState (&State);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  return boot_guard_clear_launcher (&mGuard) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+  Next = State.g;
+  Next.launcher = 0;
+  return boot_guard_store (&mGuard, &State, &Next) == 0 ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
 VOID EFIAPI
@@ -279,23 +313,52 @@ PadBootBridgeResolveKernelPath (
     PadBootBridgeHasPrevSlot (Volume));
 }
 
+/* Diagnostics are optional. Never touch pages 0..2 or change the guard
+ * result if the older layout lacks slot 9 or a heartbeat read fails. */
+STATIC UINT32
+ReadLastPhase (CONST struct boot_guard_state *State)
+{
+  EFI_BLOCK_IO_PROTOCOL *Block = mDisk.Block;
+  EFI_BLOCK_IO_MEDIA *Media = Block->Media;
+  UINT8 *Page;
+  EFI_LBA Lba;
+  UINT32 Phase = 0;
+  if (!Media->MediaPresent || Media->MediaId != mDisk.MediaId || Media->BlockSize == 0 ||
+      BOOT_GUARD_SLOT_BYTES % Media->BlockSize != 0 ||
+      Media->LastBlock < (PAD_BOOT_LIVE_SLOT + 1u) * (BOOT_GUARD_SLOT_BYTES / Media->BlockSize) - 1u) {
+    return 0;
+  }
+  Page = AllocateAlignedPages (1, MAX (EFI_PAGE_SIZE, Media->IoAlign));
+  if (Page != NULL) {
+    Lba = PAD_BOOT_LIVE_SLOT * (BOOT_GUARD_SLOT_BYTES / Media->BlockSize);
+    if (!EFI_ERROR (Block->ReadBlocks (Block, mDisk.MediaId, Lba, BOOT_GUARD_SLOT_BYTES, Page))) {
+      Phase = pad_live_phase (Page, BOOT_GUARD_SLOT_BYTES, State);
+    }
+    FreeAlignedPages (Page, 1);
+  }
+  return Phase;
+}
+
 struct pad_menu_decision EFIAPI
 PadBootBridgeEvaluateMenu (
   IN CONST CHAR8 *CONST *Ids, IN UINTN Count, IN UINTN DefaultIndex, IN INTN Timeout,
   IN CONST struct stage0_record *Handoff OPTIONAL, IN EFI_HANDLE MacVolume
   )
 {
-  struct boot_guard Guard;
+  struct boot_guard_state State;
   struct pad_menu_decision Decision;
-  EFI_STATUS Status = PadBootBridgeReadGuard (&Guard);
+  EFI_STATUS Status = LoadGuardState (&State);
   Decision = pad_apply_handoff_policy (Ids, (unsigned)Count, (unsigned)DefaultIndex, (int)Timeout,
-                                       Handoff, &Guard, PadBootBridgeHasPrevSlot (MacVolume));
+                                       Handoff, EFI_ERROR (Status) ? NULL : &State.g,
+                                       PadBootBridgeHasPrevSlot (MacVolume));
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN, "macos_nvram: %r (pausing auto-boot)\n", Status));
     Decision.menu_countdown_sec = -1;
     if (Decision.notice_id == PICKER_NOTICE_NONE) {
-      Decision.notice_id = PICKER_NOTICE_PAUSED_GENERIC;
+      Decision.notice_id = PICKER_NOTICE_GUARD_ERROR;
     }
+  } else if (Decision.macos_attempts != 0) {
+    Decision.last_phase = ReadLastPhase (&State);
   }
   return Decision;
 }

@@ -712,7 +712,9 @@ static volatile uint32_t gPadAsyncDoneMask = 0;
 static volatile uint32_t gPadAsyncInFlight = 0;
 static volatile uint32_t gPadAsyncPeak = 0;
 static volatile bool gPadAsyncNeedWake = false;
+static volatile bool gPadAsyncIdleWait = false;
 static volatile bool gPadAsyncReady = false;
+static constexpr uint32_t kPadAsyncSweepUs = 2000U;
 static constexpr uint32_t kPadAsyncBusyCap = 24U; // Reserve 7/31 slots for urgent sync/root/flush/query ops
 
 static inline uint32_t padUfsReadOcs (const UfsSlot &slot)
@@ -800,7 +802,9 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
         if (!padMcqActive ()) padUfsObserveResponse (gSlotOpcode[slotIdx], rsp, gSlotFua[slotIdx] != 0U);
         scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
         gRootDiagnostic.scsi = scsi;
-        gRootDiagnostic.residual = loadBe32 (rsp + 12);
+        // The diagnostic is shared with other slots. Only this response determines success.
+        const uint32_t residual = loadBe32 (rsp + 12);
+        __atomic_store_n (&gRootDiagnostic.residual, residual, __ATOMIC_RELAXED);
         const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
         if (length) {
           const unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
@@ -814,7 +818,7 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
               gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
           }
         }
-        if (status == kIOReturnSuccess && !scsi && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) {
+        if (status == kIOReturnSuccess && !scsi && ((rsp[1] & 0x60) || residual)) {
           status = hostProtocolError (6);
         }
         if (status == kIOReturnSuccess) {
@@ -878,8 +882,19 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
   if (buf) buf->release ();
 }
 
+// The count is reserved before hostScsiIssue. A reservation can stall or fail while
+// another submit succeeds, so hand the idle wake to the first successful issuer.
+static void padUfsNotifyAsyncSubmit (void)
+{
+  if (__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL)) {
+    thread_wakeup ((event_t) (uintptr_t) &gPadAsyncDoneMask);
+  }
+}
+
 static void padUfsCompletionThread (void *, wait_result_t)
 {
+  const event_t event = (event_t) (uintptr_t) &gPadAsyncDoneMask;
+  uint64_t nextSweep = 0;
   for (;;) {
     uint32_t mask = __atomic_exchange_n (&gPadAsyncDoneMask, 0U, __ATOMIC_ACQ_REL);
     while (mask) {
@@ -887,8 +902,11 @@ static void padUfsCompletionThread (void *, wait_result_t)
       mask &= mask - 1U;
       padUfsAsyncFinishSlot (slotIdx, false);
     }
-    // Safety sweep: rescue any completed command whose IRQ was coalesced, or report timeout cleanly.
-    if (__atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE)) {
+    // IRQs have already drained their queues. Poll all queues only at the watchdog
+    // deadline, even if other slots keep completing and the thread never blocks.
+    if (nextSweep && mach_absolute_time () >= nextSweep &&
+        __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE)) {
+      nextSweep = 0;
       if (padMcqActive ()) {
         padMcqPollAllCqs ();
       }
@@ -920,15 +938,25 @@ static void padUfsCompletionThread (void *, wait_result_t)
         }
       }
     }
-    if (!__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE)) {
-      const uint32_t waitUs = __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE) ? 2000U : 100000U;
-      assert_wait_timeout ((event_t) (uintptr_t) &gPadAsyncDoneMask, THREAD_UNINT, waitUs, NSEC_PER_USEC);
-      if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE)) {
-        clear_wait (current_thread (), THREAD_AWAKENED);
-      } else {
-        thread_block (THREAD_CONTINUE_NULL);
-      }
+    const bool active = __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE) != 0;
+    if (!active) nextSweep = 0;
+    else if (!nextSweep) clock_interval_to_deadline (kPadAsyncSweepUs, NSEC_PER_USEC, &nextSweep);
+    if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE)) continue;
+    if (active) {
+      if (assert_wait_deadline (event, THREAD_UNINT, nextSweep) != THREAD_WAITING) continue;
+    } else {
+      if (assert_wait (event, THREAD_UNINT) != THREAD_WAITING) continue;
+      // Pair the exchange with padUfsNotifyAsyncSubmit. Either the recheck below sees
+      // a submit made before arming, or the issuer wakes the already registered wait.
+      __atomic_exchange_n (&gPadAsyncIdleWait, true, __ATOMIC_ACQ_REL);
     }
+    if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE) ||
+        (!active && __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE))) {
+      clear_wait (current_thread (), THREAD_AWAKENED);
+    } else {
+      thread_block (THREAD_CONTINUE_NULL);
+    }
+    if (!active) __atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL);
   }
 }
 
@@ -1033,6 +1061,7 @@ static bool padDataAsyncSubmit (IOMemoryDescriptor *buffer, uint64_t rel, uint32
     hostSlotGive (slot, true);
     return false;
   }
+  padUfsNotifyAsyncSubmit ();
   return true;
 }
 
@@ -1455,8 +1484,75 @@ extern "C" int opd2404_nvram_panic_write (const void *page4k)
 
 static volatile uint32_t gPadDataTransportReady = 0;
 static void padUfsRecoverInit (void);
+
+// Readable before the Data disk exists. Stage 6 means a BSD device was resolved,
+// not that APFS has mounted it. A terminal failure sets the stage's high bit.
+enum : uint32_t {
+  kPadDataLayout = 1, kPadDataHeader = 2, kPadDataProbe = 3, kPadDataPublish = 4,
+  kPadDataEnumerate = 5, kPadDataResolved = 6, kPadDataFailed = 0x80
+};
+static volatile uint32_t gPadDataStage = 0;
+extern "C" uint32_t opd2404_ufs_data_stage (void)
+{
+  return __atomic_load_n (&gPadDataStage, __ATOMIC_ACQUIRE);
+}
+static void padSetDataStage (uint32_t stage)
+{
+  __atomic_store_n (&gPadDataStage, stage, __ATOMIC_RELEASE);
+}
+static bool padFailData (const char *reason)
+{
+  const uint32_t stage = opd2404_ufs_data_stage () | kPadDataFailed;
+  padSetDataStage (stage);
+  IOLog ("OPD2404 Data: stage=0x%x %s\n", stage, reason);
+  return false;
+}
+
+static bool padDataTransportHealthy (void)
+{
+  return gHost.ready && !gHost.poisoned && !gHostPanic && !__atomic_load_n (&gPadUnsaved.lost, __ATOMIC_ACQUIRE);
+}
+
+static uint64_t padReadDataHeader (void)
+{
+  uint8_t *header = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!header) return 0;
+  const uint64_t blocks = hostRead4k (0, gPadDataFirst, 1, header) == kIOReturnSuccess &&
+                          memcmp (header + 32, "NXSB", 4) == 0 && le32 (header + 36) == 4096
+                            ? le64 (header + 40)
+                            : 0;
+  IOFree (header, 4096);
+  return blocks;
+}
+
+// Consume cold-boot UNIT ATTENTION before exposing a writable disk. Some devices
+// can still read normally when TEST UNIT READY fails. Prove that with one read
+// on the initialized transport, without replaying writes or clearing a fault.
+static bool padProbeDataReady (uint64_t apfsBlocks)
+{
+  for (unsigned tries = 0; tries < 5U && padDataTransportHealthy (); ++tries) {
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    gPadSlotCrypto[slot.index].enabled = false;
+    const uint8_t cdb[6] = {};
+    uint32_t scsi = 0;
+    const IOReturn tur = hostScsiDir (slot, 0, cdb, 6, 0, 0, 200000U, &scsi);
+    hostSlotGive (slot, pooled);
+    if (tur == kIOReturnSuccess) return padDataTransportHealthy ();
+    if (PadUfsRetry::attention (scsi)) {
+      __atomic_fetch_add (&opd2404_ufs_unit_attentions, 1, __ATOMIC_RELAXED);
+    } else if (tries < 4U) {
+      IOSleep (10);
+    }
+  }
+  if (!padDataTransportHealthy () || padReadDataHeader () != apfsBlocks || !padDataTransportHealthy ()) return false;
+  IOLog ("OPD2404 Data: TEST UNIT READY failed, APFS header read verified\n");
+  return true;
+}
+
 extern "C" bool native_ufs_pad_start_data (IOService *provider)
 {
+  padSetDataStage (kPadDataLayout);
   const bool legacy = !gPadNvramFirst && !gPadNvramLast && gStoreGeometry.first == gPadBootLast + 1;
   if (!gStoreGeometry.valid || !gPadBootFirst || gPadBootLast < gPadBootFirst ||
       (gPadBootLast - gPadBootFirst + 1) != kPadBootBlocks ||
@@ -1465,54 +1561,36 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
       (gStoreGeometry.last - gStoreGeometry.first + 1) != kPadRootBlocks ||
       gPadDataFirst != gStoreGeometry.last + 1 || gPadDataLast > 0xffffffffULL ||
       (gPadGptLastUsable && gPadDataLast > gPadGptLastUsable) ||
-      gPadDataLast < gPadDataFirst || storeMode () != 2 || gStoreRegionBlocks) return false;
+      gPadDataLast < gPadDataFirst || storeMode () != 2 || gStoreRegionBlocks) return padFailData ("invalid partition layout or mode");
   const uint64_t blocks = gPadDataLast - gPadDataFirst + 1;
-  if (blocks < kPadMinDataBlocks) return false;
+  if (blocks < kPadMinDataBlocks) return padFailData ("partition too small");
 
-  uint8_t *header = static_cast<uint8_t *> (IOMalloc (4096));
-  if (!header) return false;
-  const uint64_t apfsBlocks = hostRead4k (0, gPadDataFirst, 1, header) == kIOReturnSuccess &&
-                              memcmp (header + 32, "NXSB", 4) == 0 && le32 (header + 36) == 4096
-                                ? le64 (header + 40)
-                                : 0;
-  IOFree (header, 4096);
-  if (!apfsBlocks || apfsBlocks > blocks) return false;
+  padSetDataStage (kPadDataHeader);
+  const uint64_t apfsBlocks = padReadDataHeader ();
+  if (!apfsBlocks || apfsBlocks > blocks) return padFailData ("APFS container header unreadable or invalid");
+  padSetDataStage (kPadDataProbe);
   padProbeUfsCoherence ();
   padUfsMcqInit ();
   padUfsWbInit ();
   padUfsIceInit ();
   padUfsAsyncInit ();
   padUfsParkInit ();
-  // 在启动后台恢复线程及挂载 Data 卷产生任何写入之前，消费掉冷启动可能残留的 UNIT ATTENTION 状态。
-  for (unsigned tries = 0; tries < 5U; ++tries) {
-    bool pooled = false;
-    const UfsSlot slot = hostSlotTake (&pooled);
-    gPadSlotCrypto[slot.index].enabled = false;
-    const uint8_t cdb[6] = {};
-    uint32_t scsi = 0;
-    const IOReturn tur = hostScsiDir (slot, 0, cdb, 6, 0, 0, 200000U, &scsi);
-    hostSlotGive (slot, pooled);
-    if (tur == kIOReturnSuccess) break;
-    if (PadUfsRetry::attention (scsi)) {
-      __atomic_fetch_add (&opd2404_ufs_unit_attentions, 1, __ATOMIC_RELAXED);
-      continue;
-    }
-    IOSleep (10);
-  }
+  if (!padProbeDataReady (apfsBlocks)) return padFailData ("UFS readiness check failed");
   padUfsRecoverInit ();
   __atomic_store_n (&gPadDataTransportReady, 1U, __ATOMIC_RELEASE);
 
+  padSetDataStage (kPadDataPublish);
   NativeUfsBlock *disk = OSTypeAlloc (NativeUfsBlock);
-  if (!disk) return false;
+  if (!disk) return padFailData ("cannot allocate disk");
   if (!disk->init (static_cast<OSDictionary *> (nullptr)) ||
       !disk->configure ("OPD2404 Data", gPadDataFirst * 4096, blocks * 4096, true) || !disk->attach (provider)) {
     disk->release ();
-    return false;
+    return padFailData ("cannot attach disk");
   }
   if (!hostStoreOpen (gPadDataFirst, blocks)) {
     disk->detach (provider);
     disk->release ();
-    return false;
+    return padFailData ("write window refused");
   }
   gStoreRegionFirst = gPadDataFirst;
   gStoreRegionBlocks = blocks;
@@ -1522,7 +1600,7 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
     gStoreFirst = gStoreBlocks = 0;
     disk->detach (provider);
     disk->release ();
-    return false;
+    return padFailData ("disk start failed");
   }
   disk->release ();
 
@@ -1542,8 +1620,24 @@ extern "C" bool native_ufs_pad_start_data (IOService *provider)
   return true;
 }
 
+static bool padOnDataDisk (IOService *media)
+{
+  if (media->isInactive () || !media->metaCast ("AppleAPFSVolume")) return false;
+  unsigned depth = 0;
+  for (IOService *node = media; node && depth++ < 64; node = node->getProvider ()) {
+    NativeUfsBlock *disk = OSDynamicCast (NativeUfsBlock, node);
+    if (disk) return disk->isDataPartition () && !disk->isInactive ();
+  }
+  return false;
+}
+
 static bool padResolveDataMedia (IOService *media, dev_t *device, char *path, size_t size, uint64_t *bytes)
 {
+  if (!padOnDataDisk (media)) return false;
+  // The installer creates an ordinary, unassigned APFS volume. Exclude explicit
+  // non-Data roles (System, Recovery, Preboot, etc.) even if they are the only leaf.
+  OSNumber *role = OSDynamicCast (OSNumber, media->getProperty ("RoleValue"));
+  if (role && role->unsigned64BitValue () && role->unsigned64BitValue () != 64) return false;
   OSString *name = OSDynamicCast (OSString, media->getProperty (kIOBSDNameKey));
   OSNumber *majorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
   OSNumber *minorNumber = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
@@ -1551,96 +1645,91 @@ static bool padResolveDataMedia (IOService *media, dev_t *device, char *path, si
       majorNumber->unsigned64BitValue () > 255 || minorNumber->unsigned64BitValue () > 0xffffff) {
     return false;
   }
-  unsigned depth = 0;
-  for (IOService *node = media; node && depth++ < 64; node = node->getProvider ()) {
-    NativeUfsBlock *disk = OSDynamicCast (NativeUfsBlock, node);
-    if (!disk) continue;
-    if (disk->isDataPartition ()) {
-      *device = static_cast<dev_t> (makedev (majorNumber->unsigned32BitValue (), minorNumber->unsigned32BitValue ()));
-      snprintf (path, size, "/dev/%s", name->getCStringNoCopy ());
-      *bytes = gStoreRegionBlocks * 4096;
-      return true;
-    }
-    break;
-  }
-  return false;
+  const dev_t dev = static_cast<dev_t> (makedev (majorNumber->unsigned32BitValue (), minorNumber->unsigned32BitValue ()));
+  if (dev == NODEV || media->isInactive ()) return false;
+  *device = dev;
+  snprintf (path, size, "/dev/%s", name->getCStringNoCopy ());
+  *bytes = gStoreRegionBlocks * 4096;
+  return true;
 }
 
 extern "C" int native_ufs_pad_volume (const char *uuid, dev_t *device, char *path, size_t size, uint64_t *bytes)
 {
-  if (!uuid || strlen (uuid) != 36 || !device || !path || size <= 6 || !bytes || !gStoreRegionBlocks) return 0;
+  padSetDataStage (kPadDataEnumerate);
+  if (!uuid || strlen (uuid) != 36 || !device || !path || size <= 6 || !bytes || !gStoreRegionBlocks)
+    return padFailData ("no Data disk or invalid request");
   *device = NODEV;
   path[0] = 0;
   *bytes = 0;
 
-  // 有界等待 APFS 容器在 unixnu-data 上异步完成叶卷枚举与 BSD 节点注册（最长 200 次 × 50 ms = 10 秒）。
+  // Count every candidate before testing BSD registration. Otherwise a pending
+  // UUID or Data match can make a different, already-published leaf look unique.
+  // A replacement can coexist briefly with its retiring predecessor.
   constexpr unsigned kMaxAttempts = 200U;
   constexpr unsigned kLeafFallbackAttempt = 80U;
+  uint64_t deadline;
+  clock_interval_to_deadline (10000U, kMillisecondScale, &deadline);
+  const char *reason = "APFS volume absent";
   for (unsigned attempt = 0; attempt < kMaxAttempts; ++attempt) {
-    // 第一优先级：按编译期指定的 Data 卷 UUID 精确匹配。
-    OSDictionary *matching = IOService::serviceMatching ("IOMedia");
-    OSDictionary *properties = OSDictionary::withCapacity (1);
-    OSString *wanted = OSString::withCString (uuid);
-    const bool ready = matching && properties && wanted && properties->setObject ("UUID", wanted) &&
-                       matching->setObject ("IOPropertyMatch", properties);
-    OSIterator *iterator = ready ? IOService::getMatchingServices (matching) : nullptr;
-    OSSafeReleaseNULL (wanted);
-    OSSafeReleaseNULL (properties);
-    OSSafeReleaseNULL (matching);
-    if (iterator) {
-      IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
-      const bool unique = media && !iterator->getNextObject ();
-      if (unique && padResolveDataMedia (media, device, path, size, bytes)) {
-        iterator->release ();
-        return 1;
-      }
-      iterator->release ();
-    }
-
-    // 第二优先级：兼容每台平板首次安装时随机生成的独立 APFS Data 卷 UUID，
-    // 在专属 macOS Data UFS 分区下唯一识别名为 "Data"（等待满 4 秒后才允许唯一叶节点兜底）的 APFS 卷。
+    if (!padDataTransportHealthy ()) return padFailData ("UFS unavailable during APFS enumeration");
+    if (mach_absolute_time () >= deadline) break;
     OSDictionary *allMedia = IOService::serviceMatching ("IOMedia");
     OSIterator *allIter = allMedia ? IOService::getMatchingServices (allMedia) : nullptr;
     OSSafeReleaseNULL (allMedia);
     if (allIter) {
-      IOService *namedMatch = nullptr, *leafMatch = nullptr;
-      unsigned namedCount = 0, leafCount = 0;
-      while (IOService *cand = OSDynamicCast (IOService, allIter->getNextObject ())) {
+      IOService *exact = nullptr, *named = nullptr, *only = nullptr;
+      unsigned exactCount = 0, namedCount = 0, volumeCount = 0;
+      while (OSObject *object = allIter->getNextObject ()) {
+        IOService *cand = OSDynamicCast (IOService, object);
+        if (!cand || !padOnDataDisk (cand)) continue;
+        ++volumeCount;
+        OSString *identity = OSDynamicCast (OSString, cand->getProperty ("UUID"));
+        if (identity && !strcmp (identity->getCStringNoCopy (), uuid)) {
+          exact = cand;
+          ++exactCount;
+        }
         OSBoolean *leaf = OSDynamicCast (OSBoolean, cand->getProperty ("Leaf"));
         OSBoolean *whole = OSDynamicCast (OSBoolean, cand->getProperty ("Whole"));
         if (leaf != kOSBooleanTrue || whole == kOSBooleanTrue) continue;
-        dev_t tmpDev = NODEV;
-        char tmpPath[64] = {};
-        uint64_t tmpBytes = 0;
-        if (!padResolveDataMedia (cand, &tmpDev, tmpPath, sizeof (tmpPath), &tmpBytes)) continue;
         const char *nm = cand->getName ();
         if (nm && !strcmp (nm, "Data")) {
-          namedMatch = cand;
+          named = cand;
           ++namedCount;
         }
-        leafMatch = cand;
-        ++leafCount;
+        only = cand;
       }
 
-      if (namedCount > 1) {
-        allIter->release ();
-        return 0;
+      // Exact UUID wins. New installs use a per-device UUID and the label
+      // "Data". Allow a legacy renamed sole leaf only after four seconds.
+      IOService *selected = nullptr;
+      if (!allIter->isValid ()) reason = "APFS enumeration changed";
+      else if (exactCount) {
+        if (exactCount == 1) selected = exact;
+        else reason = "ambiguous Data UUID";
+      } else if (namedCount) {
+        if (namedCount == 1) selected = named;
+        else reason = "ambiguous Data label";
+      } else if (attempt >= kLeafFallbackAttempt && volumeCount == 1 && only) {
+        selected = only;
+      } else {
+        reason = volumeCount ? "no unique Data leaf" : "APFS volume absent";
       }
-      IOService *selected = (namedCount == 1)
-                              ? namedMatch
-                              : ((attempt >= kLeafFallbackAttempt && namedCount == 0 && leafCount == 1) ? leafMatch : nullptr);
       if (selected && padResolveDataMedia (selected, device, path, size, bytes)) {
         allIter->release ();
+        padSetDataStage (kPadDataResolved);
         return 1;
       }
+      if (selected) reason = "Data BSD node or role not ready";
       allIter->release ();
+    } else {
+      reason = "cannot enumerate IOMedia";
     }
 
-    if (attempt + 1 < kMaxAttempts) {
+    if (attempt + 1 < kMaxAttempts && mach_absolute_time () < deadline) {
       IOSleep (50);
     }
   }
-  return 0;
+  return padFailData (reason);
 }
 
 // ---- Deepest standby: the link is parked before the main supply goes (PadUfsHibern8.h) ------------------------------------------

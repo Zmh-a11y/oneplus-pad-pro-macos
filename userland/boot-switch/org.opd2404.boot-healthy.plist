@@ -13,33 +13,81 @@
     <array>
         <string>/bin/sh</string>
         <string>-c</string>
-        <string>i=0
-while [ "$i" -lt 60 ]; do
-    pid1=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
-    if [ -n "$pid1" ]; then
-        /bin/sleep 5
-        pid2=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
-        if [ -n "$pid2" ] &amp;&amp; [ "$pid1" = "$pid2" ]; then
-            if [ -x /private/var/ngpu/bin/boot-switch ]; then
-                r=0
-                while [ "$r" -lt 3 ]; do
-                    if /private/var/ngpu/bin/boot-switch clear-attempts; then
-                        if [ -x /private/var/ngpu/bin/pad-update ]; then
-                            /private/var/ngpu/bin/pad-update --migrate-esp-identity &gt;/dev/null 2&gt;&amp;1 || true
-                        fi
-                        exit 0
-                    fi
-                    /bin/sleep 2
-                    r=$((r+1))
-                done
+        <string><![CDATA[
+# WindowServer can stay alive when Finder and Dock never start. Keep the
+# firmware attempts until the same session survives the settling interval.
+session() {
+    login=$(/usr/bin/pgrep -x loginwindow | /usr/bin/head -n 1)
+    [ -n "$login" ] || { echo loginwindow; return 1; }
+    setup=$(/usr/bin/pgrep -x 'Setup Assistant' | /usr/bin/head -n 1)
+    if [ -n "$setup" ]; then
+        key="setup/$setup"
+    else
+        uid=$(/usr/bin/stat -f %u /dev/console) || { echo console; return 1; }
+        case "$uid" in ''|*[!0-9]*) echo console; return 1 ;; esac
+        if [ "$uid" -ge 500 ]; then
+            finder=$(/usr/bin/pgrep -u "$uid" -x Finder | /usr/bin/head -n 1)
+            dock=$(/usr/bin/pgrep -u "$uid" -x Dock | /usr/bin/head -n 1)
+            [ -n "$finder" ] && [ -n "$dock" ] || { echo desktop; return 1; }
+            key="desktop/$uid/$finder/$dock"
+        else
+            # A manual login screen can remain visible indefinitely. The
+            # installer seeds both markers only when auto-login is enabled.
+            prefs=/Library/Preferences/com.apple.loginwindow.plist
+            [ ! -e /private/etc/kcpassword ] || { echo auto-login; return 1; }
+            if [ -e "$prefs" ]; then
+                /usr/bin/plutil -lint "$prefs" >/dev/null 2>&1 || { echo preferences; return 1; }
+                if /usr/bin/plutil -extract autoLoginUser raw -o - "$prefs" >/dev/null 2>&1; then
+                    echo auto-login
+                    return 1
+                fi
             fi
-            exit 1
+            key="login/$uid"
         fi
     fi
-    /bin/sleep 1
-    i=$((i+1))
+    health=$(/private/var/ngpu/bin/boot-switch boot-health) || { echo "$health"; return 1; }
+    echo "$key/$login/$health"
+}
+
+i=0
+last=
+while [ "$i" -lt 180 ]; do
+    pid1=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
+    wait_for=WindowServer
+    if [ -n "$pid1" ] && [ -x /private/var/ngpu/bin/boot-switch ] && wait_for=$(session); then
+        first=$wait_for
+        /bin/sleep 5 || exit 1
+        i=$((i+5))
+        r=0
+        while [ "$r" -lt 3 ]; do
+            wait_for=$(session) || break
+            pid2=$(/usr/bin/pgrep -x WindowServer | /usr/bin/head -n 1)
+            if ! { [ "$pid1" = "$pid2" ] && [ "$first" = "$wait_for" ]; }; then
+                wait_for=session-changed
+                break
+            fi
+            if /private/var/ngpu/bin/boot-switch clear-attempts; then
+                echo "boot confirmed $first" >&2
+                if [ -x /private/var/ngpu/bin/pad-update ]; then
+                    /private/var/ngpu/bin/pad-update --migrate-esp-identity >/dev/null 2>&1 || true
+                fi
+                exit 0
+            fi
+            r=$((r+1))
+            [ "$r" -lt 3 ] || { echo "boot guard clear failed" >&2; exit 1; }
+            /bin/sleep 2 || exit 1
+            i=$((i+2))
+        done
+    fi
+    if [ "$last" != "$wait_for" ]; then
+        echo "boot waiting $wait_for" >&2
+        last=$wait_for
+    fi
+    /bin/sleep 2 || exit 1
+    i=$((i+2))
 done
-exit 1</string>
+echo "boot confirmation timed out, attempts retained" >&2
+exit 1]]></string>
     </array>
 </dict>
 </plist>

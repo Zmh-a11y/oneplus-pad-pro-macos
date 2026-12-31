@@ -23,6 +23,8 @@ BOOLEAN EFIAPI PadUiPickerInit (
   IN UINT32                        EntryCount,
   IN UINT32                        UtilMask,
   IN BOOLEAN                       UsePrevSlot,
+  IN UINT32                        MacAttempts,
+  IN UINT32                        LastPhase,
   IN enum picker_lang              InitialLang
   );
 

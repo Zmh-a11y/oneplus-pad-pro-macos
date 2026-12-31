@@ -180,6 +180,7 @@ IOReturn padWbFinish(IOReturn rc) {
     padWbTracing=padWbYield=false;
     padWbBusy=nullptr;
     padHzGate->commandWakeup(&padWbBusy);
+    if (!padWbClosing) padResumePenRefresh();
     if (padWbDeferredKick && !padWbArmed && !padBlanked && !padDcsAsleep) {
         padWbDeferredKick=false;
         kickSwapQueue();

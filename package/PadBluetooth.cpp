@@ -90,8 +90,13 @@ void wake(void *) {
 }
 void waitUntil(void *,uint64_t end) {
     if (__atomic_exchange_n(&pending,0,__ATOMIC_ACQ_REL)) return;
-    if (end==UINT64_MAX) assert_wait((event_t)&pending,THREAD_UNINT);
-    else { uint64_t t; nanoseconds_to_absolutetime(end,&t);assert_wait_deadline((event_t)&pending,THREAD_UNINT,t); }
+    if (end==UINT64_MAX) {
+        if (assert_wait((event_t)&pending,THREAD_UNINT) != THREAD_WAITING) return;
+    } else {
+        uint64_t t;
+        nanoseconds_to_absolutetime(end,&t);
+        if (assert_wait_deadline((event_t)&pending,THREAD_UNINT,t) != THREAD_WAITING) return;
+    }
     if (__atomic_exchange_n(&pending,0,__ATOMIC_ACQ_REL)) clear_wait(current_thread(),THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);
 }
@@ -583,22 +588,27 @@ void worker(void *,wait_result_t) {
                 }
             } else {
                 deadline=qbt_deadline(controller);
-                if (active && vscShim.hasPartialFrame()) {
-                    const uint64_t partialLimit = now(nullptr) + 1000000ULL; /* 残帧 1ms 快速重调度 */
-                    if (deadline > partialLimit) deadline = partialLimit;
-                } else if (active && vscShim.needsTick()) {
-                    const uint64_t tickLimit = now(nullptr) + 50000000ULL; /* 50 ms 协议节拍 */
-                    if (deadline > tickLimit) deadline = tickLimit;
-                }
-                if (active && __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
-                    if (!vscShim.txReady && !vscShim.txHave && !vscShim.scoSliceCount &&
-                        !vscShim.hasPartialFrame() && !vscShim.hasPendingWork() &&
-                        qbt_transmit_capacity(controller) == emptyTxCapacity && idleTx(nullptr)) {
-                        // Only this worker can take bytes out of either queue.
-                        if (!opd2404_bt_tty_wire_idle()) deadline = 0;
-                    } else if (deadline == UINT64_MAX) {
-                        // The last FIFO interrupt can precede the master's idle indication.
-                        deadline = now(nullptr) + 1000000;
+                if (active) {
+                    // A tty read/write or UART completion wakes this worker.
+                    // Only re-enter immediately if the next pass can make progress.
+                    const bool queued = qbt_transport_tx_pending() != 0;
+                    const size_t space = qbt_transmit_capacity(controller);
+                    if (vscShim.txRunnable(queued, space)) {
+                        deadline = 0;
+                    } else if (vscShim.needsTick()) {
+                        const uint64_t tickLimit = now(nullptr) + 50000000ULL; /* 50 ms 协议节拍 */
+                        if (deadline > tickLimit) deadline = tickLimit;
+                    }
+                    if (!queued && !vscShim.hostTxPending() && !vscShim.hasPendingWork() &&
+                        space == emptyTxCapacity &&
+                        __atomic_load_n(&opd2404_bt_tty_drain_waiters, __ATOMIC_ACQUIRE)) {
+                        if (idleTx(nullptr)) {
+                            // Rechecks the tty under lock. A racing writer also calls wake().
+                            if (!opd2404_bt_tty_wire_idle()) deadline = 0;
+                        } else if (deadline == UINT64_MAX) {
+                            // The last FIFO interrupt can precede the master's idle indication.
+                            deadline = now(nullptr) + 1000000;
+                        }
                     }
                 }
             }

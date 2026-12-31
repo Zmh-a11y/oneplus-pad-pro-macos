@@ -1,0 +1,254 @@
+OPD2404 Darwin 26 vectored AIO on XNU 12377.121.6 (APSL-2.0).
+
+Use a single request and a single UIO per vector. Preserve the guarded file
+checks, workqueue ownership, append semantics and completion mechanism.
+ABI reference: Darwin sys/aio.h (SDK 27.3, aiocb unions and LIO opcodes).
+https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/lib/libc/include/any-darwin-any/sys/aio.h#L65-L117
+Apply after the macOS profile's darwin26-syscalls.patch.
+
+diff --git a/bsd/kern/kern_aio.c b/bsd/kern/kern_aio.c
+--- a/bsd/kern/kern_aio.c
++++ b/bsd/kern/kern_aio.c
+@@ -47,6 +47,7 @@
+ #include <sys/user.h>
+ 
+ #include <sys/aio_kern.h>
++#include <sys/uio_internal.h>
+ #include <sys/sysproto.h>
+ 
+ #include <machine/limits.h>
+@@ -125,6 +126,7 @@
+ 	AIO_LIO         = 0x00000010, /* lio_listio generated IO */
+ 	AIO_LIO_WAIT    = 0x00000020, /* lio_listio is waiting on the leader */
+ 
++	AIO_VECTOR      = 0x00000040, /* AIO_READ or AIO_WRITE with an iovec snapshot */
+ 	AIO_COMPLETED   = 0x00000100, /* request has completed */
+ 	AIO_CANCELLED   = 0x00000200, /* request has been cancelled */
+ 	AIO_KEVENT_REGISTERED = 0x00000400, /* kevent has been registered */
+@@ -192,6 +194,7 @@
+ 	struct vfs_context              context;        /* context which enqueued the request */
+ 
+ 	/* Initialized, and possibly freed by aio_work_thread() or at free if cancelled */
++	uio_t                           aio_vector;     /* owned until execution or final release */
+ 	vm_map_t                        aio_map;        /* user land map we have a reference to */
+ };
+ 
+@@ -830,23 +833,20 @@
+ 	return error;
+ }
+ 
+-/*
+- * aio_readv and aio_writev take a vectored aiocb whose layout this kernel
+- * does not define. They fail with ENOTSUP instead of the SIGSYS of nosys,
+- * so callers can fall back to aio_read and aio_write.
+- */
+ int
+-aio_readv(__unused proc_t p, __unused struct aio_readv_args *uap, int *retval)
+-{
+-	*retval = -1;
+-	return ENOTSUP;
++aio_readv(proc_t p, struct aio_readv_args *uap, int *retval)
++{
++	int error = aio_queue_async_request(p, uap->aiocbp, AIO_READ | AIO_VECTOR);
++	*retval = error ? -1 : 0;
++	return error;
+ }
+ 
+ int
+-aio_writev(__unused proc_t p, __unused struct aio_writev_args *uap, int *retval)
+-{
+-	*retval = -1;
+-	return ENOTSUP;
++aio_writev(proc_t p, struct aio_writev_args *uap, int *retval)
++{
++	int error = aio_queue_async_request(p, uap->aiocbp, AIO_WRITE | AIO_VECTOR);
++	*retval = error ? -1 : 0;
++	return error;
+ }
+ 
+ 
+@@ -1941,6 +1941,73 @@
+ 	return TRUE;
+ }
+ 
++/*
++ * Darwin 26 aiocb aliases aio_iov/aio_iovcnt with aio_buf/aio_nbytes.
++ * Copy the descriptors in the submitter's address space before publishing
++ * work. The buffers themselves follow the existing AIO map lifetime.
++ */
++static int
++aio_prepare_vector(proc_t p, aio_workq_entry *entryp)
++{
++	const user_size_t count = entryp->aiocb.aio_nbytes;
++	if (count == 0 || count > UIO_MAXIOV) {
++		return EINVAL;
++	}
++	const int n = (int)count;
++	const int space = proc_is64bit(p) ? UIO_USERSPACE64 : UIO_USERSPACE32;
++	const int rw = (entryp->flags & AIO_WRITE) ? UIO_WRITE : UIO_READ;
++	uio_t uio = uio_create(n, entryp->aiocb.aio_offset, space, rw);
++	struct user_iovec *iov = uio ? uio_iovsaddr_user(uio) : NULL;
++	int error = iov ? copyin_user_iovec_array(entryp->aiocb.aio_buf, space, n, iov, n) : ENOMEM;
++	user_size_t total = 0;
++
++	/* Keep AIO's transfer limit. Do not advance the uio cursor here:
++	 * fp_readv/fp_writev calculate the residual and skip empty vectors. */
++	for (int i = 0; !error && i < n; i++) {
++		if (iov[i].iov_len > INT_MAX - total) {
++			error = EINVAL;
++			break;
++		}
++		total += iov[i].iov_len;
++	}
++	if (error) {
++		if (uio) {
++			uio_free(uio);
++		}
++		return error;
++	}
++	entryp->aio_vector = uio;
++	entryp->aiocb.aio_nbytes = total; /* byte count for the enqueue trace */
++	entryp->returnval = -1;
++	return 0;
++}
++
++static void
++aio_release_vector(aio_workq_entry *entryp)
++{
++	if (entryp->aio_vector) {
++		uio_free(entryp->aio_vector);
++		entryp->aio_vector = NULL;
++	}
++}
++
++/* Same completion, partial transfer and signal rules as readv/writev. */
++static int
++aio_run_vector(aio_workq_entry *entryp, struct fileproc *fp, int flags)
++{
++	int error;
++	if (entryp->flags & AIO_WRITE) {
++		error = fp_writev(&entryp->context, fp, entryp->aio_vector, flags, &entryp->returnval);
++	} else {
++		error = fp_readv(&entryp->context, fp, entryp->aio_vector, flags, &entryp->returnval);
++	}
++	aio_release_vector(entryp);
++	if (error) {
++		entryp->returnval = -1;
++	}
++	return error;
++}
++
+ int
+ aio_create_queue_entry(proc_t procp, user_addr_t aiocbp, aio_entry_flags_t flags, aio_workq_entry **entrypp)
+ {
+@@ -1972,6 +2039,9 @@
+ 
+ 	/* do some more validation on the aiocb and embedded file descriptor */
+ 	if ((error = aio_validate(procp, entryp)) != 0) {
++		goto error_exit;
++	}
++	if ((entryp->flags & AIO_VECTOR) && (error = aio_prepare_vector(procp, entryp)) != 0) {
+ 		goto error_exit;
+ 	}
+ 
+@@ -2058,6 +2128,9 @@
+ 		panic("aio_workq_entry %p being freed while still enqueued", entryp);
+ 	}
+ 
++	/* Also covers early cancellation and failed queue / kevent registration. */
++	aio_release_vector(entryp);
++
+ 	/* remove our reference to the user land map. */
+ 	if (VM_MAP_NULL != entryp->aio_map) {
+ 		vm_map_deallocate(entryp->aio_map);
+@@ -2092,6 +2165,10 @@
+ 			entryp->flags |= AIO_READ;
+ 		} else if (entryp->aiocb.aio_lio_opcode == LIO_WRITE) {
+ 			entryp->flags |= AIO_WRITE;
++		} else if (entryp->aiocb.aio_lio_opcode == LIO_READV) {
++			entryp->flags |= AIO_READ | AIO_VECTOR;
++		} else if (entryp->aiocb.aio_lio_opcode == LIO_WRITEV) {
++			entryp->flags |= AIO_WRITE | AIO_VECTOR;
+ 		} else if (entryp->aiocb.aio_lio_opcode == LIO_NOP) {
+ 			return 0;
+ 		} else {
+@@ -2276,7 +2353,9 @@
+ 		return error;
+ 	}
+ 
+-	if (fp->fp_glob->fg_flag & FREAD) {
++	if ((fp->fp_glob->fg_flag & FREAD) && entryp->aio_vector) {
++		error = aio_run_vector(entryp, fp, FOF_OFFSET);
++	} else if (fp->fp_glob->fg_flag & FREAD) {
+ 		error = dofileread(&entryp->context, fp,
+ 		    entryp->aiocb.aio_buf,
+ 		    entryp->aiocb.aio_nbytes,
+@@ -2312,14 +2391,13 @@
+ 			flags |= FOF_OFFSET;
+ 		}
+ 
+-		/* NB: tell dofilewrite the offset, and to use the proc cred */
+-		error = dofilewrite(&entryp->context,
+-		    fp,
+-		    entryp->aiocb.aio_buf,
+-		    entryp->aiocb.aio_nbytes,
+-		    entryp->aiocb.aio_offset,
+-		    flags,
+-		    &entryp->returnval);
++		if (entryp->aio_vector) {
++			error = aio_run_vector(entryp, fp, flags);
++		} else {
++			error = dofilewrite(&entryp->context, fp,
++			    entryp->aiocb.aio_buf, entryp->aiocb.aio_nbytes,
++			    entryp->aiocb.aio_offset, flags, &entryp->returnval);
++		}
+ 	} else {
+ 		error = EBADF;
+ 	}
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -260,7 +260,7 @@
+ 	return error;
+ }
+ 
+-static int
++__private_extern__ int
+ fp_readv(vfs_context_t ctx, struct fileproc *fp, uio_t uio, int flags,
+     user_ssize_t *retval)
+ {
+@@ -576,7 +576,7 @@
+ 	return error;
+ }
+ 
+-static int
++__private_extern__ int
+ fp_writev(vfs_context_t ctx, struct fileproc *fp, uio_t uio, int flags,
+     user_ssize_t *retval)
+ {
+diff --git a/bsd/sys/file_internal.h b/bsd/sys/file_internal.h
+--- a/bsd/sys/file_internal.h
++++ b/bsd/sys/file_internal.h
+@@ -511,6 +511,10 @@
+  */
+ extern int
+ fp_close_and_unlock(proc_t p, kauth_cred_t p_cred, int fd, struct fileproc *fp, int flags);
++
++/* Shared by synchronous and asynchronous vectored I/O. */
++__private_extern__ int fp_readv(vfs_context_t, struct fileproc *, struct uio *, int, user_ssize_t *);
++__private_extern__ int fp_writev(vfs_context_t, struct fileproc *, struct uio *, int, user_ssize_t *);
+ 
+ /* wrappers for fp->f_ops->fo_... */
+ int fo_read(struct fileproc *fp, struct uio *uio, int flags, vfs_context_t ctx);
+diff --git a/bsd/sys/aio.h b/bsd/sys/aio.h
+--- a/bsd/sys/aio.h
++++ b/bsd/sys/aio.h
+@@ -139,6 +139,8 @@
+ #define LIO_NOP                 0x0     /* option indicating that no transfer is requested */
+ #define LIO_READ                0x1             /* option requesting a read */
+ #define LIO_WRITE               0x2             /* option requesting a write */
++#define LIO_READV               0x3
++#define LIO_WRITEV              0x4
+ 
+ /*
+  * lio_listio() modes

@@ -68,6 +68,48 @@ static int guard(int clear)
     return 0;
 }
 
+/* A previous kernel can be running with the current Data volume after an
+ * EFI/PREV rollback. Only an absent probe permits legacy confirmation. */
+static int boot_health(const char **reason)
+{
+    char text[1536] = {0};
+    size_t size = sizeof(text) - 1;
+    *reason = "health-unavailable";
+    if (sysctlbyname("hw.opd2404_boot_health", text, &size, NULL, 0)) {
+        if (errno != ENOENT && errno != ENODEV) return 0;
+        text[0] = 0;
+        size = sizeof(text) - 1;
+        if (sysctlbyname("hw.opd2404_ufs_reset", text, &size, NULL, 0)) {
+            if (errno != ENOENT && errno != ENODEV) return 0;
+        } else if (strstr(text, "cache_lost=1")) {
+            *reason = "ufs-write-refused";
+            return 0;
+        }
+        *reason = "legacy";
+        return 1;
+    }
+    unsigned phase, frames, gpu, ready, poisoned, lost, data, latches;
+    unsigned long long copies;
+    if (sscanf(text, "phase=%u frames=%u gpu_ready=%u ufs_ready=%u ufs_p=%u "
+               "ufs_l=%u data_stage=%u latches=%u copies=%llu",
+               &phase, &frames, &gpu, &ready, &poisoned, &lost, &data, &latches, &copies) != 9) {
+        *reason = "health-malformed";
+        return 0;
+    }
+    if (ready != 1 || poisoned || lost || (data & 0x80u)) {
+        *reason = lost ? "ufs-write-refused" : "storage-unready";
+        return 0;
+    }
+    /* Blank fills also count as legacy frames. Either an actual direct
+     * latch or a completed copy is required, even on a static login page. */
+    if (!latches && !copies) {
+        *reason = "waiting-for-scanout";
+        return 0;
+    }
+    *reason = "ready";
+    return 1;
+}
+
 static int status(void)
 {
     char name[16] = {0};
@@ -1455,6 +1497,12 @@ int main(int argc, char **argv)
 {
     int rc;
 #ifdef __APPLE__
+    if (argc == 2 && !strcmp(argv[1], "boot-health")) {
+        const char *reason;
+        int healthy = boot_health(&reason);
+        puts(reason);
+        return healthy ? 0 : 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "daemon")) {
         if (run_daemon()) perror("boot-switch daemon");
         return 1;
@@ -1480,6 +1528,9 @@ int main(int argc, char **argv)
         if (!rc && argc == 3) rc = reboot(RB_AUTOBOOT);
     } else {
 usage:
+#ifdef __APPLE__
+        fputs("boot-switch boot-health\n", stderr);
+#endif
         fputs("boot-switch status | clear-attempts | set-next TARGET | next none --no-reboot | next android|macos|menu|fastboot [--no-reboot]\n", stderr);
         return 2;
     }

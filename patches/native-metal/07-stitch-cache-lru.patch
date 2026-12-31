@@ -1,0 +1,291 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4534,6 +4534,14 @@
+     }
+ };
+ 
++#include "PadStitchCache.hpp"
++struct NMV2StitchResult {
++    id<MTLLibrary> library = nil;
++    NSError *error = nil;
++    explicit operator bool() const { return library != nil; }
++};
++using NMV2StitchCache = PadStitchCache<NMV2StitchResult, NMV2AirCacheKeyHash>;
++
+ struct NMV2AirInFlightCompile {
+     std::mutex mu;
+     std::condition_variable cv;
+@@ -4599,7 +4607,9 @@
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
+     NSMutableOrderedSet<NSString *> *_pipelineOrder;
+-    NSMutableDictionary<NSString *, id> *_stitchedLibCache;
++#if NM_V2_HAS_AIR_COMPILER
++    NMV2StitchCache _stitchedLibCache;
++#endif
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+     NSMutableArray *_timedOutRetained;
+@@ -5360,20 +5370,17 @@
+                     [strongSelf _purgeSmallBufferSlabsForFault:NO];
+                     [strongSelf _purgeOwnedBoPoolForFault:NO];
+                     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
+-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+                     NMV2_LOCK(strongSelf) {
+                         if (strongSelf->_pipelineCache.count > 64u) {
+                             dropPipelines = strongSelf->_pipelineCache;
+                             strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
+                             [strongSelf->_pipelineOrder removeAllObjects];
+                         }
+-                        if (strongSelf->_stitchedLibCache.count > 0u) {
+-                            dropStitched = strongSelf->_stitchedLibCache;
+-                            strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+-                        }
+                     }
+                     dropPipelines = nil;
+-                    dropStitched = nil;
++#if NM_V2_HAS_AIR_COMPILER
++                    strongSelf->_stitchedLibCache.clear();
++#endif
+                     if (strongSelf->_dev) {
+                         nm_v2_device_purge_pools(strongSelf->_dev);
+                     }
+@@ -44609,20 +44616,17 @@
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st) return;
+     __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+     NMV2_LOCK(st) {
+         if (st->_pipelineCache.count > 0u) {
+             dropPipelines = st->_pipelineCache;
+             st->_pipelineCache = [[NSMutableDictionary alloc] init];
+             [st->_pipelineOrder removeAllObjects];
+         }
+-        if (st->_stitchedLibCache.count > 0u) {
+-            dropStitched = st->_stitchedLibCache;
+-            st->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+-        }
+     }
+     dropPipelines = nil;
+-    dropStitched = nil;
++#if NM_V2_HAS_AIR_COMPILER
++    st->_stitchedLibCache.clear();
++#endif
+     [st _releaseIdleShaderAndSdsSlabs];
+     [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
+     [st _trimExpiredTransientBosAtNs:UINT64_MAX];
+@@ -49282,6 +49286,7 @@
+             message = @"MTLCompiler slot codegen service unavailable";
+             return;
+         }
++        NMV2StitchCache::CompilerScope compiling;
+         sBuild(slotService, nullptr, reqType, request.data(), request.size(),
+                ^(int32_t status, const void *reply, size_t length, const char *why) {
+             called = true;
+@@ -50374,63 +50379,45 @@
+     pushWord(0x7074666du /* 'ptfm' */); pushWord(0u);
+     pushWord(0x61726964u /* 'arid' */); pushWord(0u);
+ 
+-    // In-process stitched library cache keyed on exact request bytes (DAG + all callee AIR bitcodes).
+-    // Prevents CoreImage per-frame MTLCompiler XPC re-stitch storms (e.g. Photo Booth ~95 req/s).
+-    NMV2DeviceState *stitchSt = nm_v2_state(self);
+-    NSString *stitchCacheKey = nil;
+-    if (stitchSt && !request.empty()) {
+-        uint8_t digest[CC_SHA256_DIGEST_LENGTH]{};
+-        CC_SHA256(request.data(), (CC_LONG)request.size(), digest);
+-        char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+-        for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+-            snprintf(hex + i * 2, 3, "%02x", digest[i]);
+-        }
+-        stitchCacheKey = [NSString stringWithUTF8String:hex];
+-        NMV2_LOCK(stitchSt) {
+-            id<MTLLibrary> cached = stitchSt->_stitchedLibCache[stitchCacheKey];
+-            if (cached) {
+-                return cached;
+-            }
+-        }
+-    }
+-
+-    NSString *warnings = nil, *failure = nil;
+-    NSData *metallib = nm_v2_mtlcompiler_codegen(14u, request, &warnings, &failure);
+-    if (!metallib || metallib.length < 4) {
+-        nm_v2_oslog_err("MTLCompiler stitch (req 14) failed fns=%lu err=%s",
+-                        (unsigned long)functions.count,
+-                        failure.UTF8String ?: "unknown");
+-        nm_v2_diag_logf("MTLCompiler stitch (req 14) failed fns=%lu err=%s",
+-                        (unsigned long)functions.count,
+-                        failure.UTF8String ?: "unknown");
+-        if (error) {
+-            *error = nm_make_library_error(MTLLibraryErrorCompileFailure,
+-                                           failure ?: @"MTLCompiler stitch failed");
+-        }
+-        return nil;
+-    }
+-    if (const char *dumpStitchDir = getenv("NATIVE_METAL_DUMP_STITCH_DIR");
+-        dumpStitchDir && dumpStitchDir[0]) {
+-        static std::atomic<uint32_t> sStitchDumpSeq{0};
+-        uint32_t seq = sStitchDumpSeq.fetch_add(1u, std::memory_order_relaxed);
+-        NSString *p = [NSString stringWithFormat:@"%s/stitch_%03u.metallib", dumpStitchDir, seq];
+-        [metallib writeToFile:p atomically:NO];
+-    }
+-    id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+-    if (lib && stitchSt && stitchCacheKey) {
+-        NMV2_LOCK(stitchSt) {
+-            if (!stitchSt->_stitchedLibCache) {
+-                stitchSt->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+-            }
+-            if (stitchSt->_stitchedLibCache.count >= 64u) {
+-                [stitchSt->_stitchedLibCache removeAllObjects];
+-            }
+-            stitchSt->_stitchedLibCache[stitchCacheKey] = lib;
+-        }
+-    }
+-    nm_v2_diag_logf("MTLCompiler stitch (req 14) ok fns=%lu mtlb=%lu -> lib=%p",
+-                    (unsigned long)functions.count, (unsigned long)metallib.length, (__bridge void *)lib);
+-    return lib;
++    // Hash the complete request (DAG + specialized AIR), using the binary
++    // digest directly. No device lock spans compilation, waiting or teardown.
++    auto build = [&]() -> NMV2StitchResult {
++        NSString *warnings = nil, *failure = nil;
++        NSData *metallib = nm_v2_mtlcompiler_codegen(14u, request, &warnings, &failure);
++        if (!metallib || metallib.length < 4) {
++            nm_v2_oslog_err("MTLCompiler stitch (req 14) failed fns=%lu err=%s",
++                            (unsigned long)functions.count,
++                            failure.UTF8String ?: "unknown");
++            nm_v2_diag_logf("MTLCompiler stitch (req 14) failed fns=%lu err=%s",
++                            (unsigned long)functions.count,
++                            failure.UTF8String ?: "unknown");
++            return {nil, nm_make_library_error(MTLLibraryErrorCompileFailure,
++                                                failure ?: @"MTLCompiler stitch failed")};
++        }
++        if (const char *dumpStitchDir = getenv("NATIVE_METAL_DUMP_STITCH_DIR");
++            dumpStitchDir && dumpStitchDir[0]) {
++            static std::atomic<uint32_t> sStitchDumpSeq{0};
++            uint32_t seq = sStitchDumpSeq.fetch_add(1u, std::memory_order_relaxed);
++            NSString *p = [NSString stringWithFormat:@"%s/stitch_%03u.metallib", dumpStitchDir, seq];
++            [metallib writeToFile:p atomically:NO];
++        }
++        NSError *libraryError = nil;
++        id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:&libraryError];
++        return {lib, libraryError};
++    };
++    NMV2DeviceState *st = nm_v2_state(self);
++    NMV2StitchResult result;
++    if (st && request.size() <= UINT32_MAX) {
++        NMV2StitchCache::Key key{};
++        CC_SHA256(request.data(), (CC_LONG)request.size(), key.data());
++        result = st->_stitchedLibCache.get(key, build);
++    } else {
++        result = build();
++    }
++    if (!result && error) {
++        *error = result.error ?: nm_make_library_error(MTLLibraryErrorCompileFailure, @"MTLCompiler stitch failed");
++    }
++    return result.library;
+ }
+ #endif
+ 
+diff --git a/objc/NativeAdrenoMetalV2/PadStitchCache.hpp b/objc/NativeAdrenoMetalV2/PadStitchCache.hpp
+new file mode 100644
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/PadStitchCache.hpp
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <array>
++#include <condition_variable>
++#include <cstdint>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <unordered_map>
++#include <utility>
++
++// One cache per Metal device. An in-progress entry is shared only while the
++// request is outstanding. Errors are returned to waiters but never cached.
++template <class Result, class Hash>
++class PadStitchCache {
++public:
++    using Key = std::array<uint8_t, 32>;
++
++    // The submitter waits for the large-stack worker. A synchronous callback
++    // on that worker must not wait on its submitter or request another slot.
++    // Existing hits are fine. A miss returns to the local stitch path.
++    struct CompilerScope {
++        inline static thread_local bool active = false;
++        bool previous = active;
++        CompilerScope() { active = true; }
++        ~CompilerScope() { active = previous; }
++    };
++
++    template <class Build>
++    Result get(const Key &key, Build build) {
++        std::shared_ptr<Entry> slot;
++        {
++            std::unique_lock<std::mutex> lock(mu_);
++            auto found = entries_.find(key);
++            if (found != entries_.end()) {
++                slot = found->second;
++                if (slot->ready) {
++                    lru_.splice(lru_.end(), lru_, slot->position);
++                } else {
++                    if (CompilerScope::active || slot->owner == std::this_thread::get_id()) return {};
++                    slot->cv.wait(lock, [&] { return slot->ready; });
++                    // clear() or eviction may already have removed this entry.
++                }
++                return slot->result;
++            }
++            if (CompilerScope::active) return {};
++            slot = std::make_shared<Entry>();
++            entries_.emplace(key, slot);
++        }
++
++        Result result = build();
++        std::shared_ptr<Entry> evicted;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            slot->result = result;
++            slot->ready = true;
++            auto current = entries_.find(key);
++            // Never repopulate an unloaded cache from an earlier generation.
++            if (current != entries_.end() && current->second == slot) {
++                if (result) {
++                    if (lru_.size() >= 64) {
++                        auto victim = entries_.find(lru_.front());
++                        evicted = std::move(victim->second);
++                        entries_.erase(victim);
++                        lru_.pop_front();
++                    }
++                    slot->position = lru_.insert(lru_.end(), key);
++                } else {
++                    entries_.erase(current);
++                }
++            }
++        }
++        slot->cv.notify_all();
++        return result;  // Release the displaced library after unlocking.
++    }
++
++    void clear() {
++        decltype(entries_) dropped;
++        {
++            std::lock_guard<std::mutex> lock(mu_);
++            entries_.swap(dropped);
++            lru_.clear();
++        }
++    }
++
++private:
++    struct Entry {
++        std::condition_variable cv;
++        const std::thread::id owner = std::this_thread::get_id();
++        std::list<Key>::iterator position;
++        Result result{};
++        bool ready = false;
++    };
++    std::mutex mu_;
++    std::list<Key> lru_;
++    std::unordered_map<Key, std::shared_ptr<Entry>, Hash> entries_;
++};

@@ -261,7 +261,7 @@ class AutoRotatePolicyTests(unittest.TestCase):
                       src[src.index("int main("):])
         functions = []
         for signature in ("static bool read_lock_pref(", "static int read_locked_degrees_pref(",
-                          "static bool sync_shown_rotation(", "static void step_rotation_once("):
+                          "static bool sync_shown_rotation(", "static uint64_t step_rotation_once("):
             start = src.index(signature)
             functions.append(src[start:src.index("\n}", start) + 2])
         harness = r"""
@@ -280,7 +280,6 @@ static PadRotateConfig gCfg;
 static PadRotateState gState;
 static PadAccelFreshness gAccelFresh;
 static PadAccelFilter gAccelFilter;
-static bool gRotationInFlight = false;
 #define CFSTR(s) (s)
 #define kCFBooleanTrue true
 static bool CFPreferencesAppSynchronize(const char *app) { return strcmp(app, "org.opd2404.rotated") == 0; }
@@ -330,21 +329,21 @@ int main(void) {
     opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
     assert(validPref && pref && gState.locked);
     asleep = true;
-    step_rotation_once(true);
+    assert(step_rotation_once() == OPD2404_ROTATE_IDLE_MS);
     assert(lastTarget == -1);
     asleep = false;
     service = true;
-    step_rotation_once(false);
+    step_rotation_once();
     assert(lastTarget == 0 && pushCount == 1 && pushes[0] == 90);
     timeNow = 500;
-    step_rotation_once(false);
+    assert(step_rotation_once() == OPD2404_ROTATE_INTERVAL_MS);
     assert(pushCount == 1);
     timeNow = 1000;
-    step_rotation_once(false);
+    step_rotation_once();
     assert(shown == 0 && pushCount == 2 && pushes[1] == 0 && notifyCount == 1 && lastNotifiedDeg == 0);
-    step_rotation_once(false);
+    assert(step_rotation_once() == OPD2404_ROTATE_IDLE_MS);
     shown = 180; /* 外部改变显示角度，锁定也同步 */
-    step_rotation_once(false);
+    step_rotation_once();
     assert(shown == 180 && pushCount == 3 && pushes[2] == 180);
 
     /* 通过 LockedDegrees=90 直接锁定到竖屏 90° */
@@ -352,7 +351,7 @@ int main(void) {
     prefDeg = 90;
     opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
     timeNow = 1500;
-    step_rotation_once(true);
+    step_rotation_once();
     assert(shown == 90 && lastNotifiedDeg == 90);
 
     /* 解锁后自动跟随重力旋转至 270°（240ms 防抖） */
@@ -362,26 +361,31 @@ int main(void) {
     opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
     assert(!pref && !gState.locked);
     timeNow = 2000;
-    step_rotation_once(true);
+    step_rotation_once();
     timeNow = 2400;
     refused = 270;
-    step_rotation_once(false);
+    step_rotation_once();
     assert(shown == 90 && pushes[pushCount - 1] == 90); /* 写入失败，回退并重新同步 */
     refused = -1;
     timeNow = 3500;
-    step_rotation_once(false);
+    step_rotation_once();
     timeNow = 3900;
-    step_rotation_once(false);
+    step_rotation_once();
     assert(shown == 270 && pushes[pushCount - 1] == 270 && lastNotifiedDeg == 270);
+    assert(step_rotation_once() == OPD2404_ROTATE_SAMPLE_MS);
+    opd2404_rotate_set_cover(&gState, true, &gCfg, timeNow);
+    assert(step_rotation_once() == OPD2404_ROTATE_IDLE_MS && shown == 0);
+    opd2404_rotate_set_cover(&gState, false, &gCfg, timeNow);
+    assert(step_rotation_once() == OPD2404_ROTATE_SAMPLE_MS);
 
     opd2404_rotate_init(&gState);
     service = false;
     refresh_touch_service();
-    step_rotation_once(true);
+    step_rotation_once();
     assert(shown == 0); /* 无旋转属性仍可安全归位 */
     int before = pushCount;
     service = true;
-    step_rotation_once(false);
+    step_rotation_once();
     assert(pushCount == before + 1 && pushes[before] == 0);
 }
 """
@@ -401,10 +405,20 @@ int main(void) {
             exe = Path(tmp) / "test_auto_rotate"
             src.write_text(HARNESS, encoding="utf-8")
             subprocess.run(
-                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-lm", "-o", str(exe)],
+                [CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src),
+                 *([] if sys.platform == "win32" else ["-lm"]), "-o", str(exe)],
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
+
+    def test_idle_rotation_wakes_on_display_preferences_and_session_events(self):
+        source = (ROOT / "userland/rotate/pad-rotated.m").read_text(encoding="utf-8")
+        for event in ("NSWorkspaceScreensDidWakeNotification", "NSWorkspaceSessionDidBecomeActiveNotification",
+                      "display_reconfig_cb", "OPD2404_ROTATE_NOTIFY", "cover_interest_cb"):
+            start = source.index(event)
+            self.assertIn("refresh_rotation();", source[start:start + 700])
+        self.assertIn("dispatch_source_set_timer(gPollTimer", source)
+        self.assertNotIn("scheduledTimerWithTimeInterval:0.10", source)
 
     def test_rotated_build_stage_compose_and_kernel_contracts(self):
         self.assertIn("build_pad_rotated", build_installer_img.RUNTIME["scripts"])

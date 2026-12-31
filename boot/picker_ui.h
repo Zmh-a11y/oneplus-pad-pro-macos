@@ -71,7 +71,9 @@ enum picker_notice_id {
 	PICKER_NOTICE_TARGET_MISSING      = 6,
 	PICKER_NOTICE_FASTBOOT_FAILED     = 7,
 	PICKER_NOTICE_MAINTENANCE_MISSING = 8,
-	PICKER_NOTICE_MAINTENANCE_ARMED   = 9
+	PICKER_NOTICE_MAINTENANCE_ARMED   = 9,
+	PICKER_NOTICE_GUARD_ERROR         = 10,
+	PICKER_NOTICE_HANDOFF_FAILED      = 11
 };
 
 struct picker_slot {
@@ -124,7 +126,7 @@ static inline const struct picker_strings *picker_get_strings(enum picker_lang l
 			/* PICKER_LANG_ZH */
 			"启动选择",
 			"macOS",
-			"上一正常版本",
+			"上一版本",
 			"Android",
 			"Linux",
 			"进入 Fastboot",
@@ -161,19 +163,21 @@ static inline const char *picker_notice_text(enum picker_lang lang, enum picker_
 {
 	static const char *const zh[] = {
 		(const char *)0,
-		"当前版本连续启动未确认，已切换至上一正常版本",
+		"当前版本连续启动未确认，已选上一版本",
 		"macOS 连续启动失败，已暂停自动引导",
 		"Linux 连续启动失败，已暂停自动引导",
 		"连续启动失败，已暂停自动引导",
 		"单次启动请求未能清除，已停留在启动菜单",
-		"请求的目标系统尚未安装",
+		"目标系统尚未安装",
 		"无法进入 Fastboot 模式",
-		"未检测到维护镜像，已停留在启动菜单",
-		"已收到维护环境启动请求"
+		"恢复与升级环境尚未安装，已停留在启动菜单",
+		"将启动恢复与升级环境",
+		"启动计数无法确认，已暂停自动引导。请连接电脑检查",
+		"macOS 引导失败，已暂停自动引导。请连接电脑检查"
 	};
 	static const char *const en[] = {
 		(const char *)0,
-		"Switched to previous working macOS build",
+		"Previous macOS version selected after repeated failures",
 		"Automatic boot paused after repeated macOS failures",
 		"Automatic boot paused after repeated Linux failures",
 		"Automatic boot paused after repeated failures",
@@ -181,13 +185,41 @@ static inline const char *picker_notice_text(enum picker_lang lang, enum picker_
 		"Requested operating system is not installed",
 		"Unable to enter Fastboot mode",
 		"Maintenance image not found",
-		"Entering maintenance environment"
+		"Entering maintenance environment",
+		"Boot counter unavailable. Auto-boot paused. Check from a computer.",
+		"macOS handoff failed. Auto-boot paused. Check from a computer."
 	};
 
 	if ((unsigned)id >= (sizeof(zh) / sizeof(zh[0]))) {
 		return (const char *)0;
 	}
 	return (lang == PICKER_LANG_EN) ? en[id] : zh[id];
+}
+
+/* The labels describe the last sample, never the assumed cause of a reset. */
+static inline const char *picker_boot_phase(enum picker_lang lang, unsigned phase)
+{
+	static const char *const zh[] = {
+		"未知", "UFS 已启动", "已确认 APFS 数据卷", "GPU 已启动",
+		"WindowServer 已启动", "loginwindow 已启动", "已推送至屏幕",
+		"桌面或设置已启动", "UFS 错误"
+	};
+	static const char *const en[] = {
+		"unknown", "UFS responded", "APFS Data found", "GPU ready",
+		"WindowServer", "loginwindow", "frame submitted",
+		"desktop or setup", "UFS error"
+	};
+	if (phase >= sizeof(zh) / sizeof(zh[0])) phase = 0;
+	return lang == PICKER_LANG_EN ? en[phase] : zh[phase];
+}
+
+static inline const char *picker_boot_action(enum picker_lang lang, enum picker_notice_id id, unsigned phase)
+{
+	if (id == PICKER_NOTICE_PAUSED_MACOS || phase == 8u)
+		return lang == PICKER_LANG_EN ? "Check from a computer" : "请连接电脑检查";
+	if (id == PICKER_NOTICE_PREV_FALLBACK)
+		return lang == PICKER_LANG_EN ? "Try previous version" : "可选上一版本";
+	return lang == PICKER_LANG_EN ? "Retry macOS" : "可重试 macOS";
 }
 
 static inline int picker_compute_layout(

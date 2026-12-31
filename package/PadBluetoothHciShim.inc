@@ -17,6 +17,9 @@ struct PadBtVscShim {
     static constexpr uint16_t kBtLargeDescMtu = 512u;
     static constexpr size_t kTxBufCap = PAD_BT_PKT_MAX;
     static constexpr size_t kRxBufCap = 16384u;
+    static constexpr size_t kReplyReserve = 64u;
+    // One LE-ready event, one ATT reply per security slot and a failed address command.
+    static constexpr size_t kTickReserve = 14u + 14u * PAD_BT_LESEC_LINKS_MAX + 7u;
 
     // 4400B H4 出站帧重组缓冲（/dev/cu.BLTH -> WCN7850）
     uint8_t txBuf[PAD_BT_PKT_MAX];
@@ -116,12 +119,7 @@ struct PadBtVscShim {
     }
 
     void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen) {
-        if (opcode == 0x0c03u) {
-            engine.hw_rand_addr_valid = 0u;
-            engine.host_rand_addr_direct_inflight = 0u;
-            engine.host_rand_addr_direct_late_valid = 0u;
-            engine.host_rand_addr_timed_out_cc = 0u;
-        } else if (opcode == 0x200bu && plen == 7u) {
+        if (opcode == 0x200bu && plen == 7u) {
             // HCI_LE_Set_Scan_Parameters：设置随机地址前禁止使用 Own_Address_Type 0x01/0x03
             const uint8_t origOat = params[5];
             if (!pad_bt_has_rand_addr(&engine) && (origOat == 0x01u || origOat == 0x03u)) {
@@ -182,8 +180,11 @@ struct PadBtVscShim {
 
     bool enqueueRx(const uint8_t *data, size_t len) {
         if (len > sizeof(rxBuf) - rxLen) return false;
-        for (size_t i = 0; i < len; ++i)
-            rxBuf[(rxHead + rxLen + i) % sizeof(rxBuf)] = data[i];
+        if (!len) return true;
+        const size_t tail = (rxHead + rxLen) % sizeof(rxBuf);
+        const size_t first = len < sizeof(rxBuf) - tail ? len : sizeof(rxBuf) - tail;
+        memcpy(rxBuf + tail, data, first);
+        if (len > first) memcpy(rxBuf, data + first, len - first);
         rxLen += len;
         return true;
     }
@@ -241,19 +242,23 @@ struct PadBtVscShim {
     // 处理来自 WCN7850 控制器的真实 H4 入站字节流（经 PadBluetoothProto 重组、改写与路由）
     size_t forwardRealRx(const uint8_t *p, size_t n, size_t (*deliver)(const uint8_t *, size_t), uint32_t nowMs = 0u) {
         if ((uint32_t)(nowMs - lastRxNowMs) < 0x80000000u) lastRxNowMs = nowMs;
-        drainRx(deliver);
+        // qbt can offer an ACL body a UART word at a time. A blocked tty
+        // cannot make progress from each byte of the next incomplete frame.
+        bool produced = false;
         size_t totalAccepted = 0;
         while (totalAccepted < n) {
             // 保留至少一帧最大包长余量，防 rxBuf 溢出丢帧；由 GENI 流控背压自然限速
             if (rxFreeSpace() < PAD_BT_PKT_MAX) {
                 drainRx(deliver);
+                produced = false;
                 if (rxFreeSpace() < PAD_BT_PKT_MAX) break;
             }
+            const size_t before = rxLen;
             pad_bt_chip_feed_byte(&rxChipFramer, p[totalAccepted], onChipIbsCb, onChipPktCb, this);
             ++totalAccepted;
-            if (rxLen >= 512u) drainRx(deliver);
+            if (rxLen != before) produced = true;
         }
-        drainRx(deliver);
+        if (produced) drainRx(deliver);
         return totalAccepted;
     }
 
@@ -307,7 +312,10 @@ struct PadBtVscShim {
 
     bool tick(uint32_t nowMs) {
         if ((uint32_t)(nowMs - lastRxNowMs) >= 0x80000000u) nowMs = lastRxNowMs;
-        pad_bt_engine_tick(&engine, nowMs, emitToRxCb, this);
+        // The engine consumes pending events as it emits them. Reserve the
+        // whole batch before changing state, including when the tty is full.
+        if (rxFreeSpace() >= kTickReserve)
+            pad_bt_engine_tick(&engine, nowMs, emitToRxCb, this);
         return pad_bt_ibs_tick(&ibs, nullptr, nullptr, nowMs);
     }
 
@@ -321,6 +329,21 @@ struct PadBtVscShim {
 
     bool hasPartialFrame() const {
         return txFramer.len > 0u || txFramer.skip > 0u || txDeferred;
+    }
+
+    bool hostTxPending() const {
+        return txReady || txHave || scoSliceCount || hasPartialFrame() || engine.host_rand_addr_pend;
+    }
+
+    // Match the worker's pop/pull constraints. Bytes beyond a fairness limit
+    // need another pass, but a held command must wait for the controller.
+    bool txRunnable(bool ttyQueued, size_t space) const {
+        if (engine.chip_q_count && !engine.host_cmd_inflight_cnt && !engine.intern_inflight_op &&
+            space >= PAD_BT_CHIP_Q_PKT_MAX) return true;
+        if (txReady) return space >= txHave;
+        if (scoSliceCount) return space >= scoSliceLen[scoSliceHead];
+        if (rxFreeSpace() < kReplyReserve) return false;
+        return txDeferred ? !hasDeferredInternalWork() : ttyQueued;
     }
 
     int processCompletedHostFrame(uint32_t pktLen, uint32_t nowMs) {
@@ -369,7 +392,7 @@ struct PadBtVscShim {
         if (txReady) return 1;
         if (loadNextScoSlice()) return 1;
         // 至少预留 64B 响应空间，避免本地 VSC/Multi-Adv 应答丢弃
-        if (rxFreeSpace() < 64u) return 0;
+        if (rxFreeSpace() < kReplyReserve) return 0;
 
         if (txDeferred) {
             if (hasDeferredInternalWork()) return 0;

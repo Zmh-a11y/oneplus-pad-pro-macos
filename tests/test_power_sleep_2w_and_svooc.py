@@ -131,7 +131,7 @@ static void ports(void) {
                ((id==2 || (id>=5 && id<=9)) && sub>=0 && sub<=4));
 }
 static bool send(PadSvoocState *s, PadSvoocInputs *p, uint8_t cmd) {
-    return padVoocStep(s,p,(uint8_t)(0x80|(cmd<<1)),2);
+    return padVoocStep(s,p,(uint8_t)(0x80|(cmd<<1)),2,kCode67W);
 }
 static void model(PadSvoocState *s, PadSvoocInputs *p, uint8_t id) {
     assert(send(s,p,5) && !padVoocIdentified(s));
@@ -148,7 +148,7 @@ static void adapters(PadSvoocInputs *p) {
         PadSvoocState s;
         memset(&s,0,sizeof s);
         s.challenge=0x1234;
-        assert(padVoocStep(&s,p,0x54,2) && s.reply==padVoocWire(6,true));
+        assert(padVoocStep(&s,p,0x54,2,kCode67W) && s.reply==padVoocWire(6,true));
         if (first) model(&s,p,id);
         for (int n=1;n<=3;n++) {
             assert(send(&s,p,12) && !s.checked && s.checkTries==n && send(&s,p,0));
@@ -158,7 +158,7 @@ static void adapters(PadSvoocInputs *p) {
         PadSvoocState bad=s;
         assert(!send(&bad,p,12) && bad.phase==PadVoocGiveBack);
         assert(send(&s,p,13));
-        for (int j=0;j<6;j++) assert(send(&s,p,0));
+        for (int j=0;j<6;j++) assert(send(&s,p,first ? 1+j/2 : 0));
         assert(padVoocIdentified(&s)==first);
         if (!first) model(&s,p,id);
         assert(padVoocIdentified(&s) && send(&s,p,4) && !s.allowed);
@@ -166,11 +166,12 @@ static void adapters(PadSvoocInputs *p) {
         assert(send(&s,p,4) && s.allowed && send(&s,p,2) && s.phase==PadVoocRun);
         for (int j=0;j<24;j++) assert(send(&s,p,3) && s.code<=cases[i][2]);
         assert(s.code==cases[i][2] && padVoocIdentified(&s));
-        assert(!padVoocStep(&s,p,0x51,2));
+        assert(!padVoocStep(&s,p,0x51,2,kCode67W));
     }
 }
 static void charge(void) {
-    assert(kCode67W==61 && kScVbatOvp==0x2e && kScIbusOcp==0x2b && kScWatchdog==0x13);
+    assert(kCode67W==61 && kScVbatOvp==0x2e && kScIbusOcp==0x1b && kScWatchdog==0x13);
+    assert(kScMasterOn==0x80 && kScMasterOff==0 && kScSlaveOn==0x81 && kScSlaveOff==1);
     for (int temp=-300;temp<=800;temp++) {
         assert(opd2404_charge_float_mv(temp)<=(temp>=450?4130u:4455u));
         assert(opd2404_charge_request_code(temp)<=61);
@@ -200,7 +201,7 @@ static void charge(void) {
     PadSvoocState s;
     memset(&s,0,sizeof s);
     s.challenge = 0x1234;
-    assert(padVoocStep(&s,&p,0xa8,2) && s.reply==0x3002 && !s.allowed);
+    assert(padVoocStep(&s,&p,0xa8,2,kCode67W) && s.reply==0x3002 && !s.allowed && !s.declined);
     assert(send(&s,&p,5) && s.reply==0x2802 && send(&s,&p,2) && send(&s,&p,12));
     assert(send(&s,&p,12) && send(&s,&p,0));
     PadSvoocState bad=s;
@@ -212,27 +213,43 @@ static void charge(void) {
     assert(s.checked && !bad.checked && send(&s,&p,13));
     const unsigned rows[]={15,104,15,44,15,10};
     for (int i=0;i<6;i++) {
-        assert(!s.curveSent && send(&s,&p,0) && s.reply==padVoocWire(rows[i],false));
+        bad=s;
+        assert(!send(&bad,&p,2+i/2) && bad.phase==PadVoocGiveBack && !bad.curveSent);
+        assert(!s.curveSent && send(&s,&p,1+i/2) && s.reply==padVoocWire(rows[i],false));
     }
     assert(padVoocIdentified(&s) && send(&s,&p,4) && !s.allowed);
     bad=s;
     assert(!send(&bad,&p,2));
     s.buckReady=true;
     assert(send(&s,&p,4) && s.allowed && s.reply==0x7002 && s.predata==0x2002);
-    assert(padVoocStep(&s,&p,0x44,2) && s.reply==0x3801);
+    bad=s;
+    assert(!send(&bad,&p,5) && !bad.allowed && bad.phase==PadVoocGiveBack);
+    assert(padVoocStep(&s,&p,0x44,2,kCode67W) && s.reply==0x3801);
     p.cellMv=3900;
     assert(s.model==0x2c && send(&s,&p,1) && s.predata==padVoocWire(padVoocBits(59),false));
     assert(send(&s,&p,2) && s.phase==PadVoocRun && !s.code);
     p.leg[0].vsys=4100;
     assert(send(&s,&p,1) && s.predata==padVoocWire(padVoocBits(19),false));
     p.leg[0].vsys=0;
-    assert(padVoocStep(&s,&p,0x41,2) && s.predata==padVoocWire(padVoocBits(22),true));
+    assert(padVoocStep(&s,&p,0x41,2,kCode67W) && s.predata==padVoocWire(padVoocBits(22),true));
     for (unsigned high=0;high<2;high++) {
         PadSvoocInputs q=p;
         q.leg[0].vbus=q.leg[1].vbus=high ? 10500 : 7400;
         assert(send(&s,&q,1) && s.predata==padVoocWire(padVoocBits(high ? 125 : 0),false));
     }
     for (unsigned j=0;j<100;j++) assert(send(&s,&p,3) && s.code==(j<17 ? 10+3*j : 61));
+    assert(send(&s,&p,1) && !s.changePolls && s.predata!=padVoocWire(127,false));
+    bad=s;
+    PadSvoocInputs warm=p;
+    warm.tempDeciC=400;
+    for (int j=0;j<5;j++) {
+        assert(send(&bad,&warm,1) && bad.predata==padVoocWire(127,false));
+        assert(bad.changePolls==j+1 && bad.code==61);
+    }
+    assert(send(&bad,&warm,1) && bad.predata!=padVoocWire(127,false) && bad.changePolls==5);
+    assert(send(&bad,&warm,3) && !bad.changePolls && bad.code==30);
+    assert(padVoocStep(&bad,&p,0x41,2,kCode67W) && bad.predata==padVoocWire(127,true));
+    assert(send(&bad,&p,3) && !bad.changePolls && bad.code==33);
     for (unsigned i=0;i<2;i++) {
         PadSvoocInputs q=p;
         q.leg[i].dieDeciC=0; assert(padVoocCeiling(&q)==61);
@@ -277,7 +294,7 @@ static void charge(void) {
         assert(!send(&t,&q,3) && t.phase==PadVoocGiveBack && !t.code && !send(&t,&p,3));
     }
     p.tempDeciC=381; assert(send(&s,&p,3) && s.code==30);
-    assert(!padVoocStep(&s,&p,0x86,0x42));
+    assert(!padVoocStep(&s,&p,0x86,0x42,kCode67W));
     memset(&s,0,sizeof s);
     assert(send(&s,&p,4) && send(&s,&p,5) && send(&s,&p,7) && !send(&s,&p,7));
     memset(&s,0,sizeof s); assert(!send(&s,&p,3));
@@ -346,7 +363,7 @@ GLINK = r"""
 #include <cassert>
 constexpr unsigned kUsbSet=0x33, kUsbPropIcl=5, kBatterySet=0x31, kBattPropFv=8;
 constexpr unsigned kBattPropPdConfig=25, kBattPropQcConfig=26, kBattPropChgEnable=24, kHvIdle=0, kMillisecondScale=1;
-constexpr unsigned kBattPropFcc=9, kHvDropIcl=1, kHvWait9V=2, kHvActive9V=3, kHvFallback5V=4;
+constexpr unsigned kBattPropFcc=10, kHvDropIcl=1, kHvWait9V=2, kHvActive9V=3, kHvFallback5V=4;
 struct SetCmd { uint32_t op,id,value; };
 struct Session {
     PadChargerState chg;
@@ -361,6 +378,8 @@ unsigned generation=1, partner=0x202a0804;
 int fastchgEnabled=1;
 extern int opd2404_charge_limit_pct __attribute__((weak));
 bool data, dp, live, available=true, identified, ready;
+bool pdqcOk=true;
+unsigned pdqcCalls;
 bool opd2404_svooc_retry() {return true;}
 uint64_t now=200;
 uint64_t mach_absolute_time() {return now;}
@@ -392,7 +411,7 @@ OPTIONAL bool opd2404_usb_active() {return true;}
 OPTIONAL bool opd2404_usb_device_enumerated() {return data;}
 OPTIONAL bool opd2404_dp_is_active() {return dp;}
 OPTIONAL bool opd2404_sc8547_eval_policy(int,int,uint8_t,uint32_t,uint32_t) {return true;}
-OPTIONAL bool opd2404_sc8547_set_pdqc_config() {return !live;}
+OPTIONAL bool opd2404_sc8547_set_pdqc_config() {++pdqcCalls; return !live && pdqcOk;}
 static PadBatteryReading wall() {
     PadBatteryReading r{};
     r.valid=(1u<<FieldCount)-1;
@@ -402,13 +421,16 @@ static PadBatteryReading wall() {
     v[UsbLimit]=1000000; v[AdapterType]=2; v[BatteryVoltageMax]=4455000;
     return r;
 }
-static void request(Session &s, PadBatteryReading &r) {
-    s.pollStart=100;
+static void prepare(Session &s, PadBatteryReading &r) {
+    s.pollStart=now-100;
     assert(pumpControl(&s,r,false) && s.pumpAttempt && !live);
     assert(s.cmdTail==2 && s.cmdQueue[0].value==1000000 && s.cmdQueue[1].value==4455000);
     s.activeCmd=s.cmdQueue[0]; s.cmdHead=s.cmdTail;
     identified=false;
     pumpAck(&s,true);
+}
+static void request(Session &s, PadBatteryReading &r) {
+    prepare(s,r);
     assert(pumpControl(&s,r,false) && live && !s.pumpIcl && s.cmdTail==2);
     identified=true;
     assert(pumpControl(&s,r,false) && live && s.pumpIcl && s.cmdTail==3);
@@ -430,6 +452,60 @@ int main() {
         if (mode==7) r.value[Current]=-13500001;
         assert(!pumpControl(&s,r,mode==8) && !s.cmdTail && !live);
     }
+    // A higher user limit does not override the cell's own direct-charge cutoff.
+    {
+        Session s{}; s.pollStart=100; auto r=wall();
+        opd2404_charge_limit_pct=100;
+        r.value[Capacity]=9000;
+        assert(!pumpControl(&s,r,false) && !s.pumpCandidate && !s.cmdTail);
+        opd2404_charge_limit_pct=80;
+    }
+    // SET ACK, a lagging GET, a fresh GET before the 2s deadline, then
+    // continued identification past that deadline. No change to the PHY timeout.
+    for (int mode=0;mode<5;++mode) {
+        Session s{}; auto r=wall(); prepare(s,r);
+        const auto end=s.pumpDeadline;
+        if (mode==0) r.valid &= ~(1u<<UsbLimit);
+        if (mode==1) r.value[UsbLimit]=1500000;
+        if (mode==2) r.valid &= ~(1u<<BatteryVoltageMax);
+        if (mode==3) r.value[BatteryVoltageMax]=0;
+        if (mode==4) r.value[BatteryVoltageMax]=4456000;
+        now=end-100; s.pollStart=now-10;
+        assert(pumpControl(&s,r,false) && !s.pumpPhyActive && !live && s.pumpAttempt);
+        assert(s.pumpDeadline==end && s.fastPollMs==20 && s.cmdHead==s.cmdTail);
+        r=wall(); now=end-1; s.pollStart=now-10;
+        assert(pumpControl(&s,r,false) && s.pumpPhyActive && live);
+        now=end+200; s.pollStart=now-10;
+        assert(pumpControl(&s,r,false) && s.pumpPhyActive && live && !s.pumpIcl);
+        identified=true;
+        assert(pumpControl(&s,r,false) && s.pumpIcl && s.pumpDeadline==now+1500);
+        pumpStop(&s); now=200;
+    }
+    for (int mode=0;mode<8;++mode) {
+        Session s{}; auto r=wall(); prepare(s,r);
+        if (mode==0) now=s.pumpDeadline;
+        if (mode==1) { now=s.pumpDeadline; r.valid &= ~(1u<<UsbLimit); }
+        if (mode==2) { now=s.pumpDeadline; r.valid &= ~(1u<<BatteryVoltageMax); }
+        if (mode==3) r.value[UsbVoltage]=9000000;
+        if (mode==4) ++s.chg.cmdErr;
+        if (mode==5) ++s.chg.cmdTimeout;
+        if (mode==6) ++generation;
+        if (mode==7) s.prepareSleep=true;
+        s.pollStart=now-10;
+        pumpControl(&s,r,false);
+        assert(s.pumpFailed && !s.pumpAttempt && !s.pumpPhyActive && !live && !s.retryAt);
+        if (mode<=5) assert(s.chg.voocFault==PadVoocBuck);
+        now=200;
+    }
+    // Losing the port while preparing must withdraw the queued hold/FV pair.
+    for (unsigned consumed=0;consumed<2;consumed++) {
+        Session s{}; s.pollStart=100; auto r=wall();
+        assert(pumpControl(&s,r,false) && s.cmdTail==2);
+        s.cmdHead=consumed;
+        if (!consumed) pumpControl(&s,r,true);
+        else { s.activeCmd=s.cmdQueue[0]; pumpAck(&s,false); }
+        assert(s.cmdHead==s.cmdTail && !s.pumpAttempt && !live);
+    }
     {
         Session t{}; t.pollStart=100; auto wallPd=wall();
         wallPd.value[AdapterType]=6; wallPd.value[AdapterSubtype]=2;
@@ -447,6 +523,8 @@ int main() {
         t.pumpGeneration=generation;
         for (unsigned retry=0;retry<3;++retry) {
             t.chg.voocFault=fault;
+            t.pumpPhyActive=true;
+            t.chg.voocSessionFrames=1;
             pumpStop(&t);
             if (retry==2) { assert(!t.retryAt && t.pumpFailed); break; }
             assert(t.retryAt==now+(1000u<<retry));
@@ -462,9 +540,48 @@ int main() {
     {
         Session t{};
         t.chg.voocFault=PadVoocProtection;
+        t.pumpPhyActive=true;
+        t.chg.voocSessionFrames=1;
         pumpStop(&t); assert(!t.retryAt);
-        t.chg.voocFault=PadVoocArm; t.prepareSleep=true;
+        t.chg.voocFault=PadVoocArm; t.prepareSleep=t.pumpPhyActive=true;
         pumpStop(&t); assert(!t.retryAt);
+    }
+    // Silent PHY or absent dual-pump worker: resume ordinary PD/QC with
+    // OVP and the 500mA readback. Never retry a silent probe on this cable.
+    for (int mode=0;mode<6;mode++) {
+        Session t{}; auto r=wall();
+        const bool pd=!(mode&1);
+        r.value[AdapterType]=pd ? 6 : 2;
+        r.value[AdapterSubtype]=pd ? 0 : 4;
+        t.classifyUntil=1;
+        available=mode<2;
+        if (available) {
+            prepare(t,r);
+            assert(pumpControl(&t,r,false) && live);
+            t.chg.voocFault=PadVoocTimeout;
+            pumpStop(&t);
+            assert(!t.retryAt && !live && t.pumpFailed);
+            now+=2500;
+        }
+        t.pollStart=now-10;
+        assert(!pumpControl(&t,r,false) && !t.pumpAttempt);
+        pdqcCalls=0; pdqcOk=mode<4;
+        evaluateFastCharge(&t,r);
+        assert(pdqcCalls==1);
+        if (!pdqcOk) assert(t.chg.hvStage==kHvFallback5V);
+        else {
+            assert(t.chg.hvStage==kHvDropIcl);
+            const auto &drop=t.cmdQueue[(t.cmdTail+15)&15];
+            assert(drop.op==kUsbSet && drop.id==kUsbPropIcl && drop.value==500000);
+            t.cmdHead=t.cmdTail; r.value[UsbLimit]=500000;
+            assert(!pumpControl(&t,r,false));
+            evaluateFastCharge(&t,r);
+            assert(t.chg.hvStage==kHvWait9V);
+            assert(t.cmdQueue[t.cmdHead].id==(pd?kBattPropPdConfig:kBattPropQcConfig));
+            assert(t.cmdQueue[t.cmdHead].value==9000);
+        }
+        available=pdqcOk=true;
+        now=200;
     }
     {
         Session t{}; t.pollStart=100; auto r=wall();
@@ -570,6 +687,18 @@ int main() {
     s={}; r=wall(); s.pollStart=100;
     r.value[AdapterType]=6; r.value[AdapterSubtype]=0; r.value[UsbVoltage]=9000000; r.value[UsbMax]=3000000;
     assert(!pumpControl(&s,r,false) && s.pumpFailed && !s.cmdTail);
+    evaluateFastCharge(&s,r);
+    assert(s.chg.hvStage==kHvActive9V && !s.chg.pdRequestedMv);
+    for (unsigned i=s.cmdHead;i<s.cmdTail;i++) assert(s.cmdQueue[i].id!=kBattPropPdConfig);
+    // Taper and out-of-window voltage still request 5V.
+    for (int mode=0;mode<2;++mode) {
+        Session t{}; t.pollStart=100; auto p=r;
+        if (mode==0) p.value[Voltage]=4421000;
+        else p.value[UsbVoltage]=10010000;
+        assert(!pumpControl(&t,p,false));
+        evaluateFastCharge(&t,p);
+        assert(t.chg.pdRequestedMv==5000);
+    }
     // 外部 iclZero + 9V（安全窗 <=9600mV）不锁死 ICL=0（0.1W）
     s={}; r=wall(); s.pollStart=100;
     r.value[AdapterType]=6; r.value[AdapterSubtype]=0; r.value[UsbVoltage]=9000000; r.value[UsbLimit]=0;
@@ -592,6 +721,7 @@ int main() {
 
 PHY = r"""
 #include "PadSvoocProto.h"
+#include "PadBattery.h"
 #include "PadWcdUsbss.h"
 #include <cassert>
 constexpr unsigned kIOPMDriverAssertionCPUBit=1,kIOPMDriverAssertionLevelOn=255,kMillisecondScale=1;
@@ -599,6 +729,7 @@ bool asserted,held,routed,data;
 unsigned now,generation,failedLeg=2;
 unsigned tears,busReads,dischargeAt,liveReads;
 uint8_t failPair,stuckSwitch;
+bool stuckUcp;
 uint8_t regs[2][256];
 struct IOService {
     static IOService *getPMRootDomain() {static IOService root;return &root;}
@@ -627,6 +758,7 @@ bool scReadReg(unsigned i,uint8_t reg,uint8_t &v) {
     if (reg==0x0d || reg==0x0e) ++liveReads;
     // Other switch bits can change, but a stuck enable bit must still fail.
     if (reg==7 || reg==0x2b) v ^= (reg==stuckSwitch ? 0x80 : 0x10);
+    if (reg==5 && stuckUcp) v |= 0x80;
     if (reg==0x0f) {assert(now>=25 && regs[i][0x11]==0x80); regs[i][reg]=0;}
     return i!=failedLeg;
 }
@@ -636,7 +768,7 @@ bool scWriteReg(unsigned i,uint8_t reg,uint8_t v) {
     if (reg==0x0d) {assert(v==0x70); v=0x78;} // live comparator bits
     if (reg==7 && (v&128))
         assert(held && routed && asserted && !data && regs[i][0]==0x2e &&
-               regs[i][5]==0xab && regs[i][8]==0x0c && regs[i][9]==0x13 &&
+               regs[i][5]==0x9b && regs[i][8]==0x0c && regs[i][9]==0x13 &&
                regs[i][0x11]==0x80 && !regs[i][0x0f]);
     regs[i][reg]=v;
     return true;
@@ -664,6 +796,7 @@ OPTIONAL bool qcom_ucsi_connection(uint32_t *,uint32_t *);
 OPTIONAL bool qcom_ucsi_power_source();
 void IOLockLock(bool lock) {assert(lock);}
 void IOLockUnlock(bool lock) {assert(lock);}
+void IOLockWakeup(bool lock,bool *,bool) {assert(lock);}
 struct Sim {
     bool lock=true, ready=true, present[2]={true,true};
     uint8_t reg04[2]={}, reg07[2]={}, reg2b[2]={};
@@ -696,7 +829,13 @@ void prepare() {
     gSc.input.soc=50; gSc.input.tempDeciC=250; gSc.input.cellMv=4000;
     gSc.gaugeUntil=900; gSc.workerStarted=true;
 }
-void startMaster(unsigned busRaw) {
+PadChargerState poll() {
+    PadChargerState state{};
+    const auto input=gSc.input;
+    assert(opd2404_svooc_update(&input,&state));
+    return state;
+}
+void identify() {
     assert(tick(4) && tick(5) && tick(2) && tick(12) && tick(12));
     for (unsigned j=0;j<5;j++) {
         regs[0][0x2e]=0x80 | ((j==4 ? 2 : 0)<<1);
@@ -704,18 +843,64 @@ void startMaster(unsigned busRaw) {
         assert(serviceLocked());
     }
     assert(gSc.phy.checked && tick(13));
-    for (int j=0;j<6;j++) assert(tick(1));
+    for (int j=0;j<6;j++) assert(tick(1+j/2));
     assert(tick(4) && !gSc.phy.allowed && !gSc.pumps);
+    assert(gSc.phy.declined && gSc.rxUntil == gSc.identifyUntil);
+}
+void askDeadlines() {
+    prepare(); assert(beginLocked() && tick(4));
+    assert(!gSc.phy.declined && gSc.rxUntil==now+kScFrameTimeoutMs);
+    now=gSc.rxUntil;
+    assert(!tick(4) && gSc.fault==PadVoocTimeout);
+
+    prepare(); assert(beginLocked()); identify();
+    const auto end=gSc.identifyUntil;
+    for (unsigned i=0;i<10;++i) {
+        now+=100;
+        if (i==5) gSc.input.buckReady=true;
+        assert(poll().voocIdentified && tick(0) && gSc.rxUntil==end);
+    }
+    assert(tick(4) && gSc.phy.allowed && !gSc.phy.declined && gSc.rxUntil==now+650);
+    now+=650;
+    assert(!tick(2) && gSc.fault==PadVoocTimeout);
+
+    prepare(); assert(beginLocked()); identify();
+    for (int i=0;i<9;++i) {
+        now+=400;
+        assert(poll().voocIdentified && tick(4) && gSc.rxUntil==end);
+    }
+    now=end;
+    assert(!tick(4) && gSc.fault==PadVoocTimeout && !gSc.pumps);
+    prepare(); assert(beginLocked()); identify();
+    now=gSc.gaugeUntil;
+    assert(!tick(0) && gSc.fault==PadVoocGauge);
+}
+void startMaster(unsigned busRaw) {
+    identify();
     gSc.input.buckReady=true;
     assert(tick(4) && gSc.phy.allowed && regs[0][0x31]==2 && regs[0][0x32]==0x20);
     assert(tick(2) && !gSc.pumps);
     adc(0,0x15,busRaw); adc(1,0x15,busRaw);
     regs[0][0x0f]=regs[1][0x0f]=0x40;
     regs[0][9]=regs[1][9]=0;
-    assert(tick(2) && gSc.pumps && !gSc.slavePumps && regs[0][7]==0x84 && regs[1][7]==5);
-    assert(gSc.reg07[0]==0x84 && !regs[0][0x0f] && regs[1][0x0f]==0x40);
-    for (int n=0;n<20;n++) assert(tick(3));
-    assert(gSc.phy.code==61 && padVoocAdapter67(gSc.phy.model));
+    assert(tick(2) && gSc.pumps && !gSc.slavePumps && regs[0][7]==kScMasterOn && regs[1][7]==kScSlaveOff);
+    assert(gSc.reg07[0]==kScMasterOn && !regs[0][0x0f] && regs[1][0x0f]==0x40);
+    for (int n=0;n<20;n++) assert(tick(3) && gSc.phy.code==kScStartCode);
+    assert(!gSc.masterConfirmed && poll().mode!=PadModeSupervooc && padVoocAdapter67(gSc.phy.model));
+    regs[0][6]=4;
+}
+void ramp() {
+    assert(gSc.masterConfirmed && gSc.slaveConfirmed && gSc.phy.code<=kScSingleCode);
+    for (unsigned i=0;i<20 && gSc.phy.code<61;++i) {
+        const unsigned before=gSc.phy.code;
+        now+=40;
+        assert(tick(1) && gSc.phy.predata==padVoocWire(127,false));
+        assert(tick(3) && gSc.phy.code>before && gSc.phy.code<=before+3);
+        const unsigned next=gSc.phy.code;
+        assert(tick(3) && gSc.phy.code==next);
+        assert(poll().mode==PadModeSupervooc);
+    }
+    assert(gSc.phy.code==61 && poll().adapterRatedWatts==67);
 }
 void masterOnlyVbat() {
     prepare();
@@ -729,16 +914,65 @@ void masterOnlyVbat() {
     adc(1,0x15,2193); now+=40; // 8223 mV, below the 8226 mV start threshold
     assert(tick(3) && gSc.input.leg[0].ibus>1400 && !gSc.slavePumps);
     adc(1,0x15,2194); now+=40;
-    assert(tick(3) && gSc.slavePumps && regs[1][7]==0x85);
+    assert(tick(3) && gSc.slavePumps && regs[1][7]==kScSlaveOn);
     regs[0][6]=regs[1][6]=4;
     adc(0,0x13,1600); adc(1,0x13,1600); adc(1,0x15,2247);
     for (int n=0;n<2;n++) {
         now=gSc.feedAt;
         assert(tick(3) && gSc.session && gSc.pumps && gSc.slavePumps && !gSc.slaveSettleUntil);
+        if (!n) ramp();
         assert(gSc.phy.phase==PadVoocRun && gSc.phy.code==61 && gSc.fault==PadVoocOk);
     }
     adc(1,0x15,2180); now+=40; // 8175 mV, just below the 8176 mV running threshold
     assert(!tick(3) && gSc.fault==PadVoocProtection && !gSc.pumps && !gSc.slavePumps);
+}
+void closedLoop() {
+    prepare(); assert(beginLocked()); startMaster(2174);
+    // Synthetic load follows the previous request. Each new ADC sample
+    // permits one increase, even when several cmd3 frames arrive together.
+    for (unsigned i=0;i<18;i++) {
+        const unsigned before=gSc.phy.code;
+        const unsigned raw=before*100u*1000u/1875u;
+        adc(0,0x13,gSc.slavePumps ? raw/2 : raw);
+        adc(1,0x13,gSc.slavePumps ? raw/2 : 0);
+        regs[1][6]=gSc.slavePumps ? 4 : 0;
+        now+=40;
+        assert(tick(1) && gSc.masterConfirmed);
+        if (before<61) assert(gSc.phy.predata==padVoocWire(127,false));
+        assert(tick(3) && gSc.phy.code==(before>=58 ? 61 : before+3));
+        assert(gSc.phy.code<=30 || gSc.slaveConfirmed);
+        auto state=poll();
+        assert(state.mode==PadModeSupervooc && state.adapterRatedWatts==67);
+        assert(state.voocSessionFrames>0 && state.pumpPowerMw==gSc.activePowerMw);
+    }
+    assert(gSc.phy.code==61 && gSc.masterConfirmed && gSc.slaveConfirmed);
+    adc(0,0x15,2800); adc(1,0x15,2800); now+=40;
+    assert(tick(1) && poll().pumpPowerMw==64029); // 10500 mV * 6098 mA, synthetic
+    auto last=poll();
+    // Derate between ADC samples, with no cmd3 from the adapter.
+    gSc.input.tempDeciC=400;
+    assert(tick(1) && gSc.phy.predata==padVoocWire(127,false) && gSc.derateUntil==now+100);
+    now+=99;
+    assert(tick(1) && tick(3) && gSc.phy.code==30);
+    now+=1;
+    assert(!tick(0) && gSc.fault==PadVoocProtection && !gSc.pumps);
+    assert(!gSc.masterConfirmed && !gSc.slaveConfirmed && !gSc.rampReady);
+    assert(!opd2404_svooc_update(nullptr,&last) && !last.mode && !last.pumpPowerMw && !last.adapterRatedWatts);
+
+    prepare(); assert(beginLocked()); startMaster(2174);
+    gSc.input.buckReady=false;
+    assert(!tick(0) && gSc.fault==PadVoocBuck);
+    prepare(); assert(beginLocked()); startMaster(2174);
+    failPair=0x1f; now+=40;
+    assert(!tick(3) && gSc.fault==PadVoocProtection && !gSc.pumps && !gSc.session);
+    failPair=0;
+    prepare(); assert(beginLocked()); startMaster(2174);
+    regs[0][7]=0x84; now+=40;
+    assert(!tick(3) && gSc.fault==PadVoocProtection && !gSc.pumps);
+    prepare(); assert(beginLocked()); startMaster(2174);
+    adc(0,0x13,500); stuckUcp=true; now+=40;
+    assert(!tick(3) && gSc.fault==PadVoocIo && !gSc.pumps && !gSc.masterConfirmed);
+    stuckUcp=false;
 }
 int main() {
     PadPumpAdc sample{};
@@ -751,7 +985,7 @@ int main() {
     assert(sampleLeg(0,sample) && sample.vbus==3840 && sample.dieDeciC==300);
     adc(0,0x1f,0xff01);
     assert(sampleLeg(0,sample) && sample.dieDeciC==1285);
-    failPair=0x1f; assert(sampleLeg(0,sample) && sample.dieDeciC==0);
+    failPair=0x1f; assert(!sampleLeg(0,sample));
     failPair=0x13; assert(!sampleLeg(0,sample));
     failPair=0x15; assert(!sampleLeg(0,sample));
     failPair=0x1b; assert(!sampleLeg(0,sample));
@@ -776,6 +1010,8 @@ int main() {
     assert(!beginLocked() && now==175 && !routed && gSc.armStep==7 && gSc.fault==PadVoocProtection);
     giveBackLocked();
     assert(!opd2404_svooc_retry() && gSc.giveBack);
+    askDeadlines();
+    closedLoop();
     masterOnlyVbat();
     for (unsigned i=0;i<19;i++) {
         prepare();
@@ -784,7 +1020,7 @@ int main() {
         assert(gSc.armStep==12 && gSc.reg04[0]==0x50 && gSc.reg04[1]==0x50 && gSc.reg2b[0]==0x81);
         assert(!gSc.lastR0f[0] && !gSc.lastR0f[1] && !liveReads);
         for (const auto &r : regs)
-            assert(r[4]==0x50 && r[5]==0xab && r[8]==0x0c && r[0x0d]==0x78 &&
+            assert(r[4]==0x50 && r[5]==0x9b && r[8]==0x0c && r[0x0d]==0x78 &&
                    r[0x0e]==0xd8 && !r[0x0f] && r[0x11]==0x80);
         if (i == 11) {
             adc(0,0x15,2400); adc(1,0x15,2400); now+=25;
@@ -796,16 +1032,18 @@ int main() {
         adc(0,0x13,320); now+=40;
         assert(tick(3) && !gSc.ucpArmed[0] && !gSc.slavePumps);
         adc(0,0x13,321); now+=40;
-        assert(tick(3) && gSc.ucpArmed[0] && regs[0][5]==0x2b && regs[0][8]==0xec && !gSc.slavePumps);
+        assert(tick(3) && gSc.ucpArmed[0] && regs[0][5]==0x1b && regs[0][8]==0xec && !gSc.slavePumps);
         assert(regs[1][0x0f]==0x40);
         adc(1,0x15,2120); // 7950 mV = 2 * VBAT - 50 mV
         adc(0,0x13,800); now+=40;
-        assert(tick(3) && gSc.slavePumps && regs[1][7]==0x85 && !gSc.ucpArmed[1]);
-        assert(gSc.reg07[1]==0x85 && !regs[1][0x0f] && gSc.slaveSettleUntil==now+250);
+        assert(tick(3) && gSc.slavePumps && regs[1][7]==kScSlaveOn && !gSc.ucpArmed[1]);
+        assert(gSc.reg07[1]==kScSlaveOn && !regs[1][0x0f] && gSc.slaveSettleUntil==now+250);
+        assert(!gSc.slaveConfirmed && gSc.phy.code<=kScSingleCode);
         adc(1,0x15,2174);
         adc(0,0x13,1600); adc(1,0x13,1600); now+=85;
         regs[1][0x06]=4;
         if (i == 10) {
+            regs[0][0x06]=0;
             assert(!tick(3) && gSc.fault==PadVoocProtection && !gSc.pumps);
             continue;
         }
@@ -824,9 +1062,10 @@ int main() {
             regs[1][0x06]=4;
         }
         assert(tick(3) && gSc.activePowerMw>48000 && gSc.feedAt>now && !gSc.slaveSettleUntil);
+        ramp();
         assert(gSc.pumps && gSc.slavePumps && gSc.phy.code==61 && !liveReads);
         assert(regs[0][9]==kScWatchdog && regs[1][9]==kScWatchdog);
-        assert(gSc.ucpArmed[1] && regs[1][5]==0x2b && regs[1][8]==0xec);
+        assert(gSc.ucpArmed[1] && regs[1][5]==0x1b && regs[1][8]==0xec);
         assert(tick(1) && gSc.phy.predata==padVoocWire(padVoocBits(19),false));
         now+=45;
         switch (i) {
@@ -849,8 +1088,8 @@ int main() {
                     assert(tick(1) && gSc.slaveLowStreak==n);
                     now+=40;
                 }
-                assert(tick(0) && gSc.pumps && !gSc.slavePumps && !gSc.ucpArmed[1] && regs[1][7]==5);
-                assert(gSc.reg07[1]==5 && !gSc.slaveSettleUntil);
+                assert(tick(0) && gSc.pumps && !gSc.slavePumps && !gSc.ucpArmed[1] && regs[1][7]==kScSlaveOff);
+                assert(gSc.reg07[1]==kScSlaveOff && !gSc.slaveSettleUntil && !gSc.slaveConfirmed);
                 adc(0,0x13,800); adc(1,0x13,0); now+=40;
                 assert(tick(0) && gSc.slavePumps && !gSc.ucpArmed[1]);
                 assert(gSc.slaveSettleUntil==now+250 && regs[1][8]==0x0c);
@@ -901,9 +1140,10 @@ class PowerSleepTest(unittest.TestCase):
     def test_dual_pump_worker(self):
         driver = (ROOT / "package/PadSc8547.cpp").read_text(encoding="utf-8")
         state = driver[driver.index("bool workerStarted"):driver.index("bool present[2]")]
+        state += driver[driver.index("bool masterConfirmed"):driver.index("uint32_t activeSessionPeakMw")]
         state = state.replace("IOPMDriverAssertionID", "unsigned")
         control = driver[driver.index("bool portClear()"):driver.index("void phyWorker(")]
-        control += driver[driver.index('extern "C" bool opd2404_svooc_retry('):
+        control += driver[driver.index('extern "C" bool opd2404_svooc_update('):
                           driver.index('extern "C" bool opd2404_svooc_available(')]
         code = PHY.replace("@STATE@", state).replace("@DRIVER@", control)
         self.compile_run(os.environ.get("CXX", "c++"), "c++17", ".cpp", code)

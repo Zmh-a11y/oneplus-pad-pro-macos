@@ -65,6 +65,13 @@ if direct_ufs:
             raise SystemExit(f"Review the changed UFS RootLayout at {old}")
         layout_source = layout_source.replace(old, new)
     root_layout.write_text(layout_source)
+    # This is a last-observed value for the report, never a command's result.
+    # Several issuing threads and the IRQ completion worker update it concurrently.
+    diagnostics = ufs_source / "RootDiagnostics.h"
+    diag_source = diagnostics.read_text()
+    if diag_source.count("d.residual,") != 1:
+        raise SystemExit("Review the changed UFS residual report")
+    diagnostics.write_text(diag_source.replace("d.residual,", "__atomic_load_n (&d.residual, __ATOMIC_RELAXED),"))
     root_commands = ufs_source / "RootCommands.h"
     commands_source = root_commands.read_text()
     commands_changes = {
@@ -374,8 +381,13 @@ if direct_ufs:
     }
     # A command answered with UNIT ATTENTION is sent again (PadUfsRetry.h).
     commands_changes |= {
+        "  gRootDiagnostic.residual = 0;\n":
+            "  __atomic_store_n (&gRootDiagnostic.residual, 0U, __ATOMIC_RELAXED);\n",
+        "  gRootDiagnostic.residual = loadBe32 (rsp + 12);\n":
+            "  const uint32_t residual = loadBe32 (rsp + 12);\n"
+            "  __atomic_store_n (&gRootDiagnostic.residual, residual, __ATOMIC_RELAXED);\n",
         "  if (!*scsiStatus && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return hostProtocolError (6);\n":
-            "  if (!*scsiStatus && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return hostProtocolError (6);\n"
+            "  if (!*scsiStatus && ((rsp[1] & 0x60) || residual)) return hostProtocolError (6);\n"
             "  *scsiStatus = PadUfsRetry::withSense (*scsiStatus, rsp);\n",
         "  if (status != kIOReturnNotReady || (scsi != 0x08 && scsi != 0x28) || attempt >= kBusyRetries) return false;\n":
             "  if (status != kIOReturnNotReady || !PadUfsRetry::again (scsi) || attempt >= kBusyRetries) return false;\n"

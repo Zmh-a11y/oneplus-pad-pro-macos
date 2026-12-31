@@ -204,3 +204,41 @@ yzddmr6/ErhaiStatus & yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
   diagnostics, GPU slumber / low-power idle policies, and dual SC8547A VOOCPHY
   fast-charge session and safety-guard state machine adapted to OPD2404 67W
   (1S 4455 mV) limits.
+
+Additional implementation references for OPD2404
+  yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent, per-file licences apply)
+  https://github.com/yzddmr6/onepluspad-2pro-macos
+  Boot picker, metadata validation, lid, display, audio, wireless and charging
+  behaviour. See docs/compatibility-audit.md and docs/supervooc.md for the
+  comparison with OPD2404. Reference commits:
+    8adcd9662fd8acf0bc572e0d4f740c5ba4b5893e
+    ea9b0af363d78465078071da52ab78d529ba8f5e
+    a2d3a8acf866e66d9855b9bba37a0691a3965526
+    1daefc5e80f79091a4d87b2f032ef9ef835234b3
+    5d7229a54befafdd4f37c872b8ac83462125d6b6
+    3b47a26e7951103e2ed6e8d33bb5f15270974c6d
+    c457af4a146a926ff89837d91d87a1f9b753f421
+    c98454b044f72acd112cb1fb792dafaeddb489a9
+    140c90ea7b02afd40d731e578a44ef127d986a8b
+    6728e8517ee2aefb9539c86693694a2f4010d29f
+    5e7578b7cf5ce973b3d32d41c594bd4bb1c3a05c
+    fe34b3cb8c2433d885074f3c9698c447b50a6be9
+    6483dc1e7c6fb8e290260cd675c7632a30f5e004
+    1f32a375685b49d2efda75b0595c3e7495186007
+    880d50458c3b9ed6ed68d4a1459b89a8bb3822d0
+
+  OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650
+  https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8650
+  Commit 11fc75bcb92d08e75a3d3e5bd2ac4c8bc09770cc. Reference for project
+  23926 charging parameters, SC8547A registers and signal timing. The main
+  driver is GPL-2.0-only, Copyright (C) 2022-2023 Oplus. The slave driver
+  declares GPL v2. Device tree and headers retain their upstream terms.
+
+  https://github.com/UniXNU/NativeMetal
+  Commit 7634a87c3d356a65a22dac755a8c1d69215c922a. Target for the Core Image
+  and stitch cache patches (NativeAdrenoMetalV2.mm, BSD-2-Clause-Patent).
+  https://github.com/apple-oss-distributions/xnu
+  Commit ac9718fb1af618d5ce8678d0dc6e8a58f252216f (APSL-2.0). Darwin AIO.
+  https://github.com/ziglang/zig
+  Commit 18ce961fca33704095d3d09ddbc34703164812d0. Darwin sys/aio.h ABI
+  reference only. The SDK header is not bundled and retains its original terms.

@@ -66,7 +66,6 @@ index e3a1220..d9ebb4c 100644
  
  /**
 diff --git UniXNUPkg/Library/UniXNULib/Main.c UniXNUPkg/Library/UniXNULib/Main.c
-index c54a57a..f7821af 100755
 --- a/UniXNUPkg/Library/UniXNULib/Main.c
 +++ b/UniXNUPkg/Library/UniXNULib/Main.c
 @@ -6,6 +6,7 @@
@@ -77,7 +76,7 @@ index c54a57a..f7821af 100755
  
  #include <Protocol/SerialIo.h>
  
-@@ -46,6 +47,70 @@ UniXNULog (
+@@ -46,6 +47,75 @@ UniXNULog (
    }
  }
  
@@ -128,7 +127,8 @@ index c54a57a..f7821af 100755
 +  Ui->PadNotice = Decision.notice_id;
 +  if (Ui->Mode == UniXNUUiGraphics && !Ui->Portrait && Ui->Gop != NULL &&
 +      PadUiPickerInit (Ui->Gop, Ui->Width, Ui->Height, (UINT32)Config->EntryCount,
-+                       UtilMask, Decision.use_prev_slot != 0, PICKER_LANG_ZH)) {
++                       UtilMask, Decision.use_prev_slot != 0,
++                       Decision.macos_attempts, Decision.last_phase, PICKER_LANG_ZH)) {
 +    // 仅主菜单使用卡片布局，工具子菜单仍有自己的条目和页脚。
 +    Ui->PadMenu = Config;
 +  }
@@ -139,7 +139,11 @@ index c54a57a..f7821af 100755
 +    Config->FallbackTimeout = MAX_UINTN;
 +  }
 +  Notice = picker_notice_text (PICKER_LANG_EN, Decision.notice_id);
-+  if (Notice != NULL) {
++  if (Decision.macos_attempts != 0) {
++    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"macOS x%u  Last stage %a  %a",
++                   Decision.macos_attempts, picker_boot_phase (PICKER_LANG_EN, Decision.last_phase),
++                   picker_boot_action (PICKER_LANG_EN, Decision.notice_id, Decision.last_phase));
++  } else if (Notice != NULL) {
 +    UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"%a", Notice);
 +  }
 +  return EFI_SUCCESS;
@@ -148,7 +152,7 @@ index c54a57a..f7821af 100755
  EFI_STATUS
  EFIAPI
  UniXNURun (
-@@ -61,12 +126,21 @@ UniXNURun (
+@@ -61,12 +131,21 @@ UniXNURun (
    BOOLEAN          Countdown;
    UNIXNU_ENTRY         *Entry;
    UNIXNU_ENTRY         BootCopy;
@@ -170,7 +174,7 @@ index c54a57a..f7821af 100755
    UniXNULog (
      "UniXNU %a starting as %a, firmware %s rev 0x%x",
      UNIXNU_VERSION_STRING,
-@@ -106,7 +180,14 @@ UniXNURun (
+@@ -106,7 +185,14 @@ UniXNURun (
    UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
    UniXNUInjectAcpi (&Config, &Stats);
  
@@ -185,47 +189,47 @@ index c54a57a..f7821af 100755
  
    UnicodeSPrint (
      Ui.Info,
-@@ -118,8 +199,18 @@ UniXNURun (
+@@ -118,8 +204,18 @@ UniXNURun (
      (UINT32)Stats.AcpiInstalled
      );
  
-+  // 菜单及确认对话框可无限等待。启动系统前停止定时器。
++  // Also cover long menu redraws. Input waits have a separate bounded feed.
 +  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PadMenuTick, NULL, &PadTimer);
 +  if (EFI_ERROR (Status)) {
-+    return Status;
++    PadTimer = NULL;
 +  }
    Countdown = TRUE;
    for ( ; ;) {
-+    Status = gBS->SetTimer (PadTimer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (500));
-+    if (EFI_ERROR (Status)) {
++    if (PadTimer != NULL &&
++        EFI_ERROR (gBS->SetTimer (PadTimer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (500)))) {
 +      gBS->CloseEvent (PadTimer);
-+      return Status;
++      PadTimer = NULL;
 +    }
      Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
      Entry  = &Config.Entries[Index];
      BootCopy = *Entry;
-@@ -154,10 +245,16 @@ UniXNURun (
+@@ -154,10 +250,17 @@ UniXNURun (
        continue;
      }
  
-+    gBS->SetTimer (PadTimer, TimerCancel, 0);
++    if (PadTimer != NULL) { gBS->SetTimer (PadTimer, TimerCancel, 0); }
 +    PadBootBridgeWatchdogKick ();
      Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
      if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
-+      gBS->CloseEvent (PadTimer);
++      if (PadTimer != NULL) { gBS->CloseEvent (PadTimer); }
        return EFI_SUCCESS;
      }
 +    Config.FallbackTimeout = MAX_UINTN;
 +    Ui.PadNotice = pad_id_equal (Entry->Id, "fastboot") ?
-+                   PICKER_NOTICE_FASTBOOT_FAILED : PICKER_NOTICE_PAUSED_GENERIC;
++                   PICKER_NOTICE_FASTBOOT_FAILED : Entry->Type == UniXNUEntryXnu ?
++                   PICKER_NOTICE_HANDOFF_FAILED : PICKER_NOTICE_PAUSED_GENERIC;
  
      //
      // The payload returned or failed: back to the menu, without the
 diff --git UniXNUPkg/Library/UniXNULib/Menu.c UniXNUPkg/Library/UniXNULib/Menu.c
-index e3e4619..7c4ec80 100755
 --- a/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -12,6 +12,8 @@
+@@ -12,9 +12,24 @@
  **/
  
  #include "Internal.h"
@@ -234,7 +238,23 @@ index e3e4619..7c4ec80 100755
  
  #define TICK_MS             100
  #define DEFAULT_ROTATE_SEC  2
-@@ -68,6 +70,13 @@ DrawCountdown (
++
++// The main menu, tools and confirmation prompts service the watchdog even
++// if the background timer could not be allocated. Events[0] is a 100 ms
++// periodic timer. A zero count requests a bounded hardware-key poll.
++STATIC EFI_STATUS
++PadMenuWait (UINTN Count, EFI_EVENT *Events, UINTN *Signaled)
++{
++  PadBootBridgeWatchdogKick ();
++  if (Count == 0) {
++    return gBS->Stall (TICK_MS * 1000);
++  }
++  return gBS->WaitForEvent (Count, Events, Signaled);
++}
+
+ #ifndef SCAN_SUSPEND
+ #define SCAN_SUSPEND  0x0102
+@@ -68,6 +83,13 @@ DrawCountdown (
  {
    CHAR16  Line[128];
  
@@ -248,7 +268,7 @@ index e3e4619..7c4ec80 100755
    if (RemainingMs >= 0) {
      UnicodeSPrint (
        Line,
-@@ -92,7 +101,13 @@ UniXNUMenuRun (
+@@ -92,7 +114,14 @@ UniXNUMenuRun (
  {
    EFI_STATUS     Status;
    EFI_EVENT      Timer;
@@ -260,10 +280,11 @@ index e3e4619..7c4ec80 100755
 +  BOOLEAN        HwKeys;
 +  BOOLEAN        Cards;
 +  BOOLEAN        Activate;
++  BOOLEAN        KeyReady;
    UINTN          EventCount;
    UINTN          Signaled;
    EFI_INPUT_KEY  Key;
-@@ -107,9 +122,17 @@ UniXNUMenuRun (
+@@ -107,9 +136,17 @@ UniXNUMenuRun (
    INTN           LastShownSecond;
    UINTN          Count;
  
@@ -283,7 +304,7 @@ index e3e4619..7c4ec80 100755
  
    if (!Countdown) {
      RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
-@@ -129,14 +152,18 @@ UniXNUMenuRun (
+@@ -129,14 +166,18 @@ UniXNUMenuRun (
      UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
    }
  
@@ -310,30 +331,64 @@ index e3e4619..7c4ec80 100755
    }
  
    UniXNULog (
-@@ -167,6 +194,11 @@ UniXNUMenuRun (
-     Events[EventCount++] = gST->ConIn->WaitForKey;
-   }
+@@ -157,12 +198,18 @@ UniXNUMenuRun (
+   Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
+   if (EFI_ERROR (Status)) {
+-    return Config->DefaultIndex;
+-  }
+-
+-  gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
++    Timer = NULL;
++  } else if (EFI_ERROR (gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS)))) {
++    gBS->CloseEvent (Timer);
++    Timer = NULL;
++  }
  
+   EventCount = 0;
+   Events[EventCount++] = Timer;
+-  if (gST->ConIn != NULL) {
++  if (gST->ConIn != NULL && gST->ConIn->WaitForKey != NULL) {
+     Events[EventCount++] = gST->ConIn->WaitForKey;
++  }
++
 +  if (Touch != NULL) {
 +    TouchEvent = EventCount;
 +    Events[EventCount++] = Touch->WaitForInput;
-+  }
-+
-   UserActive      = FALSE;
-   RotateAccum     = 0;
-   LastShownSecond = -2;
-@@ -183,8 +215,9 @@ UniXNUMenuRun (
-       break;
+   }
+@@ -178,13 +225,26 @@ UniXNUMenuRun (
+       LastShownSecond = Second;
      }
  
+-    Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
+-    if (EFI_ERROR (Status)) {
+-      break;
+-    }
+-
++    KeyReady = FALSE;
++    if (Timer != NULL && EFI_ERROR (PadMenuWait (EventCount, Events, &Signaled))) {
++      gBS->SetTimer (Timer, TimerCancel, 0);
++      gBS->CloseEvent (Timer);
++      Timer = NULL;
++    }
++    if (Timer == NULL) {
++      // Timer allocation or an input event failed. Poll without ever turning
++      // a paused boot into a selection or indexing the language card.
++      PadMenuWait (0, NULL, NULL);
++      Signaled = 0;
++      KeyReady = gST->ConIn != NULL && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key));
++      if (!KeyReady && Touch != NULL && !EFI_ERROR (gBS->CheckEvent (Touch->WaitForInput))) {
++        Signaled = TouchEvent;
++      }
++    }
++
 +    Activate = FALSE;
      Previous = Selected;
 -    if (Signaled == 0) {
-+    if (Signaled == 0 && !(HwKeys && PadBootBridgePollKey (&Key))) {
++    if (Signaled == 0 && !KeyReady && !(HwKeys && PadBootBridgePollKey (&Key))) {
        if (RemainingMs > 0) {
          RemainingMs -= TICK_MS;
          if (RemainingMs <= 0) {
-@@ -201,8 +234,37 @@ UniXNUMenuRun (
+@@ -201,8 +261,37 @@ UniXNUMenuRun (
            Selected    = (Selected + 1) % Count;
          }
        }
@@ -372,7 +427,7 @@ index e3e4619..7c4ec80 100755
          continue;
        }
  
-@@ -217,23 +279,36 @@ UniXNUMenuRun (
+@@ -217,23 +306,36 @@ UniXNUMenuRun (
        }
  
        if ((Key.ScanCode == SCAN_UP) || (Key.UnicodeChar == L'k')) {
@@ -414,15 +469,69 @@ index e3e4619..7c4ec80 100755
      }
  
      if (Selected != Previous) {
-@@ -244,7 +319,7 @@ UniXNUMenuRun (
+@@ -242,9 +344,11 @@ UniXNUMenuRun (
+     }
+   }
  
-   gBS->SetTimer (Timer, TimerCancel, 0);
-   gBS->CloseEvent (Timer);
+-  gBS->SetTimer (Timer, TimerCancel, 0);
+-  gBS->CloseEvent (Timer);
 -  return Selected;
++  if (Timer != NULL) {
++    gBS->SetTimer (Timer, TimerCancel, 0);
++    gBS->CloseEvent (Timer);
++  }
 +  return Selected < Config->EntryCount ? Selected : Config->DefaultIndex;
  }
  
  //
+@@ -415,8 +519,10 @@ UniXNUMenuConfirm (
+   UINTN          Items;
+   CHAR16         Line[160];
++  BOOLEAN        HwKeys = PadBootBridgeKeysInit ();
++  UINTN          IdleMs = 0;
+
+   *Choice = 0;
+-  if ((gST->ConIn == NULL) || (CountInputDevices () == 0)) {
++  if (!HwKeys && CountInputDevices () == 0) {
+     UniXNULog ("menu: confirmation needs an input device, cancelled");
+     return FALSE;
+   }
+@@ -433,6 +539,9 @@ UniXNUMenuConfirm (
+   //
+   // The press that chose the entry, and anything typed since, must not answer the question.
+   //
+-  gBS->Stall (500000);
+-  while (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
++  for (Index = 0; Index < 500 / TICK_MS; ++Index) {
++    if (EFI_ERROR (PadMenuWait (0, NULL, NULL))) { return FALSE; }
++  }
++  for (Index = 0; gST->ConIn != NULL && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key)); ++Index) {
++    if (Index >= 32) { return FALSE; }
+   }
+@@ -445,12 +554,17 @@ UniXNUMenuConfirm (
+       UniXNUUiDrawStatus (Ui, 1, L"");
+     }
+
+-    if (EFI_ERROR (gBS->WaitForEvent (1, &gST->ConIn->WaitForKey, &Index))) {
+-      return FALSE;
+-    }
+-
+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-      continue;
++    for ( ; ; ) {
++      if (IdleMs >= 60000 || EFI_ERROR (PadMenuWait (0, NULL, NULL))) {
++        UniXNULog ("menu: confirmation expired, cancelled");
++        return FALSE;
++      }
++      IdleMs += TICK_MS;
++      if ((HwKeys && PadBootBridgePollKey (&Key)) ||
++          (gST->ConIn != NULL && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key)))) {
++        IdleMs = 0;
++        break;
++      }
+     }
+
+     if (Items > 0) {
 diff --git UniXNUPkg/Library/UniXNULib/Ui.c UniXNUPkg/Library/UniXNULib/Ui.c
 index 30cbb96..861bb6b 100644
 --- a/UniXNUPkg/Library/UniXNULib/Ui.c

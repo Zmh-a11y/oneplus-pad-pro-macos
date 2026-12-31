@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATCHES = ROOT / "patches/xnu"
 APP = "opd2404-macos27-app-compat.patch"
 SYSCALLS = "opd2404-darwin26-syscalls.patch"
+AIO = "opd2404-darwin26-aio-vectors.patch"
 VOLFS = "opd2404-volfs-union.patch"
 VM = "opd2404-vm-random-alignment.patch"
 EDGE_PIPE = "upstream-darwin26-pipe2-retval.patch"
@@ -40,7 +41,8 @@ class Darwin26PatchTests(unittest.TestCase):
     def test_series_and_hunks(self):
         main, edge = series("series"), series("edge-series")
         self.assertEqual(len(main + edge), len(set(main + edge)))
-        for name in (SYSCALLS, VOLFS, VM):
+        self.assertLess(main.index(SYSCALLS), main.index(AIO))
+        for name in (SYSCALLS, AIO, VOLFS, VM):
             self.assertLess(main.index(APP), main.index(name))
         self.assertIn("opd2404-builtin-boot-args.patch", edge)
         self.assertIn("opd2404-strip-dev-ubsan.patch", edge)
@@ -54,6 +56,18 @@ class Darwin26PatchTests(unittest.TestCase):
         self.assertIn("return pipe_common(p, uap->flags, retval);", body)
         self.assertNotIn("copyout(", body)
         self.assertNotIn("uap->fildes", body)
+
+    def test_vector_aio_uses_the_existing_queue_and_owns_the_vector(self):
+        src = postimage(AIO)
+        for name, op in (("aio_readv", "AIO_READ"), ("aio_writev", "AIO_WRITE")):
+            body = function(src, name)
+            self.assertIn(f"aio_queue_async_request(p, uap->aiocbp, {op} | AIO_VECTOR)", body)
+            self.assertNotIn("ENOTSUP", body)
+        self.assertIn("aio_prepare_vector(procp, entryp)", src)
+        self.assertIn("copyin_user_iovec_array(", src)
+        self.assertIn("aio_release_vector(entryp);\n\n\t/* remove our reference", src)
+        self.assertIn("entryp->flags |= AIO_READ | AIO_VECTOR;", src)
+        self.assertIn("entryp->flags |= AIO_WRITE | AIO_VECTOR;", src)
 
     def test_fcntl_has_one_clofork_implementation(self):
         stack = "\n".join(postimage(name) for name in series("series") + series("edge-series"))
@@ -124,14 +138,20 @@ class Darwin26SourceTests(unittest.TestCase):
         self.assertRegex(conf, r'#if NULLFS\s+\{\s+\.vfc_vfsops = &nullfs_vfsops,\s+\.vfc_name = "nullfs",')
         self.assertIn("goto unionget;", function(self.source("bsd/vfs/vfs_lookup.c"), "vfs_getrealpath_with_vp"))
 
-    def test_darwin26_table_and_fallbacks(self):
+    def test_darwin26_table_and_vector_io(self):
         table = self.source("bsd/kern/syscalls.master")
         for num, name in {148: "pipe2", 149: "sys_dup3", 214: "fchflagsat", 215: "getumask",
                           246: "aio_readv", 247: "aio_writev", 249: "fsctlat", 352: "guarded_ftruncate_np"}.items():
             self.assertEqual(re.findall(rf"(?m)^{num}\s+\w+\s+ALL\s+\{{ int (\w+)\(", table), [name])
         aio = self.source("bsd/kern/kern_aio.c")
-        for name in ("aio_readv", "aio_writev"):
-            self.assertRegex(function(aio, name), r"\*retval = -1;\s+return ENOTSUP;")
+        for op in ("read", "write"):
+            self.assertIn(f"AIO_{op.upper()} | AIO_VECTOR", function(aio, f"aio_{op}v"))
+            worker = function(aio, f"do_aio_{op}")
+            self.assertIn("aio_run_vector(entryp, fp,", worker)
+            self.assertIn(f"fp_{op}v(", function(aio, "aio_run_vector"))
+            self.assertIn(f"dofile{op}(", worker)
+        self.assertIn("aio_release_vector(entryp);", function(aio, "aio_free_request"))
+        self.assertIn("fp_isguarded(fp, GUARD_WRITE)", function(aio, "aio_validate"))
         desc = self.source("bsd/kern/kern_descrip.c")
         dup = function(desc, "sys_dup3")
         self.assertIn("~(O_CLOEXEC | O_CLOFORK)", dup)

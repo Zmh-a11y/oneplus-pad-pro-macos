@@ -11,7 +11,7 @@ BOOLEAN EFIAPI PadBootBridgeKeysInit (VOID);
 BOOLEAN EFIAPI PadBootBridgePollKey (OUT EFI_INPUT_KEY *Key);
 BOOLEAN EFIAPI PadBootBridgeConsumeHandoff (OUT struct stage0_record *Record);
 EFI_STATUS EFIAPI PadBootBridgeReadGuard (OUT struct boot_guard *Guard);
-EFI_STATUS EFIAPI PadBootBridgeRecordDarwinAttempt (IN BOOLEAN UsedPrev);
+EFI_STATUS EFIAPI PadBootBridgeRecordDarwinAttempt (IN BOOLEAN UsedPrev, OUT UINT32 *Sequence);
 EFI_STATUS EFIAPI PadBootBridgeRecordLinuxAttempt (VOID);
 EFI_STATUS EFIAPI PadBootBridgeClearLauncher (VOID);
 BOOLEAN EFIAPI PadBootBridgeHasPrevSlot (IN EFI_HANDLE Volume);

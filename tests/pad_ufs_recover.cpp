@@ -23,7 +23,7 @@
 // ---- the kernel -------------------------------------------------------------------------------------------------------------
 using IOReturn = int; using IOByteCount = uint64_t; using wait_result_t = int; using event_t = void *; using thread_t = void *; using addr64_t = uint64_t; using boolean_t = int;
 enum : int { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnBadArgument = 2, kIOReturnNotReady = 3, kIOReturnBusy = 4, kIOReturnIOError = 5, kIOReturnTimeout = 6, kIOReturnAborted = 7, KERN_SUCCESS = 0 };
-enum { THREAD_UNINT, THREAD_AWAKENED, THREAD_CONTINUE_NULL, kMicrosecondScale = 1000, kMillisecondScale = 1000000, NSEC_PER_USEC = 1000 };
+enum { THREAD_UNINT, THREAD_AWAKENED, THREAD_CONTINUE_NULL, THREAD_WAITING, kMicrosecondScale = 1000, kMillisecondScale = 1000000, NSEC_PER_USEC = 1000 };
 static uint64_t mach_absolute_time () { return static_cast<uint64_t> (std::chrono::duration_cast<std::chrono::nanoseconds> (std::chrono::steady_clock::now ().time_since_epoch ()).count ()); }
 static void clock_interval_to_deadline (uint32_t n, uint32_t scale, uint64_t *out) { *out = mach_absolute_time () + uint64_t (n) * scale; }
 static void absolutetime_to_nanoseconds (uint64_t t, uint64_t *ns) { *ns = t; }
@@ -34,8 +34,24 @@ static thread_local int tSelf;
 static thread_t current_thread () { return &tSelf; }
 static std::mutex gEventLock; static std::condition_variable gEventCv; static std::map<event_t, uint64_t> gEvents;
 static thread_local event_t tEvent; static thread_local uint64_t tSeen, tUntil;
-static void assert_wait_timeout (event_t e, int, uint32_t n, uint32_t scale) { std::lock_guard<std::mutex> l (gEventLock); tEvent = e; tSeen = gEvents[e]; tUntil = mach_absolute_time () + uint64_t (n) * scale; }
-static void thread_block (int) { std::unique_lock<std::mutex> l (gEventLock); while (gEvents[tEvent] == tSeen) { const uint64_t now = mach_absolute_time (); if (now >= tUntil) break; gEventCv.wait_for (l, std::chrono::nanoseconds (tUntil - now)); } }
+static int assert_wait_deadline (event_t e, int, uint64_t until) {
+  std::lock_guard<std::mutex> l (gEventLock);
+  tEvent = e; tSeen = gEvents[e]; tUntil = until;
+  return THREAD_WAITING;
+}
+static int assert_wait (event_t e, int mode) { return assert_wait_deadline (e, mode, 0); }
+static void assert_wait_timeout (event_t e, int mode, uint32_t n, uint32_t scale) {
+  assert_wait_deadline (e, mode, mach_absolute_time () + uint64_t (n) * scale);
+}
+static void thread_block (int) {
+  std::unique_lock<std::mutex> l (gEventLock);
+  while (gEvents[tEvent] == tSeen) {
+    if (!tUntil) { gEventCv.wait (l); continue; }
+    const uint64_t now = mach_absolute_time ();
+    if (now >= tUntil) break;
+    gEventCv.wait_for (l, std::chrono::nanoseconds (tUntil - now));
+  }
+}
 static void clear_wait (thread_t, int) {}
 static void thread_wakeup (event_t e) { { std::lock_guard<std::mutex> l (gEventLock); ++gEvents[e]; } gEventCv.notify_all (); }
 static int kernel_thread_start (void (*f) (void *, wait_result_t), void *a, thread_t *t) { *t = nullptr; std::thread (f, a, 0).detach (); return KERN_SUCCESS; }

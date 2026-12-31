@@ -101,6 +101,7 @@
                 }
                 display->padArmVblank();
                 if (on) {
+                    if (wasBlanked) display->padResumePenRefresh();
                     if (display->vsyncTimer && display->vsyncWanted()) {
                         display->vsyncNext = mach_absolute_time() + display->vsyncInterval;
                         display->vsyncTimer->wakeAtTime(display->vsyncNext);

@@ -102,6 +102,7 @@ struct PadChargerState {
     uint32_t voocPhase, voocFault, voocCode, voocModel, voocRetries;
     bool voocIdentified;
     uint32_t otgRequested, otgConfirmed, otgFault;
+    uint32_t voocSessionFrames; // Valid responses in this probe, not the lifetime count.
 };
 extern "C" bool opd2404_battery_update(const PadBatteryReading *);
 extern "C" bool opd2404_charger_state(PadChargerState *);

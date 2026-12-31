@@ -121,11 +121,12 @@ def macos_action(state: BootGuard, *, has_previous: bool) -> str:
 
 def confirmed_trial(data: bytes, before: BootGuard) -> bool:
     """必须观察到本次 macOS 启动记录以及紧随其后的清零记录。"""
-    latest = load(data)
-    if latest.slot < 0 or any(getattr(latest, key) for key in COUNTERS):
+    if before.slot not in (0, 1):
         return False
-    offset = next_slot(latest) * SLOT_BYTES
-    prior = decode(data[offset:offset + RECORD_BYTES])
-    return bool(prior and prior.macos and prior.boot_bin
-                and latest.sequence == ((prior.sequence + 1) & 0xffffffff)
-                and 0 < ((prior.sequence - before.sequence) & 0xffffffff) < 0x80000000)
+    # A later reboot or EFI/PREV success must not authorize flashing the
+    # image that failed its own trial. Compare both CRC-protected slots.
+    attempt = note(before, "macos")
+    if attempt == before or load(data) != clear(attempt):
+        return False
+    offset = attempt.slot * SLOT_BYTES
+    return decode(data[offset:offset + RECORD_BYTES], attempt.slot) == attempt

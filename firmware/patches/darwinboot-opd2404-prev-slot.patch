@@ -31,7 +31,17 @@
  {
    EFI_STATUS                      Status;
    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
-@@ -1494,6 +1506,20 @@
+@@ -1284,6 +1296,9 @@
+   Args->MemorySizeActual = WindowSize;
+   Args->TopOfKernelData = Address + Used;
+   CopyMem (Args->Video, Video, sizeof (Video));
++#ifdef PAD_BOOT_BRIDGE
++  Args->Video[5] = pad_boot_video_depth (Video[3], Video[4], Video[5]);
++#endif
+   Args->DeviceTree = Args->VirtualBase + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+@@ -1506,6 +1521,30 @@
  #elif PAD_PROBE_UFS_FAT
    PublishPadHandoff ();
  #endif
@@ -39,20 +49,30 @@
 +  // 分区 I/O 可能改变内存映射。在最后取映射前只计一次，失败计数无法落盘时中止引导并停留在 UEFI 菜单。
 +  *ReachedHandoff = TRUE;
 +  PadBootBridgeWatchdogKick ();
-+  Status = PadBootBridgeRecordDarwinAttempt (UsedPrev);
++  UINT32 GuardSequence;
++  Status = PadBootBridgeRecordDarwinAttempt (UsedPrev, &GuardSequence);
 +  if (EFI_ERROR (Status)) {
 +    DEBUG ((DEBUG_WARN, "macos_nvram: failed to persist attempt (%r), aborting handoff\n", Status));
 +    goto Fail;
 +  }
 +  if (AsciiStrLen (Args->CommandLine) + sizeof (" pad-attempt=1") <= sizeof (Args->CommandLine)) {
 +    // Mark only this handoff. An old NVRAM record alone cannot authorize first join.
++    CHAR8 Tag[sizeof (" pad-guard-seq=4294967295")];
++    UINTN Used;
++    UINTN Length;
 +    CopyMem (Args->CommandLine + AsciiStrLen (Args->CommandLine), " pad-attempt=1", sizeof (" pad-attempt=1"));
++    // Preserve the original boot arguments and first-join marker on tight command lines.
++    Used = AsciiStrLen (Args->CommandLine);
++    Length = AsciiSPrint (Tag, sizeof (Tag), " pad-guard-seq=%u", GuardSequence);
++    if (Length != 0 && Used + Length < sizeof (Args->CommandLine)) {
++      CopyMem (Args->CommandLine + Used, Tag, Length + 1);
++    }
 +  }
 +#endif
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -1566,6 +1592,42 @@
+@@ -1589,6 +1628,42 @@
    return Status;
  }
  

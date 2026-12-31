@@ -1,0 +1,317 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -49186,7 +49186,8 @@
+ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
+                                          const std::vector<uint8_t> &request,
+                                          NSString **outWarnings,
+-                                         NSString **outFailure) {
++                                         NSString **outFailure,
++                                         bool *unavailable = nullptr) {
+     static void *(*sCreateFn)(const char *) = nullptr;
+     static void (*sBuild)(void *, void *, uint32_t, const void *, size_t, NMV2CodeGenReply) = nullptr;
+     static std::atomic<void *> sServices[kNMV2MaxCompilerWorkers];
+@@ -49251,7 +49252,9 @@
+         nm_v2_diag_logf("MTLCompiler init path=%s service0=%p build=%p workers=%u",
+                         path.c_str(), svc0, (void *)sBuild, nm_v2_compiler_worker_count());
+     });
+-    if (!sServices[0].load(std::memory_order_acquire) || !sBuild) {
++    const bool missing = !sServices[0].load(std::memory_order_acquire) || !sBuild;
++    if (unavailable) *unavailable = missing;
++    if (missing) {
+         if (outFailure) *outFailure = @"MTLCompiler.framework codegen service unavailable";
+         return nil;
+     }
+@@ -49259,6 +49262,7 @@
+     __block NSString *warned = nil;
+     __block NSString *message = nil;
+     __block bool called = false;
++    __block bool missingSlot = false;
+     nm_v2_on_large_stack(^(uint32_t slotIdx) {
+         const uint32_t safeSlot = (slotIdx < kNMV2MaxCompilerWorkers) ? slotIdx : 0u;
+         void *slotService = sServices[safeSlot].load(std::memory_order_acquire);
+@@ -49274,6 +49278,7 @@
+             }
+         }
+         if (!slotService) {
++            missingSlot = true;
+             message = @"MTLCompiler slot codegen service unavailable";
+             return;
+         }
+@@ -49300,6 +49305,7 @@
+                                       length:length - header - warning];
+         });
+     });
++    if (unavailable) *unavailable = missingSlot;
+     if (!called && !message) message = @"MTLCompiler did not answer";
+     if (outWarnings) *outWarnings = warned;
+     if (outFailure) *outFailure = message;
+@@ -49728,6 +49734,7 @@
+         // If Clang's module cache dir exists but has not yet built its initial metal_stdlib PCM
+         // (e.g. first compile after reboot), serialize ONLY the first request-13 compile so
+         // parallel workers do not collide on LLVM LockFileManager polling for monolithic_metal.pcm.
++        bool serviceUnavailable = false;
+         static std::atomic<bool> sPcmReady{false};
+         static std::mutex sPcmInitLock;
+         NSData *metallib = nil;
+@@ -49735,25 +49742,25 @@
+             NSString *modDir = nm_v2_msl_modules_cache_dir();
+             if (modDir.length == 0) {
+                 sPcmReady.store(true, std::memory_order_release);
+-                metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
++                metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure, &serviceUnavailable);
+             } else {
+                 NSString *tsPath = [modDir stringByAppendingPathComponent:@"modules.timestamp"];
+                 if (access(tsPath.fileSystemRepresentation, R_OK) == 0) {
+                     sPcmReady.store(true, std::memory_order_release);
+-                    metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
++                    metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure, &serviceUnavailable);
+                 } else {
+                     std::unique_lock<std::mutex> pcmGuard(sPcmInitLock);
+                     if (sPcmReady.load(std::memory_order_acquire)) {
+                         pcmGuard.unlock();
+-                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
++                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure, &serviceUnavailable);
+                     } else {
+-                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
++                        metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure, &serviceUnavailable);
+                         sPcmReady.store(true, std::memory_order_release);
+                     }
+                 }
+             }
+         } else {
+-            metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure);
++            metallib = nm_v2_mtlcompiler_codegen(13u, req, &warnings, &failure, &serviceUnavailable);
+         }
+         if (metallib && metallib.length >= 4u) {
+             id<MTLLibrary> lib = [self _newLibraryFromMetallibNSData:metallib error:error];
+@@ -49823,8 +49830,6 @@
+             }
+             return nil;
+         }
+-        const BOOL serviceUnavailable =
+-            (failure && [failure containsString:@"codegen service unavailable"]);
+         if (!serviceUnavailable) {
+             nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
+                             failure.UTF8String ?: "unknown");
+@@ -50193,6 +50198,59 @@
+ #endif
+ 
+ #if NM_V2_HAS_AIR_COMPILER
++- (id)_nmV2AppleLibraryForFunction:(NMV2Function *)cf
++                    localAppleLibs:(NSMutableDictionary<NSValue *, id> *)localAppleLibs
++                             error:(NSError **)error {
++    id appleLib = nil;
++    NMV2Library *parentLib = cf->_parentLibrary;
++    if (parentLib) {
++        NMV2_LOCK_RAW(parentLib->_appleLibLock) {
++            appleLib = parentLib->_appleLibrary;
++        }
++    }
++    NSValue *mtlbKey = [NSValue valueWithPointer:(__bridge const void *)cf->_metallibData];
++    if (!appleLib && localAppleLibs) {
++        appleLib = localAppleLibs[mtlbKey];
++    }
++    if (!appleLib) {
++        Class superCls = nm_v2_device_superclass();
++        SEL selNewData = @selector(newLibraryWithData:error:);
++        if (superCls && class_respondsToSelector(superCls, selNewData)) {
++            NSData *retainedMtlb = cf->_metallibData;
++            dispatch_data_t dd = dispatch_data_create(
++                retainedMtlb.bytes, retainedMtlb.length,
++                dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
++                ^{ (void)retainedMtlb; });
++            NSError *libErr = nil;
++            struct objc_super sup = { self, superCls };
++            appleLib = CFBridgingRelease(
++                ((void *(*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
++                    &sup, selNewData, dd, &libErr));
++            if (!appleLib || [appleLib isKindOfClass:[NMV2Library class]]) {
++                if (error) *error = libErr;
++                appleLib = nil;
++                nm_v2_diag_logf("MTLCompiler: [super newLibraryWithData:] failed fn=%s err=%s",
++                                cf->_name.UTF8String ?: "",
++                                libErr ? (libErr.localizedDescription.UTF8String ?: "unknown") : "nil");
++            } else {
++                if (parentLib) {
++                    NMV2_LOCK_RAW(parentLib->_appleLibLock) {
++                        if (!parentLib->_appleLibrary) {
++                            parentLib->_appleLibrary = appleLib;
++                        } else {
++                            appleLib = parentLib->_appleLibrary;
++                        }
++                    }
++                }
++                if (localAppleLibs) {
++                    localAppleLibs[mtlbKey] = appleLib;
++                }
++            }
++        }
++    }
++    return [appleLib isKindOfClass:[NMV2Library class]] ? nil : appleLib;
++}
++
+ - (NSData *)_nmV2BitcodeForStitchedFunction:(NMV2Function *)cf
+                              localAppleLibs:(NSMutableDictionary<NSValue *, id> *)localAppleLibs
+                                       error:(NSError **)error {
+@@ -50218,51 +50276,7 @@
+     const BOOL hasDeclaredFC = (cf->_functionConstantsDictionary.count > 0 ||
+                                 cf->_declaredFunctionConstantIndices.count > 0);
+     if (hasConstVals || hasRenamed || hasDeclaredFC) {
+-        id appleLib = nil;
+-        NMV2Library *parentLib = cf->_parentLibrary;
+-        if (parentLib) {
+-            NMV2_LOCK_RAW(parentLib->_appleLibLock) {
+-                appleLib = parentLib->_appleLibrary;
+-            }
+-        }
+-        NSValue *mtlbKey = [NSValue valueWithPointer:(__bridge const void *)cf->_metallibData];
+-        if (!appleLib && localAppleLibs) {
+-            appleLib = localAppleLibs[mtlbKey];
+-        }
+-        if (!appleLib) {
+-            Class superCls = nm_v2_device_superclass();
+-            SEL selNewData = @selector(newLibraryWithData:error:);
+-            if (superCls && class_respondsToSelector(superCls, selNewData)) {
+-                NSData *retainedMtlb = cf->_metallibData;
+-                dispatch_data_t dd = dispatch_data_create(
+-                    retainedMtlb.bytes, retainedMtlb.length,
+-                    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+-                    ^{ (void)retainedMtlb; });
+-                NSError *libErr = nil;
+-                struct objc_super sup = { self, superCls };
+-                appleLib = CFBridgingRelease(
+-                    ((void *(*)(struct objc_super *, SEL, dispatch_data_t, NSError **))objc_msgSendSuper)(
+-                        &sup, selNewData, dd, &libErr));
+-                if (!appleLib) {
+-                    nm_v2_diag_logf("MTLCompiler stitch specialize: [super newLibraryWithData:] failed fn=%s err=%s",
+-                                    cf->_name.UTF8String ?: "",
+-                                    libErr ? (libErr.localizedDescription.UTF8String ?: "unknown") : "nil");
+-                } else {
+-                    if (parentLib) {
+-                        NMV2_LOCK_RAW(parentLib->_appleLibLock) {
+-                            if (!parentLib->_appleLibrary) {
+-                                parentLib->_appleLibrary = appleLib;
+-                            } else {
+-                                appleLib = parentLib->_appleLibrary;
+-                            }
+-                        }
+-                    }
+-                    if (localAppleLibs) {
+-                        localAppleLibs[mtlbKey] = appleLib;
+-                    }
+-                }
+-            }
+-        }
++        id appleLib = [self _nmV2AppleLibraryForFunction:cf localAppleLibs:localAppleLibs error:nil];
+         if (appleLib) {
+             MTLFunctionDescriptor *fdesc = [MTLFunctionDescriptor functionDescriptor];
+             fdesc.name = cf->_name;
+@@ -50559,6 +50573,75 @@
+     return nil;
+ #endif
+ }
++
++#if NM_V2_HAS_AIR_COMPILER
++// The superclass image-filter linker needs actual Apple functions. Never send
++// NMV2Function to it, even when a function has the right name and bitcode.
++- (id<MTLLibrary>)_nmV2LinkAppleImageFilters:(NSArray<NMV2Function *> *)functions
++                               functionInfo:(const void *)info
++                                      error:(NSError **)error {
++    Class base = nm_v2_device_superclass();
++    SEL link = sel_registerName("newLibraryWithCIFilters:imageFilterFunctionInfo:error:");
++    if (!base || !class_respondsToSelector(base, link)) {
++        link = sel_registerName("newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:");
++        if (!base || !class_respondsToSelector(base, link)) {
++            if (error) *error = nm_make_library_error(MTLLibraryErrorUnsupported, @"Metal image filter service unavailable");
++            return nil;
++        }
++    }
++    NSMutableDictionary<NSValue *, id> *libs = [[NSMutableDictionary alloc] init];
++    NSMutableArray *native = [NSMutableArray arrayWithCapacity:functions.count];
++    for (NMV2Function *fn in functions) {
++        NSError *why = nil;
++        MTLFunctionConstantValues *constants = nil;
++        NSString *name = nil, *specializedName = nil;
++        MTLFunctionOptions options{};
++        id appleFn = nil;
++        NMV2_LOCK(fn) {
++            constants = fn->_constantValuesSnapshot;
++            name = fn->_name;
++            specializedName = fn->_specializedName;
++            options = fn->_options;
++            appleFn = fn->_appleFunction;
++        }
++        const bool specialized = constants || specializedName.length || options;
++        if (specialized) appleFn = nil;
++        if (!appleFn) {
++            id lib = [self _nmV2AppleLibraryForFunction:fn localAppleLibs:libs error:&why];
++            if (specialized && [lib respondsToSelector:@selector(newFunctionWithDescriptor:error:)]) {
++                MTLFunctionDescriptor *desc = [MTLFunctionDescriptor functionDescriptor];
++                desc.name = name;
++                desc.constantValues = constants ?: [[MTLFunctionConstantValues alloc] init];
++                if (specializedName.length) desc.specializedName = specializedName;
++                desc.options = options;
++                appleFn = [lib newFunctionWithDescriptor:desc error:&why];
++            } else if (!specialized && [lib respondsToSelector:@selector(newFunctionWithName:)]) {
++                appleFn = [lib newFunctionWithName:name];
++            }
++        }
++        if (!appleFn || [appleFn isKindOfClass:[NMV2Function class]] ||
++            ![appleFn respondsToSelector:sel_registerName("bitCodeOffset")] ||
++            ![appleFn respondsToSelector:sel_registerName("libraryData")]) {
++            if (error) *error = why ?: nm_make_library_error(MTLLibraryErrorCompileFailure,
++                [NSString stringWithFormat:@"no native Metal filter function for '%@'", name]);
++            return nil;
++        }
++        [native addObject:appleFn];
++    }
++
++    // Keep the two public driver SPIs on the driver path. Only call a verified
++    // superclass implementation, then rewrap the result for our pipeline code.
++    NSError *why = nil;
++    struct objc_super sup = { self, base };
++    id linked = CFBridgingRelease(
++        ((void *(*)(struct objc_super *, SEL, NSArray *, const void *, NSError **))objc_msgSendSuper)(
++            &sup, link, native, info, &why));
++    id<MTLLibrary> result = linked ? [self _nmV2WrapAppleLibrary:linked sourceName:"CoreImage (XPC)" error:&why] : nil;
++    if (!result && error) *error = why ?: nm_make_library_error(MTLLibraryErrorCompileFailure,
++                                                               @"Metal image filter service failed");
++    return result;
++}
++#endif
+ 
+ // Core Image's filter-function linking SPIs (SkyLight, IconRendering and CoreImage call them). _MTLDevice
+ // implements them with its private library builder, which reads Apple _MTLFunction internals
+@@ -50597,7 +50680,7 @@
+         return nil;
+     }
+     for (id item in imageFilterFunctions) {
+-        if (![item isKindOfClass:[NMV2Function class]]) {
++        if (![item isKindOfClass:[NMV2Function class]] || ((NMV2Function *)item)->_device != (id<MTLDevice>)self) {
+             nm_v2_diag_logf("newLibraryWithCIFilters: foreign function class=%s",
+                             item ? class_getName(object_getClass(item)) : "nil");
+             if (error) {
+@@ -50691,7 +50774,21 @@
+     }
+ 
+     NSString *warnings = nil, *failure = nil;
+-    NSData *metallib = nm_v2_mtlcompiler_codegen(5u, request, &warnings, &failure);
++    bool unavailable = false;
++    NSData *metallib = nm_v2_mtlcompiler_codegen(5u, request, &warnings, &failure, &unavailable);
++    // Ordinary diagnostics from a working compiler must still reach the caller.
++    if (unavailable) {
++        static thread_local bool resolving = false;
++        if (resolving) {
++            if (error) *error = nm_make_library_error(MTLLibraryErrorCompileFailure, @"recursive image filter link");
++            return nil;
++        }
++        resolving = true;
++        id<MTLLibrary> lib = [self _nmV2LinkAppleImageFilters:imageFilterFunctions
++                                                functionInfo:functionInfo error:error];
++        resolving = false;
++        return lib;
++    }
+     if (!metallib || metallib.length < 4) {
+         nm_v2_oslog_err("MTLCompiler image filter link (req 5) failed fns=%lu err=%s",
+                         (unsigned long)linked.size(), failure.UTF8String ?: "unknown");

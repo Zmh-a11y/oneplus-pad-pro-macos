@@ -3,7 +3,7 @@
  * 一加平板 Pro（OPD2404 / OPD2403）四向自动旋屏与触控坐标同步守护进程（pad-rotated）。
  * - 读取内核传感器状态（hw.opd2404_sensors_status）中的 ICM4x607 加速度计数据，先经
  *   一阶 IIR 低通滤波与 [0.70g, 1.35g] 模长门限过滤，再由 opd2404_accel_raw_to_panel
- *   逆时针转 90° 对齐 macOS 横屏面板轴，结合 380 ms 滞回防抖与物理有线磁吸键盘保护套
+ *   逆时针转 90° 对齐 macOS 横屏面板轴，结合 240 ms 滞回防抖与物理有线磁吸键盘保护套
  *   状态（PadPogoKeyboard）决策屏幕方向（0° / 90° / 180° / 270°）。
  * - 支持 SkyLight（SLSSetDisplayRotation）与 MonitorPanel（MPDisplay -setOrientation:）
  *   双通道执行旋转，旋转前后自动快照并重绑匹配的 HiDPI 高刷显示模式，并守护所有
@@ -12,6 +12,7 @@
  *   旋转生效后通过分布式通知 org.opd2404.rotated.didChange 通知 PadCompanion 与虚拟键盘。
  */
 #import <Foundation/Foundation.h>
+#import <AppKit/NSWorkspace.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -96,12 +97,15 @@ static bool gRotationInFlight = false;
 static volatile uint32_t gReconfigSeq = 0;
 static PadAccelFreshness gAccelFresh;
 static PadAccelFilter gAccelFilter;
+static dispatch_source_t gPollTimer;
+static void refresh_rotation(void);
 
 static void display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo) {
     (void)display;
     (void)userInfo;
     if (!(flags & kCGDisplayBeginConfigurationFlag)) {
         __atomic_add_fetch(&gReconfigSeq, 1u, __ATOMIC_RELEASE);
+        dispatch_async(dispatch_get_main_queue(), ^{ refresh_rotation(); });
     }
 }
 
@@ -660,18 +664,17 @@ static void release_cover_watch(void) {
     }
 }
 
-static void step_rotation_once(bool forceReadSensor) {
-    if (gRotationInFlight) return;
+static uint64_t step_rotation_once(void) {
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
     if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
         /* 唤醒或切回本会话时，其他会话可能已经改写触控服务；同时重置低通滤波状态。 */
         gLastSyncedTouchDeg = -1;
         opd2404_accel_filter_init(&gAccelFilter);
-        return;
+        return OPD2404_ROTATE_IDLE_MS;
     }
     int shown = read_display_degrees(disp);
-    if (shown < 0) return;
+    if (shown < 0) return gCfg.min_interval_ms;
     bool synced = sync_shown_rotation(shown);
 
     int edge = PAD_EDGE_NONE;
@@ -682,7 +685,6 @@ static void step_rotation_once(bool forceReadSensor) {
             PadAccelReading accel;
             if (opd2404_parse_accel_status(status, &accel) &&
                 opd2404_accel_sample_is_fresh(&gAccelFresh, accel.events, now, OPD2404_ACCEL_STALE_MS)) {
-                (void)forceReadSensor;
                 int32_t fx = 0, fy = 0, fz = 0;
                 if (opd2404_accel_filter_update(&gAccelFilter, accel.x_milli, accel.y_milli, accel.z_milli,
                                                 &fx, &fy, &fz)) {
@@ -693,23 +695,23 @@ static void step_rotation_once(bool forceReadSensor) {
     }
 
     int target = opd2404_rotate_step(&gState, &gCfg, edge, now);
-    if (target < 0) return;
+    if (target < 0) return opd2404_rotate_poll_ms(&gState, &gCfg);
     if (target != 0 && !gAllowUnrotatedTouch && (!gTouchSyncReady || !synced)) {
         opd2404_rotate_notify_failed(&gState, now);
-        return;
+        return gCfg.min_interval_ms;
     }
 
     char errBuf[200];
     if (!apply_display_rotation(disp, target, errBuf, sizeof(errBuf))) {
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
         os_log(gLog, "自动旋屏请求失败（目标 %d°）：%{public}s", target, errBuf);
-        return;
+        return gCfg.min_interval_ms;
     }
 
     int actual = read_display_degrees(disp);
     if (actual < 0) {
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
-        return;
+        return gCfg.min_interval_ms;
     }
     if (!sync_shown_rotation(actual) && !gAllowUnrotatedTouch) {
         if (actual != shown) {
@@ -718,7 +720,7 @@ static void step_rotation_once(bool forceReadSensor) {
             (void)sync_shown_rotation(read_display_degrees(disp));
         }
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
-        return;
+        return gCfg.min_interval_ms;
     }
     if (actual != target) {
         opd2404_rotate_notify_failed(&gState, monotonic_ms());
@@ -727,6 +729,32 @@ static void step_rotation_once(bool forceReadSensor) {
         post_rotation_did_change(actual);
     }
     os_log(gLog, "自动旋屏：目标 %d° -> 实际 %d°", target, actual);
+    return opd2404_rotate_poll_ms(&gState, &gCfg);
+}
+
+/* All policy, display and timer state lives on the main run loop. A rotation
+ * pumps that loop while waiting for WindowServer, so coalesce nested events. */
+static void refresh_rotation(void) {
+    static uint64_t intervalMs;
+    static bool recheck;
+    if (!gPollTimer) return;
+    if (gRotationInFlight) {
+        recheck = true;
+        return;
+    }
+    @autoreleasepool {
+        uint64_t next = step_rotation_once();
+        if (next != intervalMs) {
+            intervalMs = next;
+            uint64_t ns = next * NSEC_PER_MSEC;
+            dispatch_source_set_timer(gPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
+                                      ns, next == OPD2404_ROTATE_IDLE_MS ? ns / 10 : 0);
+        }
+        if (recheck) {
+            recheck = false;
+            dispatch_async(dispatch_get_main_queue(), ^{ refresh_rotation(); });
+        }
+    }
 }
 
 static void cover_interest_cb(void *refCon, io_service_t service, natural_t messageType, void *messageArgument) {
@@ -736,10 +764,10 @@ static void cover_interest_cb(void *refCon, io_service_t service, natural_t mess
     if (messageType == kIOMessageServiceIsTerminated) {
         release_cover_watch();
         opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
-        step_rotation_once(true);
+        refresh_rotation();
     } else if (messageType == kIOMessageServicePropertyChange) {
         opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
-        step_rotation_once(true);
+        refresh_rotation();
     }
 }
 
@@ -757,7 +785,7 @@ static void drain_cover_matched(void *refCon, io_iterator_t iter) {
         }
     }
     opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
-    step_rotation_once(true);
+    refresh_rotation();
 }
 
 static void drain_cover_terminated(void *refCon, io_iterator_t iter) {
@@ -773,7 +801,7 @@ static void drain_cover_terminated(void *refCon, io_iterator_t iter) {
     }
     if (any) {
         opd2404_rotate_set_cover(&gState, scan_any_docked_cover(), &gCfg, monotonic_ms());
-        step_rotation_once(true);
+        refresh_rotation();
     }
 }
 
@@ -961,24 +989,38 @@ int main(int argc, char **argv) {
         (void)notify_register_dispatch(OPD2404_ROTATE_NOTIFY, &prefsToken, dispatch_get_main_queue(), ^(int token) {
             (void)token;
             opd2404_rotate_set_locked_degrees(&gState, read_lock_pref(true), read_locked_degrees_pref());
-            step_rotation_once(true);
+            refresh_rotation();
         });
 
         dispatch_source_t sigTerm = nil, sigInt = nil;
         install_signal_source(SIGTERM, &sigTerm);
         install_signal_source(SIGINT, &sigInt);
 
-        NSTimer *pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
-                                                             repeats:YES
-                                                               block:^(NSTimer * _Nonnull t) {
-            (void)t;
-            step_rotation_once(false);
-        }];
+        gPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (!gPollTimer) return 1;
+        dispatch_source_set_event_handler(gPollTimer, ^{ refresh_rotation(); });
+        dispatch_resume(gPollTimer);
 
-        step_rotation_once(true);
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        NSMutableArray *observers = [NSMutableArray array];
+        for (NSString *name in @[NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+                                 NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceSessionDidBecomeActiveNotification]) {
+            id token = [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                                          usingBlock:^(NSNotification *note) {
+                (void)note;
+                gLastSyncedTouchDeg = -1;
+                opd2404_accel_filter_init(&gAccelFilter);
+                refresh_rotation();
+            }];
+            [observers addObject:token];
+        }
+
+        refresh_rotation();
         CFRunLoopRun();
 
-        [pollTimer invalidate];
+        for (id token in observers) [workspace removeObserver:token];
+        dispatch_source_cancel(gPollTimer);
+        gPollTimer = nil;
         CGDisplayRemoveReconfigurationCallback(display_reconfig_cb, NULL);
         if (sigTerm) dispatch_source_cancel(sigTerm);
         if (sigInt) dispatch_source_cancel(sigInt);

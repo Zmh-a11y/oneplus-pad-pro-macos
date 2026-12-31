@@ -342,6 +342,7 @@ public:
                 putU32("VoocModel", chg.voocModel);
                 putU32("VoocCode", chg.voocCode);
                 putU32("VoocRetries", chg.voocRetries);
+                putU32("VoocSessionFrames", chg.voocSessionFrames);
                 putU32("OTGRequested", chg.otgRequested);
                 putU32("OTGConfirmed", chg.otgConfirmed);
                 putU32("OTGFault", chg.otgFault);
@@ -350,7 +351,7 @@ public:
                 const uint32_t usbMaxMv = (valid & (1u << UsbVoltageMax)) && v[UsbVoltageMax] > 0 ? static_cast<uint32_t>(v[UsbVoltageMax] / 1000) : 0u;
                 const uint32_t usbMaxMa = (valid & (1u << UsbMax)) && v[UsbMax] > 0 ? static_cast<uint32_t>(v[UsbMax] / 1000) : 0u;
                 uint32_t ratedW = online ? chg.adapterRatedWatts : 0u;
-                if (online && ratedW == 0u && usbMaxMv > 0u && usbMaxMa > 0u) {
+                if (online && !pump && ratedW == 0u && usbMaxMv > 0u && usbMaxMa > 0u) {
                     ratedW = static_cast<uint32_t>((uint64_t(usbMaxMv) * usbMaxMa + 500000ULL) / 1000000ULL);
                 }
                 putU32("AdapterRatedWatts", ratedW);

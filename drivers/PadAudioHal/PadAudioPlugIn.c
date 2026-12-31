@@ -106,6 +106,7 @@ static Float64 gHostTicksPerFrame;
 static atomic_uint gDitherRng = 0x12345678u;
 static atomic_int gDpAdvertised = 0;
 static atomic_int gHphAdvertised = 0;
+static atomic_int gMicAdvertised = 0;
 static atomic_uint gDpLastNameSeq = 0;
 static int gWatchStarted = 0;
 
@@ -222,6 +223,15 @@ static int hphAvailable(void) {
     return atomic_load(&gHphAdvertised) != 0;
 }
 
+static int micAvailable(void) {
+    return atomic_load(&gMicAdvertised) != 0;
+}
+
+/* Under gLock. The ADSP may publish a usable speaker without a mic graph. */
+static int micMapped(void) {
+    return gControl && gIn && (gControl->state & ShengAudioInputReady);
+}
+
 static void *dpWatchThread(void *arg) {
     (void)arg;
     for (;;) {
@@ -235,16 +245,25 @@ static void *dpWatchThread(void *arg) {
         const uint32_t seq = gDpCtl ? gDpCtl->dp_name_seq : 0;
         const int prevAvail = atomic_exchange(&gDpAdvertised, nowAvail);
         const int prevHph = atomic_exchange(&gHphAdvertised, nowHph);
+        const int nowMic = micMapped();
+        const int prevMic = atomic_exchange(&gMicAdvertised, nowMic);
         const uint32_t prevSeq = atomic_exchange(&gDpLastNameSeq, seq);
         AudioServerPlugInHostRef host = gHost;
         pthread_mutex_unlock(&gLock);
-        if (host && (nowAvail != prevAvail || nowHph != prevHph)) {
+        if (host && (nowAvail != prevAvail || nowHph != prevHph || nowMic != prevMic)) {
             AudioObjectPropertyAddress changed[2] = {
                 {kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                 {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
             };
             host->PropertiesChanged(host, kPlugIn, 2, changed);
-        } else if (host && nowAvail && seq != prevSeq) {
+            if (nowMic != prevMic) {
+                AudioObjectPropertyAddress related = {
+                    kAudioDevicePropertyRelatedDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+                };
+                host->PropertiesChanged(host, kDevice, 1, &related);
+            }
+        }
+        if (host && nowAvail && seq != prevSeq) {
             AudioObjectPropertyAddress changed[1] = {
                 {kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
             };
@@ -309,6 +328,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     if (!connected) {
         gDpAdvertised = gDpOut && (gControl->state & PadAudioDpAvailable);
         gHphAdvertised = gHphOut && (gControl->state & PadAudioHphAvailable);
+        gMicAdvertised = micMapped();
         gDpLastNameSeq = gDpCtl->dp_name_seq;
     }
     if (!gWatchStarted) {
@@ -532,7 +552,7 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
     UInt32 n = 0;
     if (o == kPlugIn) {
         list[n++] = kDevice;
-        list[n++] = kMicDevice;
+        if (micAvailable()) list[n++] = kMicDevice;
         if (dpAvailable()) list[n++] = kDpDevice;
         if (hphAvailable()) list[n++] = kHphDevice;
     } else if (o == kDevice) {
@@ -606,7 +626,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             CFStringRef uid = (q && qs >= sizeof(CFStringRef)) ? *(const CFStringRef *)q : NULL;
             AudioObjectID id = kAudioObjectUnknown;
             if (uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo) id = kDevice;
-            else if (uid && CFStringCompare(uid, CFSTR(kMicDeviceUID), 0) == kCFCompareEqualTo) id = kMicDevice;
+            else if (uid && micAvailable() && CFStringCompare(uid, CFSTR(kMicDeviceUID), 0) == kCFCompareEqualTo) id = kMicDevice;
             else if (uid && dpAvailable() && CFStringCompare(uid, CFSTR(kDpDeviceUID), 0) == kCFCompareEqualTo) id = kDpDevice;
             else if (uid && hphAvailable() && CFStringCompare(uid, CFSTR(kHphDeviceUID), 0) == kCFCompareEqualTo) id = kHphDevice;
             REPLY(AudioObjectID, id);
@@ -667,8 +687,9 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyRelatedDevices:
             if (o == kDevice || o == kMicDevice) {
                 const AudioObjectID rel[2] = { kDevice, kMicDevice };
+                const UInt32 count = micAvailable() ? 2u : 1u;
                 UInt32 out = 0;
-                for (UInt32 i = 0; i < 2 && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i)
+                for (UInt32 i = 0; i < count && (out + 1) * sizeof(AudioObjectID) <= inDataSize; ++i)
                     ((AudioObjectID *)outData)[out++] = rel[i];
                 *outDataSize = out * (UInt32)sizeof(AudioObjectID);
                 return 0;
@@ -676,14 +697,17 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             REPLY(AudioObjectID, o);
         case kAudioDevicePropertyClockDomain: REPLY(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive:
-            REPLY(UInt32, isDp ? (UInt32)dpAvailable() : isHph ? (UInt32)hphAvailable() : 1u);
+            REPLY(UInt32, isDp ? (UInt32)dpAvailable() : isHph ? (UInt32)hphAvailable() :
+                          isMic ? (UInt32)micAvailable() : 1u);
         case kAudioDevicePropertyDeviceIsRunning:
             REPLY(UInt32, (isMic ? gMicIoUsers : isDp ? gDpIoUsers : isHph ? gHphIoUsers : gIoUsers) > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            if (isMic && !micAvailable()) REPLY(UInt32, 0);
             if (isMic && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+            if (isMic && !micAvailable()) REPLY(UInt32, 0);
             if (isMic && a->mScope == kAudioObjectPropertyScopeOutput) REPLY(UInt32, 0);
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
@@ -937,9 +961,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             attachSpeaker();
         }
     } else if (o == kMicDevice) {
-        if (gMicIoUsers++ == 0) {
+        if (!gControl && !gWatchStarted) (void)connectService();
+        if (!gControl || !gIn) {
+            r = kAudioHardwareNotRunningError;
+        } else if (gMicIoUsers++ == 0) {
             setClock(PadAudioClkMic, mach_absolute_time());
-            if (!gControl && !gWatchStarted) (void)connectService();
             attachMic();
         }
     } else {

@@ -195,16 +195,36 @@ def main():
     parser.add_argument("--checkpoint", choices=("boot-trace", "graphics-console-trace"), default="boot-trace")
     parser.add_argument("--manifest", type=Path, help="Saved payload build manifest for the installed Boot image")
     parser.add_argument("--host", help="Read the bound tablet over its paired Android Wi-Fi connection")
-    parser.add_argument("--nvram-panic", type=Path, help="Parse PADBTPAN/PADBTMSG/PADBTHLT/PADBTLIV records from macos_nvram")
+    nvram = parser.add_mutually_exclusive_group()
+    nvram.add_argument("--nvram-panic", type=Path, help="Parse macos_nvram records and optionally render an offline report")
+    nvram.add_argument("--nvram-device", action="store_true", help="Read 40 KiB from the bound Android tablet and render a report")
     args = parser.parse_args()
 
-    if args.nvram_panic is not None:
-        record = parse_nvram_panic(args.nvram_panic.read_bytes())
+    if args.nvram_panic is not None or args.nvram_device:
+        if args.host or args.manifest:
+            parser.error("NVRAM mode cannot be combined with --host or --manifest")
+        if args.nvram_device and not args.output:
+            parser.error("--nvram-device requires --output")
+        if __package__:
+            from . import pad_boot_report
+        else:
+            import pad_boot_report
+        try:
+            raw = pad_boot_report.read_bound_nvram() if args.nvram_device else args.nvram_panic.read_bytes()
+            record = parse_nvram_panic(raw)
+        except (OSError, RuntimeError, ValueError) as error:
+            parser.error(str(error))
+        if args.output:
+            args.output.mkdir(parents=True, exist_ok=True)
+            report = args.output / "boot-report.html"
+            report.write_text(pad_boot_report.render(raw, record), encoding="utf-8")
+        if args.nvram_device:
+            print(json.dumps({"present": bool(record), "report": str(report)}, ensure_ascii=False))
+            return
         if record is None:
             print(json.dumps({"present": False}, ensure_ascii=False))
             return
         if args.output:
-            args.output.mkdir(parents=True, exist_ok=True)
             if "text" in record:
                 (args.output / "xnu-panic.log").write_text(record["text"], encoding="utf-8", newline="\n")
             if "msgbuf" in record:

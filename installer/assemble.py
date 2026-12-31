@@ -388,27 +388,45 @@ def plan_assembly(prebuilt_dir, apple_cache_dir, work_dir, *, mode="install", se
                         bool(require_device_inputs), reference_utc, reference_utc_anchor)
 
 
+def _write_root_index(stream, index):
+    """A stale SHNGROOT must be invalid on disk before any window changes."""
+    stream.seek(0)
+    if len(index) != SECTOR or stream.write(index) != SECTOR:
+        raise OSError("根窗口索引写入不完整")
+    stream.flush()
+    os.fsync(stream.fileno())
+    stream.seek(0)
+    if stream.read(SECTOR) != index:
+        raise OSError("根窗口索引回读不符")
+
+
 def _stage_windows(plan, target, policy_dir):
     """按 UniXNU userdata.py 的 SHNGROOT 格式，最后提交带摘要的首扇区。"""
     _guard_target(target)
     windows = list(plan.windows)
-    cursor = windows[-1].offset + windows[-1].size
-    cursor = (cursor + MIB - 1) // MIB * MIB
+    if tuple(w.name for w in windows) != root_policy.NAMES:
+        raise ValueError("根窗口不完整或次序错误")
+    cursor = MIB
+    for window in windows:
+        if window.offset != cursor or window.size <= 0:
+            raise ValueError(f"{window.name} 根窗口边界无效")
+        cursor += (window.size + MIB - 1) // MIB * MIB
     for window in plan.windows:
         path = policy_dir / (window.name + ".vroot")
         if path.exists():
             size = path.stat().st_size
+            if not size:
+                raise ValueError(f"{path.name} 根哈希表为空")
             windows.append(RootWindow(path.name, path, cursor, size))
             cursor += (size + MIB - 1) // MIB * MIB
     if len(windows) not in (3, 6) or cursor > CFG["root_gib"] << 30:
         raise ValueError("根策略对象不完整或超出根分区容量")
     block = target.is_block_device()
-    with target.open("r+b" if block else "xb") as out:
+    with target.open("r+b" if block else "x+b") as out:
         if block:
             if out.seek(0, os.SEEK_END) < cursor:
                 raise ValueError("根分区容量不足")
-            out.seek(0)
-            out.write(bytes(SECTOR))
+            _write_root_index(out, bytes(SECTOR))
         else:
             out.truncate(cursor)
         header = bytearray(SECTOR)
@@ -422,7 +440,8 @@ def _stage_windows(plan, target, policy_dir):
                     chunk = src.read(min(CHUNK, remaining))
                     if not chunk:
                         raise ValueError("根窗口读取不完整")
-                    out.write(chunk)
+                    if out.write(chunk) != len(chunk):
+                        raise OSError(f"{window.name} 根窗口写入不完整")
                     digest.update(chunk)
                     remaining -= len(chunk)
                 if src.read(1):
@@ -435,10 +454,7 @@ def _stage_windows(plan, target, policy_dir):
         header[-32:] = hashlib.sha256(header[:-32]).digest()
         out.flush()
         os.fsync(out.fileno())
-        out.seek(0)
-        out.write(header)
-        out.flush()
-        os.fsync(out.fileno())
+        _write_root_index(out, header)
 
 
 def _prelink_file(stage, relative):

@@ -2,6 +2,16 @@
 #include "PadA750DcvsSource.h"
 #include "PadA750DcvsPolicy.h"
 
+// Four latches can be ordinary 60 fps playback in a 64-80 ms sample.
+// Keep the fast path for short bursts, rendering pressure and missed fences.
+static bool padHighRateWindow(unsigned hz, unsigned latches, uint64_t ns,
+                              unsigned busy, bool missed)
+{
+    if (hz < 90u || latches < 4u) return false;
+    if (missed || busy >= 35u || ns < 64000000ULL || ns > 250000000ULL) return true;
+    return uint64_t(latches) * 3000000000ULL > ns * uint64_t(hz) * 2ULL;
+}
+
 // The OnePlus Gen7 driver selects countable 0x20 for XO counter 0. It ticks
 // at 19.2 MHz while the GPU is busy, independently of its current GX clock.
 static constexpr uint32_t padBusyMask = 0x23b0e, padCounterSelect = 0x1f841;
@@ -1131,20 +1141,24 @@ static void padGovernA750()
         const int activePanelHz = &opd2404_panel_active_hz
             ? __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_RELAXED) : 120;
         const bool highRefreshPanel = activePanelHz >= 90;
+        const bool fastCadence = highRefreshPanel && padHighRateWindow(
+            static_cast<unsigned>(activePanelHz), sumLatches, sumNs, avgPct,
+            sumOver8 || sumBeforeMiss || sumFenceMiss);
         // Active-load IFPC suppression: hold GMU keepalive whenever the GPU is under sustained
         // 3D/compute load or high-rate 120 Hz UI animation to avoid GX power-collapse +
         // AHB fence stalls (200-400 us each), releasing back to full IFPC after 200 ms of low
         // load so loading screens (15-22% busy, <60 Hz) and idle desktop stay cool like Android.
         const bool ifpcWantPause = observed &&
             (avgPct >= 35u || percent >= 50u || gpuInputActive ||
-             (highRefreshPanel && sumLatches >= 4u && (avgPct >= 6u || percent >= 12u)) ||
+             (fastCadence && (avgPct >= 6u || percent >= 12u)) ||
              (highRefreshPanel && now < uiAnimHoldUntil && (sumLatches >= 1u || latchDelta >= 1u)) ||
              (submitWake != 0 && (level <= 2u || avgPct >= 25u || (highRefreshPanel && sumLatches >= 2u))));
         if (ifpcWantPause) {
             autoIfpcPause = true;
             ifpcIdleNs = 0;
         } else if (autoIfpcPause) {
-            if (!observed || (sumLatches < 4u && !(now < uiAnimHoldUntil && sumLatches >= 1u) &&
+            if (!observed || ((!highRefreshPanel ? sumLatches < 4u : !fastCadence) &&
+                              !(now < uiAnimHoldUntil && sumLatches >= 1u) &&
                               avgPct < 22u && percent < 28u)) {
                 ifpcIdleNs += ns;
                 if (ifpcIdleNs >= 200000000ull) {
@@ -1239,7 +1253,7 @@ static void padGovernA750()
         // Sheet, SmoothScroll) never lose displayBound and sawtooth down to 231-578 MHz.
         const unsigned instantPct = percent > avgPct ? percent : avgPct;
         const bool activeDisplaySwaps = (swapAgeNs <= 300000000ull) && (sumLatches >= 2u || latchDelta >= 1u);
-        const bool highRateAnim = highRefreshPanel && activeDisplaySwaps && (sumLatches >= 4u);
+        const bool highRateAnim = fastCadence && activeDisplaySwaps;
         const bool displayBound = extended && ceiling == effTopLevel && observed &&
             (avgPct >= 3 || percent >= 12 || fenceMissDelta >= 1u || beforeMissDelta >= 1u) &&
             (ageNs <= 300000000ull || activeDisplaySwaps);
@@ -1266,7 +1280,7 @@ static void padGovernA750()
             stepCooldownNs = 0;
         } else if (displayBound && (fenceMissDelta >= 1u || sumFenceMiss >= 1u)) {
             // DPU missed 120 Hz VSync waiting on a GPU producer fence:
-            // - For genuine 120 Hz UI animations (`highRateAnim`: >= 4 latches/64ms) even at
+            // - For genuine high-rate UI animations even at
             //   10-25% GPU utilization (Mission Control, Genie, Settings), boost to 629-720 MHz
             //   so GPU finishes well inside the remaining post-CPU frame budget.
             // - For low-rate 20-60 FPS 3D loading screens (`!gpuLoadedForBoost && !highRateAnim`),

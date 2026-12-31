@@ -131,7 +131,7 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void) { return true; }
 
 struct Sc8547State {
     IOLock *lock = nullptr;
-    bool ready = true, pumps = false;
+    bool ready = true, pumps = false, masterConfirmed = false;
     bool present[2] = {true, true};
     PadChargeLimitState limitState = {false, OPD2404_CHARGE_LIMIT_DEFAULT_PCT};
     PadChargePolicyDecision lastPolicy = {};
@@ -200,6 +200,15 @@ int main() {
     assert(!s.weSuspendedCharger);
     assert(gSc.lastSocPct == 50);
     assert(gSc.activeSessionPeakMw == 18000u);
+
+    // Merely arming the converter cannot mark this session as direct charge.
+    gSc.pumps = true;
+    opd2404_sc8547_eval_policy(50,280,PAD_CHARGE_PROTO_DCP,8100,0);
+    assert(gSc.activeProtocol == PAD_CHARGE_PROTO_DCP);
+    gSc.masterConfirmed = true;
+    opd2404_sc8547_eval_policy(50,280,PAD_CHARGE_PROTO_DCP,8100,0);
+    assert(gSc.activeProtocol == PAD_CHARGE_PROTO_SVOOC_CP);
+    gSc.pumps = gSc.masterConfirmed = false;
 
     // R4-05: v[Capacity] = 10100 (> 10000) 必须判为无效 -1，不得误触发停充
     r.value[Capacity] = 10100;

@@ -718,12 +718,16 @@ class LocalDisk:
 
     def write_gpt(self, primary, backup):
         with DISK.open("r+b") as stream:
+            if (not primary or not backup or len(primary) % layout.SECTOR or len(backup) % layout.SECTOR
+                    or len(primary) + len(backup) > stream.seek(0, os.SEEK_END)):
+                raise ValueError("GPT 写入范围无效")
             for offset, whence, data in ((-len(backup), os.SEEK_END, backup), (0, os.SEEK_SET, primary)):
                 label = "backup" if whence == os.SEEK_END else "primary"
                 if self.gpt_progress:
                     self.gpt_progress(f"gpt_{label}_writing")
                 stream.seek(offset, whence)
-                stream.write(data)
+                if stream.write(data) != len(data):
+                    raise OSError(f"GPT {label} 写入不完整")
                 stream.flush()
                 os.fsync(stream.fileno())
                 stream.seek(offset, whence)

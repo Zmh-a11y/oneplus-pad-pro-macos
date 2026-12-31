@@ -582,6 +582,9 @@ class HostTransport:
 
     def write_gpt(self, primary, backup):
         self.require_recovery()
+        if (not primary or not backup or len(primary) % SECTOR or len(backup) % SECTOR
+                or len(primary) + len(backup) > self.total * SECTOR):
+            raise ValueError("GPT 写入范围无效")
         if self._text("awk '$2==\"/data\" {print $1}' /proc/mounts"):
             self._shell("sync && umount /data")
         for start, data in ((self.total-len(backup)//SECTOR, backup), (0, primary)):
@@ -814,6 +817,8 @@ class HostTransport:
 
     def trial_boot(self, image):
         before = boot_guard.load(self.read_partition("macos_nvram"))
+        if before.slot < 0:
+            raise RuntimeError("启动计数记录无效，未执行试启动")
         self.require_recovery()
         self._adb("reboot", "bootloader")
         self._run("fastboot", "boot", str(image), timeout=150)

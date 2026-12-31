@@ -53,6 +53,14 @@ int main(void) {
     assert(ps.battery_deci_w == 401);
     assert(ps.load_deci_w == 237);
 
+    PadChargerDetail ratedOnly = {true, PAD_CHG_PROTO_SUPERVOOC, true, false, 0, 0, 67};
+    PadPowerSummary missing = opd2404_summarize_power(&batChg, &ratedOnly, NULL);
+    assert(missing.input_deci_w == -1 && missing.load_deci_w == -1);
+    assert(missing.battery_deci_w == 401);
+    extPump.has_telemetry_dict = true;
+    extPump.telemetry_system_in_mw = 56000;
+    assert(opd2404_summarize_power_ex(&batChg, &chgSvooc, &extPump, NULL).input_deci_w == 560);
+
     /* PowerTelemetryData 优先采纳并兼容放电计算 */
     PadBatteryMetrics batDis = {52, false, false, false, 7800, -1100, 280};
     PadChargerTelemetryEx extPtd = {0, 0, 0, 0, 6450, -6450, true};

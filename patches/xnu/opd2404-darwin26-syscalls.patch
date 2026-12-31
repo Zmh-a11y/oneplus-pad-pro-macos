@@ -1,7 +1,8 @@
 OPD2404 macOS 27.3 (26C62) syscall ABI
 
 UniXNU's darwin26-syscalls.patch supplies the syscall table, sys_dup3,
-the ENOTSUP stubs for aio_readv/aio_writev and the flag-aware pipe_common.
+the vector AIO entry points and the flag-aware pipe_common. The following
+opd2404-darwin26-aio-vectors.patch implements these entry points.
 Keep the F_DUPFD_CLOFORK and FD_CLOFORK handling in the app compatibility
 patch. Only libc writes the pipe2 descriptor array. A second copyout in the
 kernel can fail after publishing both descriptors.

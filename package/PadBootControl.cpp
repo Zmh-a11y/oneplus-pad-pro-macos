@@ -12,6 +12,7 @@
 #include "../boot/guard/boot_guard.h"
 
 extern "C" int opd2404_nvram_guard_io(int, unsigned, uint8_t[64]) __attribute__((weak_import));
+extern "C" { uint32_t opd2404_boot_confirmed; }
 
 namespace {
 constexpr unsigned kSdamPpid = 0x071;
@@ -112,6 +113,10 @@ int guardWrite(void *ctx, unsigned slot, const uint8_t *record)
     uint8_t data[BOOT_GUARD_RECORD_BYTES];
     memcpy(data, record, sizeof(data));
     error = opd2404_nvram_guard_io(1, slot, data);
+    if (!error) {
+        error = guardRead(ctx, slot, data);
+        if (!error && memcmp(data, record, sizeof(data)) != 0) error = EIO;
+    }
     return error;
 }
 } // namespace
@@ -182,10 +187,16 @@ static int pad_boot_guard SYSCTL_HANDLER_ARGS
     boot_guard_state state{};
     if (__atomic_test_and_set(&guardBusy, __ATOMIC_ACQUIRE)) return EBUSY;
     boot_guard_load(&io, &state);
+    if (!error && state.slot < 0) error = EIO;
     rememberHandoff(state, error);
     if (req->newptr) {
         boot_guard cleared{};
+        uint32_t expected = 0;
+        if (!error && (state.g.launcher || state.g.boot_bin || state.g.macos || state.g.linux_os) &&
+            PE_parse_boot_argn("pad-guard-seq", &expected, sizeof(expected)) &&
+            state.sequence != expected) error = EBUSY;
         if (!error && boot_guard_store(&io, &state, &cleared) && !error) error = EIO;
+        if (!error) __atomic_store_n(&opd2404_boot_confirmed, 1u, __ATOMIC_RELEASE);
     } else if (state.slot >= 0) {
         error = 0;
     }

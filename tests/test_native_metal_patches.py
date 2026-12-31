@@ -2,6 +2,7 @@
 """Board patch staging and A750 vertex fetches, without a GPU or a macOS runtime."""
 from contextlib import redirect_stdout
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ PATCHES = (
     "04-hdr-opengl-iosurface-sync.patch",
     "05-xpc-compiler-for-external-llvm.patch",
     "06-a750-vsc-stencil-load-guard.patch",
+    "07-core-image-compiler-fallback.patch",
+    "08-stitch-cache-lru.patch",
 )
 
 
@@ -30,6 +33,16 @@ def change(name, old, new):
 
 class PatchPipeline(unittest.TestCase):
     def setUp(self):
+        # The synthetic patches and fixtures compare raw LF bytes, including
+        # on Windows hosts with a system-wide core.autocrlf=true.
+        index = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
+        git_config = patch.dict(os.environ, {
+            "GIT_CONFIG_COUNT": str(index + 1),
+            f"GIT_CONFIG_KEY_{index}": "core.autocrlf",
+            f"GIT_CONFIG_VALUE_{index}": "false",
+        })
+        git_config.start()
+        self.addCleanup(git_config.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -117,6 +130,78 @@ class NativeMetal(unittest.TestCase):
             for p in metal.list_native_metal_patches():
                 with self.subTest(patch=p.name):
                     self.assertFalse(metal.apply_patch_once(self.tree, p))
+
+    def test_core_image_service_route(self):
+        src = self.objc
+        helper = src[src.index("- (id<MTLLibrary>)_nmV2LinkAppleImageFilters:"):
+                     src.index("- (id<MTLLibrary>)newLibraryWithCIFilters:")]
+        self.assertIn("class_respondsToSelector(base, link)", helper)
+        self.assertIn("newFunctionWithDescriptor:desc error:&why", helper)
+        self.assertIn("newFunctionWithName:name", helper)
+        self.assertIn("NMV2_LOCK(fn)", helper)
+        self.assertEqual(helper.count("fn->_constantValuesSnapshot"), 1)
+        self.assertIn("const bool specialized = constants ||", helper)
+        self.assertIn("desc.constantValues = constants ?:", helper)
+        self.assertIn('sel_registerName("bitCodeOffset")', helper)
+        self.assertIn('sel_registerName("libraryData")', helper)
+        self.assertIn("[appleFn isKindOfClass:[NMV2Function class]]", helper)
+        self.assertIn("objc_msgSendSuper", helper)
+        self.assertIn("&sup, link, native, info, &why", helper)
+        self.assertIn("_nmV2WrapAppleLibrary:linked", helper)
+        route = src[src.index("- (id<MTLLibrary>)newLibraryWithCIFilters:"):
+                    src.index("- (id<MTLLibrary>)newLibraryWithImageFilterFunctionsSPI:")]
+        self.assertLess(route.index("invalid argument array"), route.index("if (unavailable)"))
+        self.assertLess(route.index("if (unavailable)"), route.index("_nmV2LinkAppleImageFilters:"))
+        self.assertLess(route.index("_nmV2LinkAppleImageFilters:"), route.index("if (!metallib"))
+        self.assertIn("if (resolving)", route)
+
+    def test_only_missing_compiler_handles_select_fallback(self):
+        src = self.objc
+        compiler = src[src.index("static NSData *nm_v2_mtlcompiler_codegen("):]
+        compiler = compiler[:compiler.index("\n}")]
+        self.assertIn("if (unavailable) *unavailable = missing;", compiler)
+        self.assertIn("__block bool missingSlot = false;", compiler)
+        self.assertRegex(compiler, r"if \(!slotService\) \{\s+missingSlot = true;\s+message =")
+        self.assertEqual(compiler.count("missingSlot = true;"), 1)
+        self.assertLess(compiler.index("missingSlot = true;"), compiler.index("sBuild(slotService,"))
+        self.assertIn("if (unavailable) *unavailable = missingSlot;", compiler)
+        self.assertIn('if (!called && !message) message = @"MTLCompiler did not answer";', compiler)
+        self.assertNotIn('containsString:@"codegen service unavailable"', src)
+        self.assertIn("nm_v2_mtlcompiler_codegen(5u, request, &warnings, &failure, &unavailable)", src)
+        msl_calls = [line for line in src.splitlines() if "nm_v2_mtlcompiler_codegen(13u," in line]
+        self.assertTrue(msl_calls and all("&serviceUnavailable)" in line for line in msl_calls))
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("OPD2404_METAL_HOST_TEST"),
+                         "requires NativeMetal host runtime tests built from the staged AIR-enabled source")
+    def test_core_image_request5_runtime(self):
+        # The compiler mode is initialized once per process. The host fixture
+        # compiles two real stitchable functions and checks ciKernelMain's type.
+        for force in ("0", "1"):
+            with self.subTest(force=force):
+                env = dict(os.environ, NATIVE_METAL_FORCE_XPC_COMPILER=force,
+                           NMV2_OBJC_TEST_FILTER="test_imagefilter_request5_links_ci_kernel_main")
+                result = subprocess.run([env["OPD2404_METAL_HOST_TEST"]], env=env, text=True,
+                                        capture_output=True, timeout=60, check=True)
+                self.assertIn("PASS: image-filter request 5 links ciKernelMain", result.stdout)
+
+    def test_stitch_cache(self):
+        self.assertEqual(self.objc.count("->_stitchedLibCache.clear();"), 2)
+        self.assertIn("NMV2StitchCache::CompilerScope compiling;\n        sBuild(slotService,", self.objc)
+        self.assertIn("st->_stitchedLibCache.get(key, build)", self.objc)
+        self.assertNotIn("_stitchedLibCache removeAllObjects", self.objc)
+        compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("cl")
+        if not compiler:
+            self.skipTest("C++17 compiler required")
+        source = Path(__file__).resolve().with_name("pad_stitch_cache.cpp")
+        includes = (self.tree / OBJC).parent
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ("stitch.exe" if os.name == "nt" else "stitch")
+            if Path(compiler).stem.lower() == "cl":
+                command = [compiler, "/nologo", "/std:c++17", "/EHsc", f"/I{includes}", source, f"/Fe:{exe}"]
+            else:
+                command = [compiler, "-std=c++17", "-fno-exceptions", "-pthread", "-I", includes, source, "-o", exe]
+            subprocess.run(command, cwd=tmp, check=True)
+            subprocess.run([exe], cwd=tmp, check=True, timeout=15)
 
     def test_shader_and_surface_routes(self):
         self.assertIn("if (![self _ensureGlirCompiled:nil]) return @[];", self.objc)

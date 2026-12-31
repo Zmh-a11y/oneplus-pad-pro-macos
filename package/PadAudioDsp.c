@@ -171,6 +171,15 @@ static inline int32_t clamp_q27(int64_t v)
     return (int32_t)v;
 }
 
+/* Round to nearest, ties away from zero. A signed right shift rounds down,
+ * so subtracting half a unit from a negative sample also changes exact
+ * multiples. The remainder form avoids bias and cannot overflow at INT64_MIN. */
+static inline int64_t round_fixed(int64_t value, int64_t scale)
+{
+    const int64_t remainder = value % scale;
+    return value / scale + (remainder >= scale / 2) - (remainder <= -(scale / 2));
+}
+
 static inline int32_t bq_step(PadDspBqState *st, const BqCoeff *c, int32_t x)
 {
     /* Full 57-bit precision feedback via ARM64 SMULH (__int128): completely eliminates
@@ -178,13 +187,13 @@ static inline int32_t bq_step(PadDspBqState *st, const BqCoeff *c, int32_t x)
     const int64_t y57 = (int64_t)c->b0 * (int64_t)x + st->s1;
     st->s1 = (int64_t)c->b1 * (int64_t)x - (int64_t)(((__int128)c->a1 * (__int128)y57) >> 30) + st->s2;
     st->s2 = (int64_t)c->b2 * (int64_t)x - (int64_t)(((__int128)c->a2 * (__int128)y57) >> 30);
-    return clamp_q27((y57 + (y57 >= 0 ? (1LL << 29) : -(1LL << 29))) >> 30);
+    return clamp_q27(round_fixed(y57, Q30_ONE));
 }
 
 static inline int32_t mul_q30(int32_t x, int32_t g_q30)
 {
     const int64_t p = (int64_t)x * (int64_t)g_q30;
-    return clamp_q27((p + (p >= 0 ? (1LL << 29) : -(1LL << 29))) >> 30);
+    return clamp_q27(round_fixed(p, Q30_ONE));
 }
 
 static inline int32_t abs32(int32_t v)
@@ -809,7 +818,7 @@ void pad_audio_dsp_process_mic(PadAudioDsp *dsp,
         }
 
         for (unsigned ch = 0; ch < 2u; ++ch) {
-            int64_t v = ((int64_t)s[ch] * (int64_t)dsp->in_gain_q24) >> 24;
+            int64_t v = round_fixed((int64_t)s[ch] * (int64_t)dsp->in_gain_q24, Q24_ONE);
             /* Soft knee clip above ~-1.5 dBFS (113e6 in Q27) */
             const int64_t knee = 113000000LL;
             if (v > knee) {
@@ -819,7 +828,7 @@ void pad_audio_dsp_process_mic(PadAudioDsp *dsp,
                 v = -knee + ((v + knee) >> 2);
                 if (v < -130000000LL) v = -130000000LL;
             }
-            int32_t out16 = (int32_t)((v + (v >= 0 ? 2048LL : -2048LL)) >> 12);
+            int32_t out16 = (int32_t)round_fixed(v, 4096LL);
             if (out16 >  32767) out16 =  32767;
             if (out16 < -32768) out16 = -32768;
             io_stereo_s16[2u * i + ch] = (int16_t)out16;

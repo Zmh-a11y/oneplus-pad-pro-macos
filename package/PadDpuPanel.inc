@@ -83,6 +83,13 @@ void padObservePenActivity() {
     }
 }
 
+// 写回结束或唤醒亮屏后立即续接未完成的手写笔刷新率切换/恢复。
+void padResumePenRefresh() {
+    if (!padPenSavedHz || padBlanked || padDcsAsleep || padDeepAsleep) return;
+    padPenRestoreRetries = 0u;
+    padObservePenActivity();
+}
+
 static unsigned padHzIndex(unsigned hz) {
     switch (hz) {
     case 30:  return 0;

@@ -26,6 +26,9 @@ extern "C" {
 #define OPD2404_ROTATE_INTERVAL_MS   550ULL
 #define OPD2404_ROTATE_DETACH_MS     1500ULL
 #define OPD2404_ACCEL_STALE_MS       3000ULL
+/* 保持既有 10 Hz 重力采样。静止状态仅按一次传感器过期窗口校验显示与触控。 */
+#define OPD2404_ROTATE_SAMPLE_MS     100ULL
+#define OPD2404_ROTATE_IDLE_MS       OPD2404_ACCEL_STALE_MS
 
 /* 重力方向分类阈值（毫 m/s^2，1g ≈ 9810） */
 #define OPD2404_ACCEL_G_MILLI        9810
@@ -167,6 +170,18 @@ static inline void opd2404_rotate_init(PadRotateState *st) {
     st->locked = true;
     st->locked_degrees = -1;
     st->startup_landscape_pending = true;
+}
+
+/* 通知会立即触发检查。自动旋转和拆键盘防抖仍需连续采样，
+ * 未完成的强制归位按原有重试间隔复查，避免节流推迟触控对齐。 */
+static inline uint64_t opd2404_rotate_poll_ms(const PadRotateState *st, const PadRotateConfig *cfg) {
+    if (!st->cover_attached && (!st->locked || st->detach_hold_active))
+        return OPD2404_ROTATE_SAMPLE_MS;
+    int desired = st->cover_attached ? (int)cfg->edge_degrees[PAD_EDGE_TOP] :
+                  st->startup_landscape_pending ? 0 : st->locked_degrees;
+    if (desired >= 0 && desired != st->current_degrees)
+        return cfg->min_interval_ms;
+    return OPD2404_ROTATE_IDLE_MS;
 }
 
 static inline const char *opd2404_edge_name(int edge) {

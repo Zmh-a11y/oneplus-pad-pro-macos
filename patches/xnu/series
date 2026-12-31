@@ -39,6 +39,7 @@ opd2404-dynamic-vnodes.patch
 opd2404-prune-legacy-vulkan-dylib.patch
 opd2404-macos27-app-compat.patch
 opd2404-darwin26-syscalls.patch
+opd2404-darwin26-aio-vectors.patch
 opd2404-volfs-union.patch
 opd2404-vm-random-alignment.patch
 opd2404-iris-video-service.patch

@@ -4,9 +4,15 @@
 #include <stdint.h>
 #include "PadChargePolicy.h"
 
+// OPD2404 project 23926 uses SC8547A (REG_36 = 0x67) on both buses.
+// REG_07 bit 2 is not set on the A revision. Bit 0 selects the slave.
+enum { kScMasterOff = 0x00, kScSlaveOff = 0x01, kScMasterOn = 0x80, kScSlaveOn = 0x81 };
+
 enum {
-    kCode67W = 61, kSc8547A = 0x67, kScVbatOvp = (4650-3500)/25,
-    kScIbusOcp = 0x20 | ((4500-1200)/300), kScWatchdog = 0x13,
+    kCode67W = 61, kScStartCode = 10, kScSingleCode = 30,
+    kSc8547A = 0x67, kScVbatOvp = (4650-3500)/25,
+    // SC8547A UCP deglitch encoding differs from SC8547. Keep the OCP trip.
+    kScIbusOcp = 0x10 | ((4500-1200)/300), kScWatchdog = 0x13,
     kScMaxLegMa = 4500, kScFrameTimeoutMs = 650, kScIdentifyMs = 4000, kScMaxBatteryUa = 13500000
 };
 typedef struct { uint32_t vbus, ibus, vbat, dieDeciC, vsys; } PadPumpAdc;
@@ -23,8 +29,8 @@ typedef struct {
     enum PadSvoocPhase phase;
     uint8_t model, code, adjustments;
     uint16_t reply, predata, challenge, echo;
-    uint8_t curveRows, echoFrames, checkTries;
-    bool curveSent, checked, buckReady, allowed;
+    uint8_t curveRows, echoFrames, checkTries, changePolls;
+    bool curveSent, checked, buckReady, allowed, declined;
 } PadSvoocState;
 
 enum PadVoocFault {
@@ -81,11 +87,27 @@ static inline bool padVoocIdentified(const PadSvoocState *s) {
     return s->checked && s->curveSent && padVoocAdapterCap(s->model) > 0 &&
            !s->echoFrames && !s->curveRows && s->phase != PadVoocIdle && s->phase != PadVoocGiveBack;
 }
+// Conservative envelope of oplus-chg-23926.dtsi svooc_charge_strategy.
+// Use gauge voltage, never the remote pump pin, for the battery curve.
+// Intersect it with the existing thermal, user, model and per-leg gates.
+static inline uint8_t padVoocCellCap(int soc, int deciC, uint32_t cellMv) {
+    if (soc < 0 || soc >= 90 || cellMv < 3404 || cellMv >= opd2404_charge_float_mv(deciC)) return 0;
+    unsigned cap = opd2404_charge_request_code(deciC);
+    unsigned band = deciC <= 160 ? 40u : deciC < 180 || deciC >= 350 ? 50u : 61u;
+    if (soc >= 85) band = deciC < 180 ? 20u : 30u;
+    else if (soc >= 75) band = deciC <= 160 ? 25u : deciC < 180 ? 30u : 40u;
+    if (deciC >= 420 && band > 20u) band = 20u;
+    if (deciC <= 160 && cellMv >= 4180 && band > 25u) band = 25u;
+    if (deciC < 180 && cellMv >= 4200 && band > 30u) band = 30u;
+    if (cellMv >= 4250 && band > 40u) band = 40u;
+    if (cellMv >= 4400 && band > 30u) band = 30u;
+    return (uint8_t)(cap < band ? cap : band);
+}
+
 static inline uint8_t padVoocCeiling(const PadSvoocInputs *p) {
-    if (!p || !p->fresh || !p->wall || !p->limitOk || !p->dual || p->fault ||
-        p->soc < 0 || p->soc >= 100 || p->cellMv < 3404 ||
-        p->cellMv >= opd2404_charge_float_mv(p->tempDeciC)) return 0;
-    unsigned code = opd2404_charge_request_code(p->tempDeciC);
+    if (!p || !p->fresh || !p->wall || !p->limitOk || !p->dual || p->fault) return 0;
+    unsigned code = padVoocCellCap(p->soc, p->tempDeciC, p->cellMv);
+    if (!code) return 0;
     // Pump pins can read above the gauge cell voltage under direct-charge load.
     const uint32_t pinLimitMv = p->tempDeciC >= 450 ? 4300u : 4550u;
     for (unsigned i = 0; i < 2; ++i) {
@@ -93,7 +115,8 @@ static inline uint8_t padVoocCeiling(const PadSvoocInputs *p) {
         if (a->dieDeciC >= 950 || a->vbus < 4000 || a->vbus > 11000) return 0;
         if (a->dieDeciC >= 850 && code > 30) code = 30;
         if (a->ibus > kScMaxLegMa) return 0; // no grace period on an overloaded leg
-        if (a->ibus >= 3900 && code > 30) code = 30;
+        // 3500 mA is the software balancing threshold, not the hardware OCP.
+        if (a->ibus > 3500 && code > 30) code = 30;
         // On OPD2404 only the master has remote VBATSNS.
         if (i == 1 && a->vbat < 500u) continue;
         if (a->vbat < 3100u || a->vbat >= pinLimitMv ||
@@ -129,14 +152,17 @@ static inline bool padVoocAbort(PadSvoocState *s) {
     s->phase = PadVoocGiveBack;
     s->code = 0;
     s->allowed = false;
+    s->declined = false;
+    s->changePolls = 0;
     s->reply = padVoocWire(0, false);
     s->predata = false;
     return false;
 }
-static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_t rx, uint8_t flags) {
+static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_t rx,
+                               uint8_t flags, uint8_t pathCap) {
     if (!s) return false;
     uint8_t cap = padVoocCeiling(p);
-    if (!cap || (flags & 0x58u) || !(flags & 2u) || s->phase == PadVoocGiveBack)
+    if (!cap || !pathCap || (flags & 0x58u) || !(flags & 2u) || s->phase == PadVoocGiveBack)
         return padVoocAbort(s);
     bool shifted = false;
     const bool syncing = s->phase < PadVoocRun;
@@ -148,6 +174,13 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
     const unsigned cmd = (rx >> (shifted ? 0 : 1)) & 15u;
     unsigned bits = 0;
     s->predata = 0;
+    s->declined = false;
+    if (s->phase == PadVoocRun) {
+        const uint8_t modelCap = padVoocAdapterCap(s->model);
+        if (!modelCap) return padVoocAbort(s);
+        if (cap > modelCap) cap = modelCap;
+        if (cap > pathCap) cap = pathCap;
+    }
     if (s->echoFrames) {
         if (--s->echoFrames == 4) bits = padVoocCheckBits(s->challenge, 1);
         else {
@@ -161,6 +194,12 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
     } else if (s->curveRows) {
         // OPD2404 原机 svooc_batt_sys_curve，每行七位，末行先发。
         static const uint8_t curve[] = {10, 15, 44, 15, 104, 15};
+        // OnePlus project 23926 checks the six continuation commands
+        // once the model and communication check have both completed.
+        static const uint8_t commands[] = {1, 1, 2, 2, 3, 3};
+        if (s->curveRows > sizeof(curve) ||
+            (s->checked && s->model && cmd != commands[sizeof(curve)-s->curveRows]))
+            return padVoocAbort(s);
         bits = curve[--s->curveRows];
         if (!s->curveRows) s->curveSent = true;
     } else if (s->phase == PadVoocModelHi) {
@@ -175,9 +214,11 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
     } else if (cmd == 4 && s->phase < PadVoocRun) {
         if (s->phase == PadVoocIdle) s->phase = PadVoocHello;
         s->allowed = padVoocIdentified(s) && s->buckReady;
+        s->declined = padVoocIdentified(s) && !s->buckReady;
         bits = s->allowed ? 7 : 6;
         if (s->allowed) s->predata = 0x2002;
-    } else if (cmd == 5 && s->phase != PadVoocIdle && s->phase < PadVoocRun) {
+    } else if (cmd == 5 && s->phase != PadVoocIdle && s->phase < PadVoocRun && !s->allowed) {
+        // A different model must never inherit the grant sent to a previous one.
         s->model = 0;
         s->phase = PadVoocModelHi;
         bits = 10;
@@ -203,7 +244,14 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
         }
         if (mv < 3404) mv = 3404;
         if (mv > 4654) mv = 4654;
-        bits = padVoocBits((uint32_t)(mv - 3404) / 10u);
+        // Some adapters keep polling voltage until explicitly asked for a
+        // new current query. Never send this marker before confirmed delivery.
+        if (s->phase == PadVoocRun && s->allowed && s->buckReady &&
+            padVoocIdentified(s) && s->code && pathCap > kScStartCode &&
+            s->code != cap && s->changePolls < 5) {
+            ++s->changePolls;
+            bits = 0x7fu;
+        } else bits = padVoocBits((uint32_t)(mv - 3404) / 10u);
         s->predata = padVoocWire(bits, shifted);
     } else if (cmd == 2 && padVoocIdentified(s) && s->allowed && s->buckReady && s->phase < PadVoocRun) {
         s->phase = PadVoocAdjust;
@@ -216,9 +264,8 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
             bits = 6;
         }
     } else if (cmd == 3 && s->phase == PadVoocRun && s->allowed && s->buckReady) {
-        const uint8_t modelCap = padVoocAdapterCap(s->model);
-        if (modelCap && cap > modelCap) cap = modelCap;
-        unsigned ramp = s->code ? s->code + 3u : 10u;
+        s->changePolls = 0;
+        unsigned ramp = s->code ? s->code + 3u : (unsigned)kScStartCode;
         s->code = (uint8_t)(ramp < cap ? ramp : cap);
         bits = padVoocBits(s->code);
     } else if (cmd != 10 || s->phase == PadVoocIdle) return padVoocAbort(s);
