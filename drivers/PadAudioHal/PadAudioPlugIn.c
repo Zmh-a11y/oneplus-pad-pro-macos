@@ -688,7 +688,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
         case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames(isMic ? kAudioObjectPropertyScopeInput : a->mScope));
-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, PAD_AUDIO_SAFETY_OFFSET_FRAMES);
+        case kAudioDevicePropertySafetyOffset:
+            /* Mic capture normally publishes 10 ms batches. Allow one
+             * period for the batch to complete and one for delivery jitter.
+             * Playback keeps its shorter write-ahead margin. */
+            REPLY(UInt32, isMic ? 2u * SHENG_AUDIO_PERIOD_FRAMES : PAD_AUDIO_SAFETY_OFFSET_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kPadPropBufferFrameSize: REPLY(UInt32, gBufferFrames);
