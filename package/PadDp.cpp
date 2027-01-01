@@ -483,6 +483,8 @@ struct DpState {
 };
 
 DpState gDp;
+// Published once, never freed. Keep the governor independent of driver startup.
+IOLock *gDdrDpLock = nullptr;
 
 // ---------------------------------------------------------------------------
 // MMIO Helpers
@@ -3109,6 +3111,7 @@ void opd2404_dp_start(void) {
     gDp.stage = 1;
     thread_t th = nullptr;
     if (kernel_thread_start(dpWorker, nullptr, &th) == KERN_SUCCESS && th) {
+        __atomic_store_n(&gDdrDpLock, gDp.lock, __ATOMIC_RELEASE);
         thread_deallocate(th);
     }
 }
@@ -3274,6 +3277,17 @@ void opd2404_dp_dpu_stop(void) {
 
 bool opd2404_dp_is_active(void) {
     return gDp.trained && gDp.dpuActive;
+}
+
+// Read-only snapshot. Never stall a governor tick on a hotplug or modeset.
+bool opd2404_dp_quiet_for_ddr(void) {
+    IOLock *lock = __atomic_load_n(&gDdrDpLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOLockTryLock(lock)) return false;
+    const bool quiet = !gDp.altHpd && !gDp.dirty && !gDp.ctrlCmd &&
+                       !gDp.phyAuxReady && !gDp.phyPowered && !gDp.trained &&
+                       !gDp.wcdLastOri && !gDp.dpuActive && !gDp.dpuRestarting;
+    IOLockUnlock(lock);
+    return quiet;
 }
 
 bool opd2404_dp_phy_active(void) {

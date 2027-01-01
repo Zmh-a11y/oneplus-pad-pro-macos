@@ -30,6 +30,9 @@ volatile int opd2404_perf_profile = 1;       // 0=Eco, 1=Balanced (default), 2=P
 extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern void opd2404_cpu_idle_nudge_wfi_cores(void) __attribute__((weak_import));
 extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
+extern bool opd2404_dpu_collapsed(void) __attribute__((weak_import));
+extern bool opd2404_dp_quiet_for_ddr(void) __attribute__((weak_import));
+extern uint64_t opd2404_display_last_input_abs(void) __attribute__((weak_import));
 extern void opd2404_sched_set_pcore_rotation(uint64_t preferred_bitmask, uint64_t migration_bitmask) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[] __attribute__((weak_import));
@@ -609,6 +612,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t domLmhHoldNs[kDomains] = {};
     bool rotInit = false;
     uint64_t ewmaBusy[kDomains] = {};
+    uint64_t sumBusyEwma[kDomains] = {};
     uint8_t highStreak[kDomains] = {};
 
     for (;;) {
@@ -689,6 +693,8 @@ void governorThread(void *, wait_result_t) {
             ? __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_RELAXED) : 0;
         const bool highRefreshUi = (activePanelHz >= 90) || (autoPanelHz != 0);
 
+        // Include the closing tick even when the 250 ms window resets below.
+        const uint32_t submitsBefore = subWinCount;
         uint32_t submitDelta = 0u;
         if (frameAbs && &native_adreno_method_stats) {
             const uint32_t now = native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
@@ -738,7 +744,6 @@ void governorThread(void *, wait_result_t) {
                 subWinCount = 0;
             }
         }
-        const bool framing = demand || t < frameEnd;
         const bool activeGaming = t < gameEnd;
         const bool lpmMode = __atomic_load_n(&opd2404_lpm_mode, __ATOMIC_ACQUIRE) != 0;
         const int perfProfile = __atomic_load_n(&opd2404_perf_profile, __ATOMIC_ACQUIRE);
@@ -747,10 +752,32 @@ void governorThread(void *, wait_result_t) {
         absolutetime_to_nanoseconds(t, &nowNs);
         const bool humanInputBoost = !activeGaming && !ecoMode && gInputBoost.isActive(nowNs);
         const bool storageIowaitBoost = !activeGaming && !ecoMode && gStorageBoost.isActive(nowNs);
+        // GPU doorbells share the CPU wake path with real input. Keep those
+        // wakeups, but recheck the panel after the governor wait and again
+        // before voting. Never take the DP lock under gLock or the RPMh guard.
+        const auto quietOutputs = [&]() {
+            if (!dispAsleep || activeGaming || humanInputBoost || storageIowaitBoost ||
+                displayLatchHz || latchDelta || beforeMissDelta || untilMissDelta ||
+                !&opd2404_display_cadence || !&opd2404_direct_latches ||
+                !&opd2404_display_last_input_abs || !&opd2404_gop_asleep ||
+                !&opd2404_dpu_collapsed || !&opd2404_dp_quiet_for_ddr ||
+                __atomic_load_n(&gCpuDemand, __ATOMIC_SEQ_CST)) return false;
+            const uint64_t input = opd2404_display_last_input_abs();
+            if (input && (input >= t || t - input < uiBoostHoldAbs)) return false;
+            return opd2404_gop_asleep() && opd2404_dpu_collapsed() && opd2404_dp_quiet_for_ddr();
+        };
+        // OPD2404 screen-off trace: ~27 jobs/s at ~2% GPU busy. Allow a
+        // small burst over ~3 jobs/96 ms or ~7/250 ms. DCVS also reports
+        // zero on invalid samples, so only accept positive single-digit load.
+        const bool background = dispAsleep && t < frameEnd && gpuSampleValid &&
+            gpuBusyPct > 0u && gpuBusyPct < 10u && submitDelta <= 4u &&
+            submitsBefore <= 16u - submitDelta && quietOutputs();
+        const bool framing = (demand || t < frameEnd) && !background;
         __atomic_store_n(&gObsActiveGaming, activeGaming ? 1u : 0u, __ATOMIC_RELAXED);
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
+        uint64_t sumBusy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = opd2404_cpu_idle_mach ? opd2404_cpu_idle_mach(static_cast<int>(c)) : 0;
             const uint64_t di = idle - lastIdle[c];
@@ -758,11 +785,12 @@ void governorThread(void *, wait_result_t) {
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
             const unsigned d = kCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
+            sumBusy[d] += b;
         }
         // Instant 1st-tick boost on 120/144 Hz desktop animations (!activeGaming) so WindowServer
         // never spends the first 30-50 ms of an animation crawling on a 480-499 MHz cold core.
         // Skip at low ProMotion refresh rates (< 90 Hz) so 30/48/50/60 Hz idle & video stay cool.
-        if (!activeGaming && highRefreshUi &&
+        if (!activeGaming && !background && highRefreshUi &&
             (beforeMissDelta >= 1u || untilMissDelta >= 1u ||
              ((latchDelta >= 1u || submitDelta >= 2u) &&
               (busy[1] >= 250u || busy[2] >= 250u || busy[3] >= 250u ||
@@ -782,8 +810,10 @@ void governorThread(void *, wait_result_t) {
             // DDR=16.5 GB/s+ACV, while fast-attacking in ~24-32 ms on sustained 100% CPU load.
             if (highStreak[d] >= 2) {
                 ewmaBusy[d] = (ewmaBusy[d] + busy[d] * 3u) / 4u;
+                sumBusyEwma[d] = (sumBusyEwma[d] + sumBusy[d] * 3u) / 4u;
             } else {
                 ewmaBusy[d] = (ewmaBusy[d] * 3u + busy[d]) / 4u;
+                sumBusyEwma[d] = (sumBusyEwma[d] * 3u + sumBusy[d]) / 4u;
             }
         }
 
@@ -1310,6 +1340,14 @@ void governorThread(void *, wait_result_t) {
                 initCpuDdrVoter();
             }
             if (gDdr.ready) {
+                // A single busy core need not represent its whole cluster.
+                // Change only the input to the non-game CPU bandwidth curve.
+                // Keep all existing floors, thermal limits and vote hysteresis.
+                uint64_t ddrBusy = busPBusy;
+                if (!framing && !uiDeadlineBoost && (!submitDelta || background) && quietOutputs()) {
+                    const uint64_t measured = sumBusyEwma[1] + sumBusyEwma[2] + sumBusyEwma[3];
+                    if (measured < ddrBusy) ddrBusy = measured;
+                }
                 unsigned wantDdr = 0u;
                 if (activeGaming) {
                     // GPU DCVS independently votes DDR bandwidth for GPU traffic via RPMh BCM;
@@ -1328,12 +1366,12 @@ void governorThread(void *, wait_result_t) {
                     } else {
                         wantDdr = 2u;
                     }
-                } else if (busPBusy >= 820u) {
+                } else if (ddrBusy >= 820u) {
                     wantDdr = kDdrLevels - 1u;  // 16.5 GB/s/ch + ACV perfmode (7-Zip / Geekbench / llama CPU)
-                } else if (busPBusy >= 220u) {
-                    wantDdr = 2u + static_cast<unsigned>((busPBusy - 220u) * (kDdrLevels - 3u) / 600u);
+                } else if (ddrBusy >= 220u) {
+                    wantDdr = 2u + static_cast<unsigned>((ddrBusy - 220u) * (kDdrLevels - 3u) / 600u);
                     if (wantDdr >= kDdrLevels) wantDdr = kDdrLevels - 1u;
-                } else if (busPBusy >= 90u || ewmaBusy[0] >= 550u) {
+                } else if (ddrBusy >= 90u || ewmaBusy[0] >= 550u) {
                     wantDdr = 2u;  // 3.0 GB/s/ch light active floor
                 }
                 if ((humanInputBoost || storageIowaitBoost) && !activeGaming && !ecoMode && maxCpuTempMc < 86000 && wantDdr < 3u) {
