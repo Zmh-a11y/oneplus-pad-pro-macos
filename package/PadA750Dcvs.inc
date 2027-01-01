@@ -879,6 +879,7 @@ static void padGovernA750()
     bool lastBoostIb = false;
     bool forceVoteResync = (__atomic_load_n(&padA750HfiVoteResyncPending, __ATOMIC_ACQUIRE) != 0u);
     uint64_t fullBusyNs = 0, noWorkNs = 0;
+    uint64_t hrFenceHold8Until = 0, hrFenceHold10Until = 0;
     for (;;) {
         const bool suspend = __atomic_load_n(&padGpuSleepRequest, __ATOMIC_SEQ_CST) != 0;
         if (suspend) {
@@ -1215,7 +1216,14 @@ static void padGovernA750()
         haveCycles = counted;
         if (extended && __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) &&
             padA750Accelerator && !cooling && observed) {
-            if (ceiling < effTopLevel) ceiling = effTopLevel;
+            const bool ceilingExpanded = (ceiling < effTopLevel);
+            if (ceilingExpanded) {
+                ceiling = effTopLevel;
+                if (temperature <= resumeTemperature) {
+                    thermalCap = ceiling;
+                    cpuYieldCap = ceiling;
+                }
+            }
             const bool wantBcl = __atomic_load_n(&opd2404_gpu_bcl, __ATOMIC_RELAXED) != 0;
             const uint32_t curBcl = __atomic_load_n(&padDcvsBcl, __ATOMIC_RELAXED);
             if (wantBcl && curBcl != 1u && curBcl != 2u) {
@@ -1272,6 +1280,8 @@ static void padGovernA750()
         if (cooling) {
             target = 1;
             quiet = 0;
+            hrFenceHold8Until = 0;
+            hrFenceHold10Until = 0;
         } else if ((avgPct >= 92 && sumNs >= 48000000ull) || (fullBusyNs >= 24000000ull && avgPct >= 55u)) {
             // Saturated heavy GPU load (Cyberpunk / 3DMark / Geekbench / llama): full 903 MHz
             // within 24 ms without letting 2-ms early-wake loading bursts blast to 903 MHz.
@@ -1287,6 +1297,17 @@ static void padGovernA750()
             //   keep the Android-like 366 MHz (lvl 3) cap to prevent thermal pre-heat.
             const bool uiHeavyAnim = highRateAnim ||
                 (activeDisplaySwaps && (sumOver8 >= 1u || over8Delta >= 1u || avgPct >= 15u));
+            const unsigned hrTarget = (gpuLoadedForBoost || uiHeavyAnim)
+                ? pad_a750::highRefreshFenceMissTarget(
+                    activePanelHz, temperature, ecoOrLpm, level, ceiling,
+                    fenceMissDelta, sumFenceMiss, sumOver8, avgPct)
+                : 0u;
+            if (hrTarget > 0u && fenceMissDelta >= 1u) {
+                hrFenceHold8Until = now + uiAnimHoldAbs;
+                if (hrTarget >= 10u) {
+                    hrFenceHold10Until = now + uiAnimHoldAbs;
+                }
+            }
             if (!gpuLoadedForBoost && !uiHeavyAnim) {
                 const unsigned lightMissCap = ceiling >= 3u ? 3u : ceiling;
                 if (level < lightMissCap) {
@@ -1295,24 +1316,27 @@ static void padGovernA750()
                     stepCooldownNs = 0;
                 }
             } else if (!gpuLoadedForBoost && uiHeavyAnim) {
-                const unsigned uiTarget = ((sumOver8 >= 1u || sumFenceMiss >= 2u) && ceiling >= 10u)
+                const unsigned baseUiTarget = ((sumOver8 >= 1u || sumFenceMiss >= 2u) && ceiling >= 10u)
                     ? 10u
                     : (ceiling >= 8u ? 8u : ceiling);
+                const unsigned uiTarget = hrTarget > baseUiTarget ? hrTarget : baseUiTarget;
                 if (level < uiTarget) {
                     __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                     target = uiTarget;
                     stepCooldownNs = 0;
                 }
             } else if (fenceMissDelta >= 1u) {
-                const unsigned bump = (level < 8u && ceiling >= 8u)
+                const unsigned baseBump = (level < 8u && ceiling >= 8u)
                     ? 8u
                     : ((sumFenceMiss >= 2u) ? ceiling : (level + 2u <= ceiling ? level + 2u : ceiling));
+                const unsigned bump = hrTarget > baseBump ? hrTarget : baseBump;
                 if (level < bump) __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = bump > level ? bump : level;
                 stepCooldownNs = 0;
-            } else if (level < 8u && ceiling >= 8u) {
+            } else if (level < (hrTarget > 8u ? hrTarget : (ceiling >= 8u ? 8u : ceiling))) {
+                const unsigned minMissLvl = hrTarget > 8u ? hrTarget : (ceiling >= 8u ? 8u : ceiling);
                 __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
-                target = 8u;
+                target = minMissLvl;
                 stepCooldownNs = 0;
             } else if (level < ceiling && stepCooldownNs >= 24000000ull && sumFenceMiss >= 2u) {
                 __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
@@ -1421,7 +1445,7 @@ static void padGovernA750()
             // While display is actively compositing (displayBound), keep GPU in the cool
             // 500-680 MHz efficiency band proportional to actual load rather than pinning
             // 770-903 MHz during light desktop scrolling.
-            const unsigned uiFloor = uiAnimBoostActive
+            const unsigned baseUiFloor = uiAnimBoostActive
                 ? ((avgPct >= 45u && ceiling >= 10u)
                     ? 10u
                     : ((sumOver8 >= 1u && ceiling >= 9u)
@@ -1438,6 +1462,13 @@ static void padGovernA750()
                         : ((avgPct >= 36u && ceiling >= 5u)
                             ? 5u
                             : (((avgPct >= 24u || percent >= 40u) && ceiling >= 3u) ? 3u : lightFloor))));
+            const unsigned hrFenceFloor = (uiAnimBoostActive && highRefreshPanel &&
+                                           temperature < 750 && !ecoOrLpm)
+                ? ((now < hrFenceHold10Until)
+                    ? (ceiling >= 10u ? 10u : ceiling)
+                    : ((now < hrFenceHold8Until) ? (ceiling >= 8u ? 8u : ceiling) : 0u))
+                : 0u;
+            const unsigned uiFloor = hrFenceFloor > baseUiFloor ? hrFenceFloor : baseUiFloor;
             const unsigned floorLvl = displayBound ? uiFloor : 1u;
             const uint64_t downHoldNs = displayBound
                 ? ((uiAnimBoostActive || highRateAnim)
@@ -1542,6 +1573,8 @@ static void padGovernA750()
         if (sleepNow) {
             target = 1u;
             quiet = 0;
+            hrFenceHold8Until = 0;
+            hrFenceHold10Until = 0;
         }
         if (observed) {
             window += ns;

@@ -24,6 +24,12 @@ struct Video {
 struct Ubwc {
     bool active;
     uint32_t pixelOffset, pixelPitch, flagPitch, totalBytes;
+    constexpr bool operator==(const Ubwc &o) const {
+        if (active != o.active) return false;
+        if (!active) return true;
+        return pixelOffset == o.pixelOffset && pixelPitch == o.pixelPitch &&
+               flagPitch == o.flagPitch && totalBytes == o.totalBytes;
+    }
 };
 
 // A route is a pure function of the active layers, geometry and formats.

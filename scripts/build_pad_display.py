@@ -1624,6 +1624,11 @@ __attribute__((weak,visibility("hidden"))) void native_gpu_trace_record(uint32_t
     tracked_sources = [board_source, TREE / "scripts/build_pad_display.py", display_abi_path]
     if provider_objects:
         tracked_sources.append(ethernet_probe)
+    board_inputs = [
+        DEVICE / "package/PadCpuFreq.cpp",
+        DEVICE / "package/PadCpuFreqPolicy.h",
+        DEVICE / "package/PadDp.cpp",
+    ]
     gop_evidence = DEVICE / "evidence/direct-ufs-gop-device.json"
     observed = json.loads(gop_evidence.read_text()) if gop_evidence.is_file() else {}
     report = dict(kernelcache_sha256=abi["kernelcache_sha256"],
@@ -1637,6 +1642,8 @@ __attribute__((weak,visibility("hidden"))) void native_gpu_trace_record(uint32_t
                   digital_mode_source_sha256=hashlib.sha256(board_mode.read_bytes()).hexdigest(),
                   source_sha256={str(path.relative_to(TREE) if path.is_relative_to(TREE) else path.relative_to(DEVICE)): hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in tracked_sources},
+                  board_inputs_sha256={str(path.relative_to(DEVICE)): hashlib.sha256(path.read_bytes()).hexdigest()
+                                       for path in board_inputs},
                   archive=str(archive.relative_to(TREE)),
                   dpu_inputs_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
                     [*sorted((DEVICE / "package").glob("PadDpu*")), DEVICE / "scripts/prepare_pad_dpu.py"]},

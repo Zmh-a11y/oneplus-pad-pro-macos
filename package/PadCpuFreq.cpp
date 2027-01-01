@@ -557,8 +557,14 @@ void governorThread(void *, wait_result_t) {
     if (&armcpu_pad_sgi_probe) {
         armcpu_pad_sgi_probe(nullptr, 0);
     }
+    /* 确认调度线程已接管温控与动态调频后再第一时间解除固件冷态 480/499 MHz 瓶颈。 */
+    IOLockLock(gLock);
+    initEnabledWindows(true);
+    IOLockUnlock(gLock);
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = mach_absolute_time();
+    const uint64_t bootBoostStart = lastT;
+    bool bootBoostDone = false;
     for (unsigned c = 0; c < kCpus; ++c) {
         lastIdle[c] = opd2404_cpu_idle_mach ? opd2404_cpu_idle_mach(static_cast<int>(c)) : 0;
     }
@@ -843,6 +849,13 @@ void governorThread(void *, wait_result_t) {
         const bool warmUiGpu = !activeGaming && framing && (!gpuSampleValid || gpuBusyPct >= 25u);
         const bool lpmActive = lpmMode;
         const bool perfBoost = (!lpmActive && perfProfile == 2);
+        uint64_t bootElapsedNs = 0;
+        if (t > bootBoostStart) absolutetime_to_nanoseconds(t - bootBoostStart, &bootElapsedNs);
+        if (dispAsleep || bootElapsedNs >= pad_cpufreq::kBootBoostWindowNs) {
+            bootBoostDone = true;
+        }
+        const bool bootBoost = !bootBoostDone && !dispAsleep && !activeGaming &&
+            pad_cpufreq::bootBoostActive(bootElapsedNs, maxCpuTempMc, ecoMode);
         const int lpmCapMHzRaw = __atomic_load_n(&opd2404_cpu_lpm_max_mhz, __ATOMIC_ACQUIRE);
         const uint32_t lpmBigCapKHz = (lpmActive && lpmCapMHzRaw > 0)
             ? static_cast<uint32_t>(lpmCapMHzRaw) * 1000u : 0u;
@@ -988,6 +1001,16 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t sbKHz = static_cast<uint32_t>(
                         (static_cast<uint64_t>(l.khz[l.count - 1]) * sbPct) / 100u);
                     while (want + 1 < l.count && l.khz[want] < sbKHz) {
+                        ++want;
+                    }
+                }
+            }
+            if (bootBoost) {
+                const unsigned bbPct = pad_cpufreq::bootBoostClusterFloorPct(d);
+                if (bbPct > 0u) {
+                    const uint32_t bbKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * bbPct) / 100u);
+                    while (want + 1 < l.count && l.khz[want] < bbKHz) {
                         ++want;
                     }
                 }
@@ -1163,7 +1186,7 @@ void governorThread(void *, wait_result_t) {
             khzNs[d] += static_cast<uint64_t>(l.khz[cur[d]]) / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
         }
-        fastPoll = framing || uiDeadlineBoost || humanInputBoost || storageIowaitBoost || maxPBusy >= 500;
+        fastPoll = framing || uiDeadlineBoost || humanInputBoost || storageIowaitBoost || bootBoost || maxPBusy >= 500;
         // Migration-invariant total P-core utilization (sumPBusy == 1000 even if a 1T workload
         // migrates across d2 and d3 splitting ewmaBusy 500/500). Smoothly ramp busPBusy from
         // blendedPBusy to sumPBusy over [350..650] on pure-CPU workloads so 1T/2T bursts never
@@ -1215,6 +1238,10 @@ void governorThread(void *, wait_result_t) {
                         : 60u;
                     const unsigned uiL3 = ((gL3Levels.count - 1) * uiL3Pct) / 100u;
                     if (wantL3 < uiL3) wantL3 = uiL3;
+                }
+                if (bootBoost) {
+                    const unsigned bbL3 = ((gL3Levels.count - 1) * pad_cpufreq::kBootBoostL3Pct) / 100u;
+                    if (wantL3 < bbL3) wantL3 = bbL3;
                 }
                 if (warmUiGpu && gL3Levels.count > 8) {
                     // Keep L3 off the 2035 MHz max-voltage rail during warm GPU+UI compositing
@@ -1380,6 +1407,9 @@ void governorThread(void *, wait_result_t) {
                 if (uiDeadlineBoost && maxCpuTempMc < 86000) {
                     const unsigned uiMinDdr = (maxPBusy >= 400u) ? 5u : 4u;
                     if (wantDdr < uiMinDdr) wantDdr = uiMinDdr;
+                }
+                if (bootBoost && wantDdr < pad_cpufreq::kBootBoostMinDdrLevel) {
+                    wantDdr = pad_cpufreq::kBootBoostMinDdrLevel;
                 }
                 if (warmUiGpu) {
                     // Avoid pinning DDR lvl 8-9 + ACV perfmode during warm GPU+UI compositing

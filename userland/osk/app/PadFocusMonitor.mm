@@ -615,6 +615,13 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
     _lastExternalTapUpSec = tapSec;
     const BOOL insideFocusedBox = [self pointHitsCachedFocusedField:loc];
     const BOOL insideDismissExempt = [self pointHitsStrictDismissExemptRect:loc];
+    BOOL insideMenuBar = NO;
+    for (NSScreen *scr in NSScreen.screens) {
+        if (NSPointInRect(loc, scr.frame) && loc.y >= NSMaxY(scr.visibleFrame)) {
+            insideMenuBar = YES;
+            break;
+        }
+    }
     if (!AXIsProcessTrusted()) {
         // 刚由按下事件或直触触发强制重唤起时，跳过本次抬手的外点自动收起竞态
         if ((tapSec - _lastForceReopenSec) < kManualDismissCooldownSec) {
@@ -629,7 +636,8 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
             [self probeFocusedElementAsyncForceReopen:YES];
             return;
         }
-        if ([self.delegate focusMonitorCanAutoDismissOnExternalTap:self] && !insideDismissExempt) {
+        if ([self.delegate focusMonitorCanAutoDismissOnExternalTap:self] &&
+            !insideDismissExempt && !insideMenuBar) {
             const uint64_t tapEpoch = _focusEpoch;
             __weak __typeof__(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)),

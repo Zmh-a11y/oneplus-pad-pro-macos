@@ -231,6 +231,9 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     unsigned _rxHistCount;
     double _txHist[OPD2404_SPARKLINE_CAP];
     unsigned _txHistCount;
+
+    BOOL _hasSmoothCpuTemp;
+    int _smoothCpuTempDeciC;
 }
 
 - (instancetype)init {
@@ -668,6 +671,13 @@ static inline BOOL CaihongInterfaceIsUsbBacked(const char *ifname) {
     NSString *thermalRaw = CaihongReadSysctlString("hw.opd2404_thermal_status", 2048);
     if (thermalRaw) {
         opd2404_parse_thermal_summary(thermalRaw.UTF8String, &snap->thermal);
+    }
+    if (snap->thermal.has_cpu) {
+        int smoothed = opd2404_smooth_temp_deci_c(
+            _smoothCpuTempDeciC, _hasSmoothCpuTemp ? true : false, snap->thermal.cpu_deci_c);
+        _smoothCpuTempDeciC = smoothed;
+        _hasSmoothCpuTemp = YES;
+        snap->thermal.cpu_deci_c = smoothed;
     }
     snap->cpuTempLevel = snap->thermal.has_cpu
         ? opd2404_classify_temp_level(snap->thermal.cpu_deci_c, false)

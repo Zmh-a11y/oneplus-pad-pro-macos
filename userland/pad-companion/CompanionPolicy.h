@@ -18,10 +18,20 @@
 #define OPD2404_ROTATE_NOTIFY_NAME       "org.opd2404.rotated.prefs"
 #define OPD2404_ROTATE_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
 
-#define OPD2404_OSK_PREFS_DOMAIN         "org.opd2404.osk"
-#define OPD2404_OSK_PREFS_MODE_KEY       "OskMode"
-#define OPD2404_OSK_NOTIFY_NAME          "org.opd2404.osk.prefs"
-#define OPD2404_OSK_MODE_NOTIFY_NAME     "org.opd2404.osk.mode"
+#define OPD2404_OSK_PREFS_DOMAIN          "org.opd2404.osk"
+#define OPD2404_OSK_PREFS_MODE_KEY        "OskMode"
+#define OPD2404_OSK_PREFS_LAYOUT_KEY      "TouchKeyboardLayout"
+#define OPD2404_OSK_PREFS_STYLE_KEY       "TouchKeyboardStyle"
+#define OPD2404_OSK_PREFS_TOUCH_VIS_KEY   "TouchKeyboardRestoreVisible"
+#define OPD2404_OSK_PREFS_SYS_DESIRED_KEY "SystemOskDesired"
+#define OPD2404_OSK_NOTIFY_NAME           "org.opd2404.osk.prefs"
+#define OPD2404_OSK_MODE_NOTIFY_NAME      "org.opd2404.osk.mode"
+
+/* 规范化半屏触控键盘形态键值，确保与 org.opd2404.osk 权威配置域同源 */
+static inline const char *opd2404_companion_normalize_osk_layout(const char *mode_key) {
+    if (mode_key && strcmp(mode_key, "floating") == 0) return "floating";
+    return "docked";
+}
 
 /* 与 userland/osk/OskPolicy.h 中 PadOskPresentationCommand 数值严格保持一致 */
 enum PadCompanionOskPresentationCommand {
@@ -70,6 +80,7 @@ static inline uint64_t opd2404_osk_command_for_mode_key(const char *mode_key) {
 #define OPD2404_COMPANION_PREF_EXPAND_DETAILS  "PanelExpandDetails"
 #define OPD2404_COMPANION_PREF_REFRESH_SEC     "RefreshIntervalSec"
 #define OPD2404_COMPANION_PREF_FIT_WINDOWS     "AutoFitRotatedWindows"
+#define OPD2404_COMPANION_PREF_REOPEN_WINDOWS  "ReopenWindowsOnRelogin"
 #define OPD2404_COMPANION_PREF_OSK_LAYOUT      "OskPreferredLayout"
 #define OPD2404_COMPANION_PREF_AUTO_SLEEP_SEC  "AutoSleepDelaySec"
 #define OPD2404_AUTO_SLEEP_NOTIFY_NAME         "org.opd2404.powerd.autoSleep"
@@ -219,9 +230,11 @@ static inline bool opd2404_classify_trackpad(const char *accel_type, const char 
 
 typedef struct {
     bool has_cpu;
-    int cpu_deci_c;       /* CPU 各簇中最高实时温度（十分之一摄氏度） */
+    int cpu_deci_c;         /* CPU 核心综合温度（按核心数加权平均，十分之一摄氏度） */
+    bool has_cpu_hotspot;
+    int cpu_hotspot_deci_c; /* CPU 各簇最高热点温度（十分之一摄氏度） */
     bool has_gpu;
-    int gpu_deci_c;       /* GPU 实时温度（十分之一摄氏度） */
+    int gpu_deci_c;         /* GPU 实时温度（十分之一摄氏度） */
 } PadThermalSummary;
 
 typedef struct {
@@ -275,28 +288,65 @@ static inline bool opd2404_find_thermal_group_deci(const char *report, const cha
     return false;
 }
 
-/* 解析 hw.opd2404_thermal_status 中 d0..d3/cpuss/gpu 实时温度 */
+/* 解析 hw.opd2404_thermal_status 中 d0..d3/cpuss/gpu 实时温度：
+ * 主 CPU 温度采用 SM8650 四簇按核数加权平均（2E+2P+1X+3P），缺失时回退 cpuss，
+ * 避免单个超大核瞬时热点尖峰拉高整体显示；各簇最高热点同步保留在 cpu_hotspot_deci_c。 */
 static inline bool opd2404_parse_thermal_summary(const char *report, PadThermalSummary *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!report) return false;
 
-    static const char *const cpu_keys[5] = { "d0", "d1", "d2", "d3", "cpuss" };
-    for (int i = 0; i < 5; ++i) {
+    static const char *const cluster_keys[4] = { "d0", "d1", "d2", "d3" };
+    static const int cluster_weights[4] = { 2, 2, 1, 3 };
+    int weighted_sum = 0;
+    int weight_total = 0;
+
+    for (int i = 0; i < 4; ++i) {
         int val = 0;
-        if (opd2404_find_thermal_group_deci(report, cpu_keys[i], &val)) {
-            if (!out->has_cpu || val > out->cpu_deci_c) {
-                out->has_cpu = true;
-                out->cpu_deci_c = val;
+        if (opd2404_find_thermal_group_deci(report, cluster_keys[i], &val)) {
+            weighted_sum += val * cluster_weights[i];
+            weight_total += cluster_weights[i];
+            if (!out->has_cpu_hotspot || val > out->cpu_hotspot_deci_c) {
+                out->has_cpu_hotspot = true;
+                out->cpu_hotspot_deci_c = val;
             }
         }
     }
+
+    int cpuss_val = 0;
+    bool has_cpuss = opd2404_find_thermal_group_deci(report, "cpuss", &cpuss_val);
+    if (has_cpuss) {
+        if (!out->has_cpu_hotspot || cpuss_val > out->cpu_hotspot_deci_c) {
+            out->has_cpu_hotspot = true;
+            out->cpu_hotspot_deci_c = cpuss_val;
+        }
+    }
+
+    if (weight_total > 0) {
+        out->has_cpu = true;
+        out->cpu_deci_c = (weighted_sum >= 0)
+            ? ((weighted_sum + weight_total / 2) / weight_total)
+            : ((weighted_sum - weight_total / 2) / weight_total);
+    } else if (has_cpuss) {
+        out->has_cpu = true;
+        out->cpu_deci_c = cpuss_val;
+    }
+
     int gpu_val = 0;
     if (opd2404_find_thermal_group_deci(report, "gpu", &gpu_val)) {
         out->has_gpu = true;
         out->gpu_deci_c = gpu_val;
     }
     return out->has_cpu || out->has_gpu;
+}
+
+/* 连续采样温度一阶指数平滑，抑制瞬时毛刺跳变 */
+static inline int opd2404_smooth_temp_deci_c(int prev_deci_c, bool has_prev, int raw_deci_c) {
+    if (!has_prev || raw_deci_c <= -400 || raw_deci_c >= 1500) return raw_deci_c;
+    int diff = raw_deci_c - prev_deci_c;
+    if (diff > 250 || diff < -250) return raw_deci_c;
+    int num = prev_deci_c * 6 + raw_deci_c * 4;
+    return (num >= 0) ? ((num + 5) / 10) : ((num - 5) / 10);
 }
 
 static inline bool opd2404_find_int_field(const char *report, const char *key, long *out_val) {
@@ -1738,4 +1788,14 @@ static inline bool opd2404_powerd_parse_status_reply(const char *reply, PadPower
     }
     return any;
 }
+/* 判断窗口是否为应用常规可见窗口（排除菜单栏、状态浮窗与 1x1 占位窗口） */
+static inline bool opd2404_window_is_regular_visible(int layer, double width, double height) {
+    return layer == 0 && width >= 80.0 && height >= 80.0;
+}
+
+/* 仅清理已关闭所有可见窗口、仅在后台残留的系统日历进程，避免下次登录被 TAL 误拉起并弹出空白主窗 */
+static inline bool opd2404_should_terminate_windowless_calendar(bool is_running, bool has_visible_window) {
+    return is_running && !has_visible_window;
+}
+
 #endif /* OPD2404_COMPANION_POLICY_H */

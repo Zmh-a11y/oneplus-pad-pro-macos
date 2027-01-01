@@ -46,44 +46,53 @@
 #endif
 
 static NSString *PadCurrentProjectVersion(void) {
-    io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
-    if (chosen != IO_OBJECT_NULL) {
-        CFTypeRef raw = IORegistryEntryCreateCFProperty(chosen, CFSTR("opd2404-project-version"),
-                                                        kCFAllocatorDefault, 0);
-        IOObjectRelease(chosen);
-        if (raw) {
-            id obj = CFBridgingRelease(raw);
-            NSString *ver = nil;
-            if ([obj isKindOfClass:[NSData class]]) {
-                NSData *data = (NSData *)obj;
-                const char *bytes = (const char *)data.bytes;
-                size_t len = data.length;
-                while (len > 0 && bytes[len - 1] == '\0') --len;
-                if (len > 0) {
-                    ver = [[NSString alloc] initWithBytes:bytes length:len encoding:NSASCIIStringEncoding];
+    static NSString *cachedVer = nil;
+    static dispatch_once_t verOnce;
+    dispatch_once(&verOnce, ^{
+        io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+        if (chosen != IO_OBJECT_NULL) {
+            CFTypeRef raw = IORegistryEntryCreateCFProperty(chosen, CFSTR("opd2404-project-version"),
+                                                            kCFAllocatorDefault, 0);
+            IOObjectRelease(chosen);
+            if (raw) {
+                id obj = CFBridgingRelease(raw);
+                NSString *ver = nil;
+                if ([obj isKindOfClass:[NSData class]]) {
+                    NSData *data = (NSData *)obj;
+                    const char *bytes = (const char *)data.bytes;
+                    size_t len = data.length;
+                    while (len > 0 && bytes[len - 1] == '\0') --len;
+                    if (len > 0) {
+                        ver = [[NSString alloc] initWithBytes:bytes length:len encoding:NSASCIIStringEncoding];
+                    }
+                } else if ([obj isKindOfClass:[NSString class]]) {
+                    ver = (NSString *)obj;
                 }
-            } else if ([obj isKindOfClass:[NSString class]]) {
-                ver = (NSString *)obj;
-            }
-            if (ver.length > 0) {
-                ver = [ver stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if ([ver hasPrefix:@"v"] && ver.length > 1) {
-                    ver = [ver substringFromIndex:1];
-                }
-                const char *cstr = ver.UTF8String;
-                PadGhPart core[3];
-                const char *pre = NULL;
-                if (cstr && padGhVersion(cstr, core, &pre)) {
-                    return ver;
+                if (ver.length > 0) {
+                    ver = [ver stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if ([ver hasPrefix:@"v"] && ver.length > 1) {
+                        ver = [ver substringFromIndex:1];
+                    }
+                    const char *cstr = ver.UTF8String;
+                    PadGhPart core[3];
+                    const char *pre = NULL;
+                    if (cstr && padGhVersion(cstr, core, &pre)) {
+                        cachedVer = ver;
+                    }
                 }
             }
         }
-    }
-    NSString *bundleVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    if ([bundleVer isKindOfClass:[NSString class]] && bundleVer.length > 0) {
-        return bundleVer;
-    }
-    return @OPD2404_PROJECT_VERSION;
+        if (!cachedVer) {
+            NSString *bundleVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+            if ([bundleVer isKindOfClass:[NSString class]] && bundleVer.length > 0) {
+                cachedVer = bundleVer;
+            }
+        }
+        if (!cachedVer) {
+            cachedVer = @OPD2404_PROJECT_VERSION;
+        }
+    });
+    return cachedVer;
 }
 
 #define PAD_BOOTD_SOCK_PATH "/private/var/run/opd2404-boot.sock"
@@ -94,6 +103,8 @@ static NSString *PadCurrentProjectVersion(void) {
 
 /* 私有 CoreGraphics/IOKit 与 ApplicationServices AX 符号通过 dlsym 动态解析，保证仅依赖标准 AppKit/Foundation/IOKit */
 typedef const void *(*PadCGEventCopyIOHIDEventFn)(CGEventRef event);
+typedef CFArrayRef (*PadCGWindowListCopyWindowInfoFn)(uint32_t option, uint32_t relativeToWindow);
+typedef Boolean (*PadCGRectMakeWithDictFn)(CFDictionaryRef dict, CGRect *rect);
 typedef uint64_t (*PadIOHIDEventGetSenderIDFn)(const void *hidEvent);
 typedef double (*PadIOHIDEventGetFloatValueFn)(const void *hidEvent, uint32_t field);
 typedef void (*PadIOHIDEventSetFloatValueFn)(const void *hidEvent, uint32_t field, double value);
@@ -117,6 +128,8 @@ typedef Boolean (*PadAXValueGetValueFn)(PadAXValueRef value, uint32_t theType, v
 typedef PadAXValueRef (*PadAXValueCreateFn)(uint32_t theType, const void *valuePtr);
 
 static PadCGEventCopyIOHIDEventFn           gCopyHidEvent = NULL;
+static PadCGWindowListCopyWindowInfoFn      gCopyWindowListInfo = NULL;
+static PadCGRectMakeWithDictFn              gRectFromDict = NULL;
 static PadIOHIDEventGetSenderIDFn           gGetSenderID = NULL;
 static PadIOHIDEventGetFloatValueFn         gGetHidFloat = NULL;
 static PadIOHIDEventSetFloatValueFn         gSetHidFloat = NULL;
@@ -135,6 +148,8 @@ static void PadLoadDynamicSymbols(void) {
         void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL);
         if (cg) {
             gCopyHidEvent = (PadCGEventCopyIOHIDEventFn)dlsym(cg, "CGEventCopyIOHIDEvent");
+            gCopyWindowListInfo = (PadCGWindowListCopyWindowInfoFn)dlsym(cg, "CGWindowListCopyWindowInfo");
+            gRectFromDict = (PadCGRectMakeWithDictFn)dlsym(cg, "CGRectMakeWithDictionaryRepresentation");
         }
         void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
         if (io) {
@@ -690,17 +705,25 @@ static NSString *PadChargerSummaryText(const PadBatteryMetrics *m, const PadChar
 }
 
 
+static BOOL PadOskFocusModeEnabled(void);
+
 /* 触控键盘发布实际可见性及进程号，进程退出后不沿用旧状态。 */
 static BOOL PadOskVisible(void) {
-    int token = -1;
-    uint64_t value = 0;
-    if (notify_register_check("org.opd2404.touchkeyboard.visible", &token) == NOTIFY_STATUS_OK) {
-        uint32_t result = notify_get_state(token, &value);
-        notify_cancel(token);
-        if (result == NOTIFY_STATUS_OK && (value & 1u)) {
+    if (PadOskFocusModeEnabled() && access(PAD_TOUCH_IME_PATH, F_OK) == 0) {
+        static int visToken = -1;
+        static dispatch_once_t visTokenOnce;
+        dispatch_once(&visTokenOnce, ^{
+            int tok = -1;
+            if (notify_register_check("org.opd2404.touchkeyboard.visible", &tok) == NOTIFY_STATUS_OK) {
+                visToken = tok;
+            }
+        });
+        uint64_t value = 0;
+        if (visToken >= 0 && notify_get_state(visToken, &value) == NOTIFY_STATUS_OK && (value & 1u)) {
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)(value >> 1)];
             if ([app.bundleIdentifier isEqualToString:@"org.opd2404.inputmethod.touchkeyboard"]) return YES;
         }
+        return NO;
     }
     static Boolean (*isEnabled)(void);
     static dispatch_once_t onceToken;
@@ -709,6 +732,7 @@ static BOOL PadOskVisible(void) {
                           RTLD_LAZY | RTLD_LOCAL);
         if (ua) isEnabled = (Boolean (*)(void))dlsym(ua, "UAVirtualKeyboardIsEnabled");
     });
+    CFPreferencesAppSynchronize(CFSTR("com.apple.universalaccess"));
     return isEnabled && isEnabled();
 }
 
@@ -727,8 +751,46 @@ static BOOL PadSetOskFocusModeEnabled(BOOL focusMode) {
     CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREFS_MODE_KEY),
                              focusMode ? CFSTR("focus") : CFSTR("always"),
                              CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    if (!focusMode) {
+        /* 切回系统虚拟键盘时默认立即启用并记忆开启意图 */
+        CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREFS_SYS_DESIRED_KEY),
+                                 kCFBooleanTrue,
+                                 CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    }
     return CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN)) &&
            notify_post(OPD2404_OSK_NOTIFY_NAME) == NOTIFY_STATUS_OK;
+}
+
+static NSString *PadReadOskLayoutMode(void) {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    id raw = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREFS_LAYOUT_KEY),
+                                                         CFSTR(OPD2404_OSK_PREFS_DOMAIN)));
+    if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
+        const char *norm = opd2404_companion_normalize_osk_layout(((NSString *)raw).UTF8String);
+        return [NSString stringWithUTF8String:norm];
+    }
+    NSString *legacy = [[NSUserDefaults standardUserDefaults] stringForKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
+    if (legacy.length > 0) {
+        const char *norm = opd2404_companion_normalize_osk_layout(legacy.UTF8String);
+        CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREFS_LAYOUT_KEY),
+                                 strcmp(norm, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
+                                 CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+        CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+        return [NSString stringWithUTF8String:norm];
+    }
+    return @"docked";
+}
+
+static NSString *PadWriteOskLayoutMode(NSString *modeKey) {
+    const char *norm = opd2404_companion_normalize_osk_layout(modeKey.UTF8String);
+    NSString *normalized = [NSString stringWithUTF8String:norm];
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREFS_LAYOUT_KEY),
+                             strcmp(norm, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
+                             CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    [[NSUserDefaults standardUserDefaults] setObject:normalized forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
+    notify_post(OPD2404_OSK_NOTIFY_NAME);
+    return normalized;
 }
 
 static BOOL PadAutoRotateIsLocked(void) {
@@ -1509,6 +1571,136 @@ static void PadPostOskLayoutMode(NSString *modeKey) {
     }
 }
 
+static BOOL PadReadReopenWindowsPref(void) {
+    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+    CFTypeRef raw = CFPreferencesCopyAppValue(CFSTR(OPD2404_COMPANION_PREF_REOPEN_WINDOWS),
+                                              CFSTR(PAD_COMPANION_ID));
+    if (raw != NULL) {
+        id obj = CFBridgingRelease(raw);
+        return [obj respondsToSelector:@selector(boolValue)] ? ([obj boolValue] ? YES : NO) : NO;
+    }
+    return NO;
+}
+
+static void PadWriteReopenWindowsPref(BOOL reopenWindows) {
+    CFPreferencesSetAppValue(CFSTR(OPD2404_COMPANION_PREF_REOPEN_WINDOWS),
+                             reopenWindows ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(PAD_COMPANION_ID));
+    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@OPD2404_COMPANION_PREF_REOPEN_WINDOWS];
+}
+
+static void PadApplyReloginReopenPreference(BOOL reopenWindows) {
+    CFBooleanRef flag = reopenWindows ? kCFBooleanTrue : kCFBooleanFalse;
+    CFPreferencesSetValue(CFSTR("TALLogoutSavesState"),
+                          flag,
+                          CFSTR("com.apple.loginwindow"),
+                          kCFPreferencesCurrentUser,
+                          kCFPreferencesAnyHost);
+    CFPreferencesSetValue(CFSTR("LoginwindowLaunchesRelaunchApps"),
+                          flag,
+                          CFSTR("com.apple.loginwindow"),
+                          kCFPreferencesCurrentUser,
+                          kCFPreferencesAnyHost);
+    CFPreferencesSynchronize(CFSTR("com.apple.loginwindow"),
+                             kCFPreferencesCurrentUser,
+                             kCFPreferencesAnyHost);
+    if (!reopenWindows) {
+        /* 同时清空 ByHost 域下的历史 TAL 重开列表，防止硬关机回退后残留旧应用记录 */
+        CFPreferencesSetValue(CFSTR("TALAppsToRelaunchAtLogin"),
+                              NULL,
+                              CFSTR("com.apple.loginwindow"),
+                              kCFPreferencesCurrentUser,
+                              kCFPreferencesCurrentHost);
+        CFPreferencesSynchronize(CFSTR("com.apple.loginwindow"),
+                                 kCFPreferencesCurrentUser,
+                                 kCFPreferencesCurrentHost);
+    }
+}
+
+static NSArray<NSNumber *> *PadTerminateWindowlessCalendarIfNeeded(void) {
+    PadLoadDynamicSymbols();
+    if (!gCopyWindowListInfo || !gRectFromDict) return @[];
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.iCal"];
+    if (!apps.count) return @[];
+    /* 使用 kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements（0 | 16）覆盖最小化及其他 Space，防止误杀 */
+    NSArray *windows = CFBridgingRelease(gCopyWindowListInfo((1u << 4), 0u));
+    if (![windows isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+    for (NSRunningApplication *app in apps) {
+        if (app.terminated || app.isHidden) continue;
+        pid_t pid = app.processIdentifier;
+        BOOL hasVisibleWindow = NO;
+        for (id entry in windows) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *info = (NSDictionary *)entry;
+            NSNumber *ownerPid = info[@"kCGWindowOwnerPID"];
+            if (![ownerPid isKindOfClass:[NSNumber class]] || ownerPid.intValue != (int)pid) continue;
+            NSNumber *layerNum = info[@"kCGWindowLayer"];
+            NSDictionary *boundsDict = info[@"kCGWindowBounds"];
+            CGRect bounds = CGRectZero;
+            if ([boundsDict isKindOfClass:[NSDictionary class]] &&
+                gRectFromDict((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+                int layer = [layerNum isKindOfClass:[NSNumber class]] ? layerNum.intValue : -1;
+                if (opd2404_window_is_regular_visible(layer, bounds.size.width, bounds.size.height)) {
+                    hasVisibleWindow = YES;
+                    break;
+                }
+            }
+        }
+        if (opd2404_should_terminate_windowless_calendar(YES, hasVisibleWindow ? true : false)) {
+            [app terminate];
+            if (pid > 0) [pids addObject:@((int)pid)];
+        }
+    }
+    return pids;
+}
+
+/* 在后台线程通过 POSIX kill(pid, 0) 实时等待无窗残留日历退出，绝不阻塞主线程 RunLoop */
+static void PadWaitPidsExitBriefly(NSArray<NSNumber *> *pids) {
+    if (!pids.count) return;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        BOOL allGone = YES;
+        for (NSNumber *num in pids) {
+            pid_t pid = (pid_t)num.intValue;
+            if (pid <= 0) continue;
+            if (kill(pid, 0) == 0 || errno != ESRCH) {
+                allGone = NO;
+                break;
+            }
+        }
+        if (allGone) break;
+        usleep(20000);
+    }
+}
+
+static BOOL PadTriggerGracefulLoginwindowPower(BOOL powerOff) {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/bin/osascript";
+    /* 使用 kAEShutDown (aevtshut) / kAERestart (aevtrest) 执行无二次弹窗优雅关机/重启 */
+    NSString *script = powerOff
+        ? @"tell application \"loginwindow\" to \u00abevent aevtshut\u00bb"
+        : @"tell application \"loginwindow\" to \u00abevent aevtrest\u00bb";
+    task.arguments = @[@"-e", script];
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try {
+        [task launch];
+    } @catch (NSException *ex) {
+        (void)ex;
+        return NO;
+    }
+    for (int i = 0; i < 60 && task.isRunning; ++i) {
+        usleep(50000);
+    }
+    if (task.isRunning) {
+        [task terminate];
+        return NO;
+    }
+    return task.terminationStatus == 0;
+}
+
 /* 滚动事件发送者分类缓存（16 槽环形缓存，避免每次滚轮都遍历 IORegistry） */
 typedef struct {
     uint64_t sender_id;
@@ -1701,7 +1893,12 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, assign) BOOL disableAutoUpdateCheck;
 @property (nonatomic, assign) BOOL autoFitRotatedWindows;
 @property (nonatomic, copy) NSString *oskLayoutMode;
+@property (nonatomic, assign) int oskPrefsNotifyToken;
 @property (nonatomic, strong) dispatch_queue_t axQueue;
+@property (nonatomic, strong) id<NSObject> popoverActivity;
+@property (nonatomic, strong) id popoverGlobalClickMonitor;
+@property (nonatomic, assign) BOOL pendingStatusBarRenderAfterScroll;
+@property (nonatomic, assign) BOOL initialPanelPrimed;
 @end
 
 typedef NS_ENUM(NSUInteger, PadPowerdSettingKey) {
@@ -1748,6 +1945,14 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
     uint64_t _powerdKeySeq[PadPowerdSettingCount];
 }
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _oskPrefsNotifyToken = -1;
+    }
+    return self;
+}
+
 - (void)loadBarDisplayPreferences {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     self.showLiveTelemetry = [d boolForKey:@OPD2404_COMPANION_PREF_SHOW_LIVE_TEXT];
@@ -1783,12 +1988,66 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
                name:NSWorkspaceDidWakeNotification object:nil];
     [ws addObserver:self selector:@selector(handleSystemWake:)
                name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+    [ws addObserver:self selector:@selector(handleSystemPowerOff:)
+               name:NSWorkspaceWillPowerOffNotification object:nil];
+    [ws addObserver:self selector:@selector(handleWorkspaceActivatedApp:)
+               name:NSWorkspaceDidActivateApplicationNotification object:nil];
+
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleApplicationResignedActive:)
+               name:NSApplicationDidResignActiveNotification
+             object:nil];
 
     [[NSDistributedNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(handleAppearanceChanged:)
                name:@"AppleInterfaceThemeChangedNotification"
              object:nil];
+}
+
+- (void)handleWorkspaceActivatedApp:(NSNotification *)note {
+    if (!self.popover.isShown || NSApp.modalWindow != nil) return;
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (app && app.processIdentifier != getpid()) {
+        [self.popover performClose:nil];
+    }
+}
+
+- (void)handleApplicationResignedActive:(NSNotification *)note {
+    (void)note;
+    if (!self.popover.isShown || self.popoverController.transitioning || NSApp.modalWindow != nil) return;
+    [self.popover performClose:nil];
+}
+
+- (void)installPopoverDismissMonitors {
+    if (self.popoverGlobalClickMonitor != nil) return;
+    __weak typeof(self) weakSelf = self;
+    self.popoverGlobalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+        (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+                                                                            handler:^(NSEvent *event) {
+        (void)event;
+        __strong typeof(weakSelf) owner = weakSelf;
+        if (!owner || !owner.popover.isShown || owner.popoverController.transitioning) return;
+        if (NSApp.modalWindow != nil) return;
+        NSPoint screenPt = [NSEvent mouseLocation];
+        NSWindow *popWin = owner.popoverController.view.window;
+        if (popWin && NSPointInRect(screenPt, popWin.frame)) return;
+        NSStatusBarButton *btn = owner.statusItem.button;
+        if (btn && btn.window) {
+            NSRect btnWinRect = [btn convertRect:btn.bounds toView:nil];
+            NSRect btnScreenRect = [btn.window convertRectToScreen:btnWinRect];
+            if (NSPointInRect(screenPt, btnScreenRect)) return;
+        }
+        [owner.popover performClose:nil];
+    }];
+}
+
+- (void)removePopoverDismissMonitors {
+    if (self.popoverGlobalClickMonitor != nil) {
+        [NSEvent removeMonitor:self.popoverGlobalClickMonitor];
+        self.popoverGlobalClickMonitor = nil;
+    }
 }
 
 - (void)handleSystemSleep:(NSNotification *)note {
@@ -1806,6 +2065,11 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
     [self.barRenderer invalidateCache];
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
+}
+
+- (void)handleSystemPowerOff:(NSNotification *)note {
+    (void)note;
+    (void)PadTerminateWindowlessCalendarIfNeeded();
 }
 
 - (void)handleAppearanceChanged:(NSNotification *)note {
@@ -2040,7 +2304,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     self.popover = [[NSPopover alloc] init];
     self.popover.contentViewController = self.popoverController;
     self.popover.behavior = NSPopoverBehaviorTransient;
-    self.popover.animates = YES;
+    self.popover.animates = NO;
     self.popover.delegate = self;
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -2088,8 +2352,21 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     } else {
         self.autoFitRotatedWindows = YES;
     }
-    NSString *savedOskLayout = [defaults stringForKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
-    self.oskLayoutMode = savedOskLayout.length > 0 ? savedOskLayout : @"docked";
+    self.oskLayoutMode = PadReadOskLayoutMode();
+    self.oskPrefsNotifyToken = -1;
+    __weak typeof(self) weakOskSelf = self;
+    int oskTok = -1;
+    if (notify_register_dispatch(OPD2404_OSK_NOTIFY_NAME, &oskTok, dispatch_get_main_queue(), ^(int token) {
+        (void)token;
+        __strong typeof(weakOskSelf) strongSelf = weakOskSelf;
+        if (!strongSelf) return;
+        strongSelf.oskLayoutMode = PadReadOskLayoutMode();
+        if (strongSelf.popover.isShown) {
+            [strongSelf pushSnapshotToPopover];
+        }
+    }) == NOTIFY_STATUS_OK) {
+        self.oskPrefsNotifyToken = oskTok;
+    }
     _scrollCtx.reverseMouse = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_MOUSE];
     _scrollCtx.reverseTrackpad = [defaults boolForKey:@OPD2404_COMPANION_PREF_REV_TRACKPAD];
     if ((_scrollCtx.reverseMouse || _scrollCtx.reverseTrackpad) && ![self syncScrollTapWithPrompt:NO]) {
@@ -2121,6 +2398,38 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     [self updateLiveTimer];
     [self refreshStatusBarTitle];
 
+    /* 登录片刻后在后台异步预采一次完整面板快照并预热初始视图树，保证首次点击即刻打开 */
+    {
+        __weak typeof(self) weakPrime = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakPrime) strongSelf = weakPrime;
+            if (!strongSelf || strongSelf.initialPanelPrimed || strongSelf.displayAsleep) return;
+            strongSelf.initialPanelPrimed = YES;
+            [strongSelf refreshBootStatus];
+            if (strongSelf.telemetryInFlight || !strongSelf.telemetryQueue) return;
+            strongSelf.telemetryInFlight = YES;
+            BOOL includeExpanded = strongSelf.expandDetails;
+            CaihongMetricsCollector *collector = strongSelf.metricsCollector;
+            dispatch_async(strongSelf.telemetryQueue, ^{
+                @autoreleasepool {
+                    CaihongTelemetrySnapshot snap;
+                    memset(&snap, 0, sizeof(snap));
+                    [collector sampleFullPanelInto:&snap includeExpanded:includeExpanded];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        __strong typeof(weakPrime) owner = weakPrime;
+                        if (!owner) return;
+                        owner.telemetryInFlight = NO;
+                        owner->_latestSnapshot = snap;
+                        if (snap.cpuTotalPct >= 0) owner.lastCpuPercent = snap.cpuTotalPct;
+                        [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
+                        [owner pushSnapshotToPopover];
+                    });
+                }
+            });
+        });
+    }
+
     /* 启动时主动探查后台是否已有进行中或刚完成的更新任务，恢复实时进度显示 */
     [self pollOtaStatus];
 
@@ -2140,14 +2449,21 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    if (self.oskPrefsNotifyToken >= 0) {
+        notify_cancel(self.oskPrefsNotifyToken);
+        self.oskPrefsNotifyToken = -1;
+    }
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
+    [self removePopoverDismissMonitors];
     [self.liveTimer invalidate];
     self.liveTimer = nil;
     [self.icloudSyncTimer invalidate];
     self.icloudSyncTimer = nil;
     [self.otaPollTimer invalidate];
     self.otaPollTimer = nil;
+    [self endPopoverInteractiveActivity];
     [self setKeepAwakeEnabled:NO persist:NO];
     [self teardownScrollTap];
 }
@@ -2370,6 +2686,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     ctrl.autoFitRotatedWindows = self.autoFitRotatedWindows;
     ctrl.oskFocusMode = PadOskFocusModeEnabled();
     ctrl.oskVisible = PadOskVisible();
+    self.oskLayoutMode = PadReadOskLayoutMode();
     ctrl.oskFloating = [self.oskLayoutMode isEqualToString:@"floating"];
     ctrl.bootStatusKnown = self.currentNextTarget.length > 0;
     ctrl.reverseMouse = _scrollCtx.reverseMouse;
@@ -2475,9 +2792,14 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
                 if (snap.cpuTotalPct >= 0) {
                     owner.lastCpuPercent = snap.cpuTotalPct;
                 }
-                [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
-                if (owner.popover.isShown && !owner.popoverController.isLiveScrolling) {
-                    [owner pushSnapshotToPopover];
+                if (owner.popover.isShown && owner.popoverController.isLiveScrolling) {
+                    owner.pendingStatusBarRenderAfterScroll = YES;
+                } else {
+                    owner.pendingStatusBarRenderAfterScroll = NO;
+                    [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
+                    if (owner.popover.isShown) {
+                        [owner pushSnapshotToPopover];
+                    }
                 }
             });
         }
@@ -2624,22 +2946,41 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     });
 }
 
+- (void)beginPopoverInteractiveActivity {
+    if (self.popoverActivity) return;
+    self.popoverActivity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                          reason:@"PadCompanion Popover Interactive"];
+}
+
+- (void)endPopoverInteractiveActivity {
+    if (!self.popoverActivity) return;
+    [[NSProcessInfo processInfo] endActivity:self.popoverActivity];
+    self.popoverActivity = nil;
+}
+
 - (void)openPopoverInCustomizeMode:(BOOL)customize {
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
+    [self beginPopoverInteractiveActivity];
+    self.initialPanelPrimed = YES;
+    self.popoverController.transitioning = NO;
+    [self.popoverController setCustomizeMode:customize];
+    /* 点击瞬间先用内存缓存快照直接就地呈现并立即弹出窗口，所有遥测与后台同步全部异步执行，避免阻塞主线程 */
+    [self pushSnapshotToPopover];
+    if (!self.popover.isShown) {
+        [NSApp activateIgnoringOtherApps:YES];
+        self.popoverController.transitioning = YES;
+        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        [self installPopoverDismissMonitors];
+    }
     if (!self.powerdInitialSyncDone) {
         [self syncPreferencesWithPowerdAllowRetry:NO];
     } else {
         [self refreshPreferencesFromPowerd];
     }
-    self.popoverController.transitioning = NO;
-    [self.popoverController setCustomizeMode:customize];
-    [self refreshPopoverAndBar];
-    if (!self.popover.isShown) {
-        [NSApp activateIgnoringOtherApps:YES];
-        self.popoverController.transitioning = YES;
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
-    }
+    [self refreshBootStatus];
+    [self refreshPopoverAndBarAsync];
     [self updateLiveTimer];
 }
 
@@ -2655,7 +2996,8 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)popoverDidShow:(NSNotification *)notification {
     (void)notification;
     self.popoverController.transitioning = NO;
-    [self.popoverController resetTransientLayoutStateAndRebuild:YES];
+    [self.popoverController resetTransientLayoutStateAndRebuild:NO];
+    [self installPopoverDismissMonitors];
     [self updateLiveTimer];
 }
 
@@ -2667,9 +3009,18 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)popoverDidClose:(NSNotification *)notification {
     self.popoverController.transitioning = NO;
     (void)notification;
+    [self removePopoverDismissMonitors];
+    self.pendingStatusBarRenderAfterScroll = NO;
+    [self endPopoverInteractiveActivity];
     [self.popoverController resetTransientLayoutStateAndRebuild:NO];
     [self.popoverController setCustomizeMode:NO];
     [self updateLiveTimer];
+}
+
+- (void)popoverDidFinishLiveScrolling {
+    if (!self.pendingStatusBarRenderAfterScroll) return;
+    self.pendingStatusBarRenderAfterScroll = NO;
+    [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
 }
 
 - (NSString *)displayNameForTarget:(NSString *)target {
@@ -2721,6 +3072,65 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 }
 
 - (void)sendPowerCommand:(NSString *)command {
+    PadApplyReloginReopenPreference(PadReadReopenWindowsPref());
+    NSArray<NSNumber *> *calPids = PadTerminateWindowlessCalendarIfNeeded();
+    if ([command isEqualToString:@"shutdown"]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            PadWaitPidsExitBriefly(calPids);
+            if (PadTriggerGracefulLoginwindowPower(YES)) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                               dispatch_get_main_queue(), ^{
+                    [weakSelf refreshBootStatus];
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                [strongSelf requestBootCommand:command completion:^(NSString *reply, NSString *error) {
+                    if (!reply) [strongSelf presentControlError:PadLocalizedBootdError(error)];
+                    [strongSelf refreshBootStatus];
+                }];
+            });
+        });
+        return;
+    }
+    if ([command hasPrefix:@"restart "]) {
+        NSString *target = [command substringFromIndex:8];
+        if (target.length > 0) {
+            NSString *setNextCmd = [NSString stringWithFormat:@"set-next %@", target];
+            __weak typeof(self) weakSelf = self;
+            [self requestBootCommand:setNextCmd completion:^(NSString *reply, NSString *error) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (!reply) {
+                    [strongSelf presentControlError:PadLocalizedBootdError(error)];
+                    [strongSelf refreshBootStatus];
+                    return;
+                }
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    PadWaitPidsExitBriefly(calPids);
+                    if (PadTriggerGracefulLoginwindowPower(NO)) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                                       dispatch_get_main_queue(), ^{
+                            [weakSelf refreshBootStatus];
+                        });
+                        return;
+                    }
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) innerSelf = weakSelf;
+                        if (!innerSelf) return;
+                        [innerSelf requestBootCommand:command completion:^(NSString *fbReply, NSString *fbError) {
+                            if (!fbReply) [innerSelf presentControlError:PadLocalizedBootdError(fbError)];
+                            [innerSelf refreshBootStatus];
+                        }];
+                    });
+                });
+            }];
+            return;
+        }
+    }
     [self requestBootCommand:command completion:^(NSString *reply, NSString *error) {
         if (!reply) {
             [self presentControlError:PadLocalizedBootdError(error)];
@@ -2731,7 +3141,8 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 
 - (void)refreshAfterControlChange {
     if (self.popover.isShown) {
-        [self refreshPopoverAndBar];
+        [self pushSnapshotToPopover];
+        [self refreshPopoverAndBarAsync];
     } else {
         [self refreshBootStatus];
         [self refreshStatusBarTitle];
@@ -2815,9 +3226,9 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     NSMenuItem *item = [sender isKindOfClass:[NSMenuItem class]] ? (NSMenuItem *)sender : nil;
     NSString *modeKey = [item.representedObject isKindOfClass:[NSString class]] ? item.representedObject : nil;
     if (!modeKey.length) return;
-    self.oskLayoutMode = modeKey;
-    [[NSUserDefaults standardUserDefaults] setObject:modeKey forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
-    PadPostOskLayoutMode(modeKey);
+    NSString *normalized = PadWriteOskLayoutMode(modeKey);
+    self.oskLayoutMode = normalized;
+    PadPostOskLayoutMode(normalized);
     [self refreshAfterControlChange];
 }
 
@@ -3042,11 +3453,18 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     alert.messageText = PadL(@"确定要立即关闭一加平板 Pro 吗？", @"Shut Down OnePlus Pad Pro?");
     alert.informativeText = PadL(@"请先保存当前工作，系统将安全关闭所有应用并断电关机。",
                                  @"Save open documents first. macOS will close apps and power off.");
+    alert.showsSuppressionButton = YES;
+    alert.suppressionButton.title = PadL(@"再次登录时重新打开窗口", @"Reopen windows when logging back in");
+    BOOL savedReopen = PadReadReopenWindowsPref();
+    alert.suppressionButton.state = savedReopen ? NSControlStateValueOn : NSControlStateValueOff;
     [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
     [alert addButtonWithTitle:PadL(@"立即关机", @"Shut Down")];
     if ([alert runModal] != NSAlertSecondButtonReturn) {
         return;
     }
+    BOOL reopen = (alert.suppressionButton.state == NSControlStateValueOn);
+    PadWriteReopenWindowsPref(reopen);
+    PadApplyReloginReopenPreference(reopen);
     [self sendPowerCommand:@"shutdown"];
 }
 
@@ -3057,12 +3475,19 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     alert.messageText = [NSString stringWithFormat:PadL(@"确定要重启并切换至 %@ 吗？", @"Restart into %@?"), title];
     alert.informativeText = PadL(@"请先保存当前文档，系统将自动关闭应用并重启。",
                                  @"Save open documents first. macOS will close running apps and restart.");
+    alert.showsSuppressionButton = YES;
+    alert.suppressionButton.title = PadL(@"再次登录时重新打开窗口", @"Reopen windows when logging back in");
+    BOOL savedReopen = PadReadReopenWindowsPref();
+    alert.suppressionButton.state = savedReopen ? NSControlStateValueOn : NSControlStateValueOff;
     [alert addButtonWithTitle:PadL(@"取消", @"Cancel")];
     [alert addButtonWithTitle:PadL(@"立即重启", @"Restart")];
 
     if ([alert runModal] != NSAlertSecondButtonReturn) {
         return;
     }
+    BOOL reopen = (alert.suppressionButton.state == NSControlStateValueOn);
+    PadWriteReopenWindowsPref(reopen);
+    PadApplyReloginReopenPreference(reopen);
 
     [self sendPowerCommand:[NSString stringWithFormat:@"restart %@", target]];
 }
@@ -3344,10 +3769,10 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         [NSApp activateIgnoringOtherApps:YES];
         NSAlert *alert = [[NSAlert alloc] init];
         alert.alertStyle = NSAlertStyleInformational;
-        alert.messageText = PadL(@"按需升降软键盘需要辅助功能权限",
-                                 @"Accessibility Permission Needed for Focus Auto-Show");
-        alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许屏幕键盘服务检测输入框焦点；未授权时将自动保持常驻模式以确保正常输入。",
-                                     @"Allow the on-screen keyboard service in System Settings > Privacy & Security > Accessibility to detect focused text inputs. Without permission, it stays in always-on mode.");
+        alert.messageText = PadL(@"启用半屏触控键盘需要辅助功能权限",
+                                 @"Accessibility Permission Needed for Touch Keyboard");
+        alert.informativeText = PadL(@"请在“系统设置 > 隐私与安全性 > 辅助功能”中允许屏幕键盘服务检测输入框焦点；未授权时将回退为系统虚拟键盘以确保正常输入。",
+                                     @"Allow the keyboard service in System Settings > Privacy & Security > Accessibility to detect focused text inputs. Without permission, it falls back to the system keyboard.");
         [alert addButtonWithTitle:PadL(@"仍然启用", @"Enable Anyway")];
         [alert addButtonWithTitle:PadL(@"打开系统设置", @"Open Settings")];
         NSModalResponse resp = [alert runModal];
@@ -4597,9 +5022,9 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 - (void)popoverFitRotatedWindowsNow { [self actionFitWindowsNow:nil]; }
 - (void)popoverSetOskLayoutMode:(NSString *)modeKey {
     if (!modeKey.length) return;
-    self.oskLayoutMode = modeKey;
-    [[NSUserDefaults standardUserDefaults] setObject:modeKey forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
-    PadPostOskLayoutMode(modeKey);
+    NSString *normalized = PadWriteOskLayoutMode(modeKey);
+    self.oskLayoutMode = normalized;
+    PadPostOskLayoutMode(normalized);
     [self refreshAfterControlChange];
 }
 - (void)popoverOpenReleasesPage { [self actionOpenReleasesPage:nil]; }
@@ -4826,7 +5251,8 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 - (void)popoverSetExpandDetails:(BOOL)expanded {
     self.expandDetails = expanded;
     [[NSUserDefaults standardUserDefaults] setBool:expanded forKey:@OPD2404_COMPANION_PREF_EXPAND_DETAILS];
-    [self refreshPopoverAndBar];
+    [self pushSnapshotToPopover];
+    [self refreshPopoverAndBarAsync];
 }
 
 - (void)popoverUpdateBarPrefs:(CaihongBarDisplayPrefs)prefs refreshSec:(double)refreshSec {
@@ -4847,7 +5273,8 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 
     [self.barRenderer invalidateCache];
     [self updateLiveTimer];
-    [self refreshPopoverAndBar];
+    [self pushSnapshotToPopover];
+    [self refreshPopoverAndBarAsync];
 }
 
 @end

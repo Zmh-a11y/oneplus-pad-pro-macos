@@ -1575,7 +1575,25 @@ extern "C" void qcom_dwc3_host_load(int result, bool ready) {
     native_usb_stats[46] = static_cast<uint32_t>(result) << 16;
 }
 
+static uint32_t gBoardUcsiGen = 0;
+static uint32_t gLastUcsiRoleBits = 0;
+static bool gLastUcsiConnected = false;
+static bool gLastUcsiValid = false;
+
+static void syncBoardUcsiGen() {
+    if (!gUcsi.status_valid || gUcsi.state == kUcsiFailed) return;
+    const bool conn = (gUcsi.status & (1u << 19)) != 0;
+    const uint32_t roleBits = gUcsi.status & ((1u << 20) | (1u << 22) | (7u << 29));
+    if (!gLastUcsiValid || conn != gLastUcsiConnected || (conn && roleBits != gLastUcsiRoleBits)) {
+        ++gBoardUcsiGen;
+    }
+    gLastUcsiValid = true;
+    gLastUcsiConnected = conn;
+    if (conn) gLastUcsiRoleBits = roleBits;
+}
+
 static void ucsiStats() {
+    syncBoardUcsiGen();
     native_usb_stats[40] = static_cast<uint32_t>(gUcsi.state) | (gUcsi.version << 16);
     native_usb_stats[41] = gUcsi.status;
     native_usb_stats[42] = gUcsi.cci;
@@ -1583,6 +1601,9 @@ static void ucsiStats() {
 }
 
 extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
+    gLastUcsiValid = false;
+    gLastUcsiConnected = false;
+    gLastUcsiRoleBits = 0;
     const uint32_t n = ucsi_start(&gUcsi, out);
     ucsiStats();
     return n;
@@ -1613,9 +1634,14 @@ extern "C" int qcom_ucsi_data_host(void) { return ucsi_data_host(&gUcsi); }
 
 extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {
     if (!gUcsi.status_valid || gUcsi.state == kUcsiFailed) return false;
-    if (generation) *generation = gUcsi.connection_generation;
+    if (generation) *generation = gBoardUcsiGen;
     if (status) *status = gUcsi.status;
     return true;
+}
+
+extern "C" bool qcom_ucsi_ready(void) {
+    return gUcsi.status_valid != 0 && gUcsi.state == kUcsiReady &&
+           !gUcsi.change_pending && !gUcsi.change_read;
 }
 
 extern "C" bool qcom_ucsi_power_source(void) {

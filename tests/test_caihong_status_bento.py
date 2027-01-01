@@ -556,6 +556,54 @@ class CaihongStatusBentoTests(unittest.TestCase):
         async_fn = main_m.split("- (void)refreshPopoverAndBarAsync {", 1)[1].split("if (self.telemetryInFlight", 1)[0]
         self.assertNotIn("refreshBootStatus", async_fn)
 
+    def test_popover_instant_open_and_interactive_scrolling(self):
+        popover = (ROOT / "userland/pad-companion/CaihongStatusPopover.h").read_text(encoding="utf-8")
+        main_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        companion_plist = (ROOT / "userland/pad-companion/org.opd2404.companion.plist").read_text(encoding="utf-8")
+        self.assertIn("<key>ProcessType</key><string>App</string>", companion_plist)
+        self.assertIn("<key>POSIXSpawnType</key><string>App</string>", companion_plist)
+        for plist_rel in (
+            "userland/osk/org.opd2404.osk.plist",
+            "userland/rotate/org.opd2404.rotated.plist",
+        ):
+            plist_txt = (ROOT / plist_rel).read_text(encoding="utf-8")
+            self.assertIn("<key>ProcessType</key>", plist_txt, plist_rel)
+            self.assertIn("<string>Interactive</string>", plist_txt, plist_rel)
+
+        self.assertIn("isCompatibleWithResponsiveScrolling", popover)
+        self.assertIn("postsBoundsChangedNotifications = YES", popover)
+        self.assertIn("NSViewBoundsDidChangeNotification", popover)
+        self.assertIn("CaihongSetLabelTextIfChanged", popover)
+        # 彻底去除 macOS 27 Tahoe SwiftUI/RenderBox Aquaduck 控件并启用卡片图层扁平化与全高预热
+        for token in ("CaihongSegmentedBar", "CaihongCheckboxButton", "CaihongSeparatorView",
+                      "canDrawSubviewsIntoLayer = YES", "prepareContentInRect:",
+                      "NSGlassEffectView", "popoverDidFinishLiveScrolling"):
+            self.assertIn(token, popover)
+        for forbidden in ("NSSegmentedControl", "[NSButton checkboxWithTitle:", "NSBoxSeparator",
+                          "电池 %s", "Bat %s", "⚡ %s"):
+            self.assertNotIn(forbidden, popover)
+
+        for token in ("addGlobalMonitorForEventsMatchingMask:",
+                      "NSWorkspaceDidActivateApplicationNotification",
+                      "NSApplicationDidResignActiveNotification",
+                      "pendingStatusBarRenderAfterScroll"):
+            self.assertIn(token, main_m)
+
+        open_fn = main_m.split("- (void)openPopoverInCustomizeMode:(BOOL)customize {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("[self refreshPopoverAndBar];", open_fn)
+        self.assertIn("[self pushSnapshotToPopover];", open_fn)
+        self.assertIn("[self refreshPopoverAndBarAsync];", open_fn)
+        self.assertIn("beginPopoverInteractiveActivity", open_fn)
+        self.assertIn("beginActivityWithOptions:", main_m)
+        self.assertIn("NSActivityLatencyCritical", main_m)
+
+        ctrl_refresh_fn = main_m.split("- (void)refreshAfterControlChange {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("[self refreshPopoverAndBar];", ctrl_refresh_fn)
+        self.assertIn("[self refreshPopoverAndBarAsync];", ctrl_refresh_fn)
+
+        did_show_fn = main_m.split("- (void)popoverDidShow:(NSNotification *)notification {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("resetTransientLayoutStateAndRebuild:NO", did_show_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,8 @@
 enum {
     kCode67W = 61, kSc8547A = 0x67, kScVbatOvp = (4650-3500)/25,
     kScIbusOcp = 0x20 | ((4500-1200)/300), kScWatchdog = 0x13,
-    kScMaxLegMa = 4500, kScFrameTimeoutMs = 650, kScIdentifyMs = 4000, kScMaxBatteryUa = 13500000
+    kScMaxLegMa = 4500, kScCurrentMarginMa = 400,
+    kScFrameTimeoutMs = 650, kScIdentifyMs = 4000, kScMaxBatteryUa = 13500000
 };
 typedef struct { uint32_t vbus, ibus, vbat, dieDeciC, vsys; } PadPumpAdc;
 typedef struct {
@@ -22,6 +23,8 @@ enum PadSvoocPhase { PadVoocIdle, PadVoocHello, PadVoocModelHi, PadVoocModelLo,
 typedef struct {
     enum PadSvoocPhase phase;
     uint8_t model, code, adjustments;
+    uint8_t sessionCeiling, notifiedCode, changePolls;
+    uint16_t askVbusCount, askCurrentCount;
     uint16_t reply, predata, challenge, echo;
     uint8_t curveRows, echoFrames, checkTries;
     bool curveSent, checked, buckReady, allowed;
@@ -77,17 +80,30 @@ static inline uint8_t padVoocAdapterCap(uint8_t id) {
 static inline bool padVoocAdapter67(uint8_t id) {
     return padVoocAdapterWatts(id) == 67;
 }
+static inline bool padVoocAdapterVerified(const PadSvoocState *s) {
+    return s && s->checked && padVoocAdapterCap(s->model) > 0 && !s->echoFrames &&
+           s->phase != PadVoocIdle && s->phase != PadVoocModelHi &&
+           s->phase != PadVoocModelLo && s->phase != PadVoocGiveBack;
+}
 static inline bool padVoocIdentified(const PadSvoocState *s) {
     return s->checked && s->curveSent && padVoocAdapterCap(s->model) > 0 &&
            !s->echoFrames && !s->curveRows && s->phase != PadVoocIdle && s->phase != PadVoocGiveBack;
 }
 static inline uint8_t padVoocCeiling(const PadSvoocInputs *p) {
+    const uint32_t cellCeilingMv = (p && p->tempDeciC >= 450 && p->tempDeciC <= 480)
+        ? 4350u : (p ? opd2404_charge_float_mv(p->tempDeciC) : 0u);
     if (!p || !p->fresh || !p->wall || !p->limitOk || !p->dual || p->fault ||
-        p->soc < 0 || p->soc >= 100 || p->cellMv < 3404 ||
-        p->cellMv >= opd2404_charge_float_mv(p->tempDeciC)) return 0;
+        p->soc < 0 || p->soc >= 90 || p->cellMv < 3404 ||
+        p->cellMv >= cellCeilingMv) return 0;
     unsigned code = opd2404_charge_request_code(p->tempDeciC);
+    if (p->tempDeciC >= 450 && p->cellMv >= 4120u && code > 15u) code = 15u;
+    if (p->tempDeciC > 380 && p->cellMv >= 4230u && code > 40u) code = 40u;
+    if (p->tempDeciC > 410 && p->cellMv >= 4350u && code > 30u) code = 30u;
+    if (p->soc >= 85 && code > 30u) code = 30u;
+    else if (p->soc >= 75 && code > 40u) code = 40u;
+    if (p->cellMv >= 4400u && code > 30u) code = 30u;
     // Pump pins can read above the gauge cell voltage under direct-charge load.
-    const uint32_t pinLimitMv = p->tempDeciC >= 450 ? 4300u : 4550u;
+    const uint32_t pinLimitMv = p->tempDeciC > 480 ? 4300u : 4550u;
     for (unsigned i = 0; i < 2; ++i) {
         const PadPumpAdc *a = &p->leg[i];
         if (a->dieDeciC >= 950 || a->vbus < 4000 || a->vbus > 11000) return 0;
@@ -101,7 +117,7 @@ static inline uint8_t padVoocCeiling(const PadSvoocInputs *p) {
         if (a->vbat >= 4460u && code > 15) code = 15;
     }
     if (p->leg[0].vbus > p->leg[1].vbus + 600u || p->leg[1].vbus > p->leg[0].vbus + 600u ||
-        p->leg[0].ibus+p->leg[1].ibus > 6100 || padPumpPowerMw(p->leg) > 67000) return 0;
+        p->leg[0].ibus+p->leg[1].ibus > 6100u + kScCurrentMarginMa || padPumpPowerMw(p->leg) > 71000u) return 0;
     return (uint8_t)(code > kCode67W ? (unsigned)kCode67W : code);
 }
 
@@ -136,13 +152,14 @@ static inline bool padVoocAbort(PadSvoocState *s) {
 static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_t rx, uint8_t flags) {
     if (!s) return false;
     uint8_t cap = padVoocCeiling(p);
-    if (!cap || (flags & 0x58u) || !(flags & 2u) || s->phase == PadVoocGiveBack)
+    if (!cap || (flags & 0x40u) || !(flags & 2u) || s->phase == PadVoocGiveBack)
         return padVoocAbort(s);
     bool shifted = false;
     const bool syncing = s->phase < PadVoocRun;
-    if ((rx >> 5) != 4 && !(syncing && (rx >> 5) == 5)) {
+    const unsigned top = rx >> 5;
+    if (top != 4u && !(syncing && (top == 5u || top == 3u))) {
         const unsigned head = (rx >> 4) & 7u;
-        if (head != 4 && !(syncing && head == 5)) return padVoocAbort(s);
+        if (head != 4u && !(syncing && (head == 5u || head == 3u))) return padVoocAbort(s);
         shifted = true;
     }
     const unsigned cmd = (rx >> (shifted ? 0 : 1)) & 15u;
@@ -193,6 +210,22 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
         s->curveSent = false;
         bits = 12;
     } else if (cmd == 1 && s->phase != PadVoocIdle) {
+        uint8_t targetCap = cap;
+        const uint8_t modelCap = padVoocAdapterCap(s->model);
+        if (modelCap && targetCap > modelCap) targetCap = modelCap;
+        if (s->sessionCeiling && targetCap > s->sessionCeiling) targetCap = s->sessionCeiling;
+        if (s->phase == PadVoocRun && s->code != 0 && targetCap != s->code) {
+            if (s->notifiedCode != targetCap) {
+                s->notifiedCode = targetCap;
+                s->changePolls = 0;
+            }
+            if (s->changePolls < 5u) {
+                ++s->changePolls;
+                bits = 0x7fu;
+                s->reply = padVoocWire(bits, shifted);
+                return true;
+            }
+        }
         const PadPumpAdc *master = &p->leg[0];
         int32_t mv = (int32_t)(master->vbat >= 3300 ? master->vbat : p->cellMv);
         if (s->phase == PadVoocRun && master->vbus >= 6000) {
@@ -205,21 +238,32 @@ static inline bool padVoocStep(PadSvoocState *s, const PadSvoocInputs *p, uint8_
         if (mv > 4654) mv = 4654;
         bits = padVoocBits((uint32_t)(mv - 3404) / 10u);
         s->predata = padVoocWire(bits, shifted);
-    } else if (cmd == 2 && padVoocIdentified(s) && s->allowed && s->buckReady && s->phase < PadVoocRun) {
-        s->phase = PadVoocAdjust;
-        int delta = (int)p->leg[0].vbus - (int)p->leg[0].vbat*2;
-        if (++s->adjustments > 80) return padVoocAbort(s);
-        if (delta < 100) bits = 4;
-        else if (delta > 200) bits = 2;
-        else {
-            s->phase = PadVoocRun;
+    } else if (cmd == 2 && padVoocIdentified(s) && s->allowed && s->buckReady &&
+               (s->phase < PadVoocRun || !s->code)) {
+        ++s->askVbusCount;
+        if (s->phase == PadVoocRun) {
             bits = 6;
+        } else {
+            s->phase = PadVoocAdjust;
+            int delta = (int)p->leg[0].vbus - (int)p->leg[0].vbat*2;
+            if (++s->adjustments > 80) return padVoocAbort(s);
+            const int hi = s->adjustments > 10u ? 330 : 240;
+            if (delta < 145) bits = 4;
+            else if (delta > hi) bits = 2;
+            else {
+                s->phase = PadVoocRun;
+                bits = 6;
+            }
         }
     } else if (cmd == 3 && s->phase == PadVoocRun && s->allowed && s->buckReady) {
+        ++s->askCurrentCount;
         const uint8_t modelCap = padVoocAdapterCap(s->model);
         if (modelCap && cap > modelCap) cap = modelCap;
-        unsigned ramp = s->code ? s->code + 3u : 10u;
-        s->code = (uint8_t)(ramp < cap ? ramp : cap);
+        if (!s->sessionCeiling || cap < s->sessionCeiling) s->sessionCeiling = cap;
+        else if (cap > s->sessionCeiling) cap = s->sessionCeiling;
+        s->code = cap;
+        s->notifiedCode = cap;
+        s->changePolls = 0;
         bits = padVoocBits(s->code);
     } else if (cmd != 10 || s->phase == PadVoocIdle) return padVoocAbort(s);
     s->reply = padVoocWire(bits, shifted);

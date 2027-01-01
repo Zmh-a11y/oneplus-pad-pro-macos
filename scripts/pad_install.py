@@ -501,9 +501,42 @@ def _bootstrap_options(sub):
                      help="强制要求并校验发布清单 Ed25519 签名")
 
 
+FastbootLinkError = pad_device_identity.FastbootLinkError
+_is_broken_fastboot_serial = pad_device_identity.is_broken_fastboot_serial
+_fastboot_warm_reboot_guidance = pad_device_identity.fastboot_warm_reboot_guidance
+
+
+def _count_broken_fastboot_devices(probe) -> int:
+    try:
+        res = probe(
+            ["fastboot", "devices"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    count = 0
+    for line in (res.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "fastboot" and _is_broken_fastboot_serial(fields[0]):
+            count += 1
+    return count
+
+
 def _tool(name, runner, serial, *args, timeout=15, check=True):
-    result = runner([name, "-s", serial, *map(str, args)], capture_output=True,
-                    text=True, timeout=timeout, check=check, errors="replace")
+    try:
+        result = runner([name, "-s", serial, *map(str, args)], capture_output=True,
+                        text=True, timeout=timeout, check=check, errors="replace")
+    except subprocess.CalledProcessError as exc:
+        if name == "fastboot":
+            combined = "\n".join(
+                s for s in (getattr(exc, "stdout", ""), getattr(exc, "stderr", "")) if s
+            ).strip()
+            if pad_device_identity.is_fastboot_link_error_text(combined):
+                summary = combined.splitlines()[0] if combined else str(exc)
+                raise FastbootLinkError(
+                    f"Fastboot 通信失败（{summary}）。\n{_fastboot_warm_reboot_guidance(serial)}"
+                ) from exc
+        raise
     if name == "adb":
         return result.stdout.strip()
     return "\n".join(s for s in (result.stdout, result.stderr) if s).strip()
@@ -549,20 +582,23 @@ def _fastboot_info(serial, runner, model=None, *, cache_dir: Path | None = None)
         value = re.search(rf"(?m)\b{re.escape(name)}:\s*(\S+)", text)
         return value[1] if value else ""
 
-    ram_raw = ""
-    with suppress(Exception):
-        ram_raw = variable("ram-size")
+    def optional_variable(name):
+        try:
+            return variable(name)
+        except (FastbootLinkError, subprocess.TimeoutExpired):
+            raise
+        except Exception:
+            return ""
+
+    ram_raw = optional_variable("ram-size")
     ram_gib = host.parse_fastboot_ram_gib(ram_raw)
-    fb_model = ""
-    with suppress(Exception):
-        fb_model = variable("model")
+    fb_model = optional_variable("model")
     fb_prj = None
     for prj_var in ("prjname", "project_name", "project"):
-        with suppress(Exception):
-            cand_p = baseline.normalize_project_id(variable(prj_var))
-            if cand_p in layout.CFG["supported_project_ids"]:
-                fb_prj = cand_p
-                break
+        cand_p = baseline.normalize_project_id(optional_variable(prj_var))
+        if cand_p in layout.CFG["supported_project_ids"]:
+            fb_prj = cand_p
+            break
     product = fb_model if fb_model in layout.CFG["supported_models"] else variable("product")
     if model and product and re.fullmatch(r"OPD[0-9]+", product) and product != model:
         raise ValueError("引导加载程序报告的机型与预检不一致")
@@ -735,6 +771,7 @@ def _try_recover_idle_ram_installer(explicit_serial: str | None) -> str | None:
                         fields = line.split()
                         if (len(fields) >= 2 and fields[1] in states
                                 and ":" not in fields[0]
+                                and not _is_broken_fastboot_serial(fields[0])
                                 and (not rebooted_serial or fields[0] == rebooted_serial)):
                             _log(f"  -> 平板已上线（{fields[1]}，序列号 {fields[0]}）。")
                             return fields[0]
@@ -772,6 +809,7 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
     serial = pad_device_identity.resolve_serial(explicit=args.serial, autodetect=False)
     if not serial:
         found = set()
+        saw_broken_fastboot = False
         for tool, runner in (("adb", adb), ("fastboot", fastboot)):
             try:
                 result = runner([tool, "devices"], capture_output=True, text=True, check=True, timeout=10)
@@ -780,7 +818,12 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
             for line in result.stdout.splitlines():
                 fields = line.split()
                 if len(fields) >= 2 and fields[1] in ("device", "recovery", "fastboot") and ":" not in fields[0]:
+                    if tool == "fastboot" and _is_broken_fastboot_serial(fields[0]):
+                        saw_broken_fastboot = True
+                        continue
                     found.add(fields[0])
+        if not found and saw_broken_fastboot:
+            raise FastbootLinkError(_fastboot_warm_reboot_guidance(""))
         if not found and allow_recover and adb is subprocess.run and fastboot is subprocess.run:
             recovered = _try_recover_idle_ram_installer(None)
             if recovered:
@@ -808,6 +851,21 @@ def preflight_bootstrap(args, *, adb=None, fastboot=None):
     try:
         mode = query("get-state")
     except (OSError, subprocess.SubprocessError):
+        # 直接处于 Fastboot 模式时先快检是否命中异常占位序列号，避免后续多次 getvar 长时间超时
+        with suppress(OSError, subprocess.SubprocessError):
+            fb_list = fastboot(["fastboot", "devices"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, check=False, timeout=8)
+            has_target = False
+            has_broken = False
+            for line in (fb_list.stdout or "").splitlines():
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] == "fastboot":
+                    if fields[0] == serial:
+                        has_target = True
+                    elif _is_broken_fastboot_serial(fields[0]):
+                        has_broken = True
+            if not has_target and has_broken:
+                raise FastbootLinkError(_fastboot_warm_reboot_guidance(serial))
         return _check_device(_fastboot_info(serial, fastboot, cache_dir=getattr(args, "cache_dir", None)))
     if mode not in ("device", "recovery"):
         raise ValueError("请允许 USB 调试或进入引导加载程序")
@@ -2312,6 +2370,7 @@ def _wait_for_fastboot_device(
     run_probe=None,
     sleep=time.sleep,
     monotonic=time.monotonic,
+    baseline_broken_count: int = 0,
 ) -> None:
     _ = adb
     if run_probe is None and fastboot is not subprocess.run:
@@ -2321,6 +2380,8 @@ def _wait_for_fastboot_device(
     deadline = start + timeout
     driver_attempted = False
     last_adb_probe: float | None = None
+    broken_serial_streak = 0
+    no_perm_streak = 0
     is_c17 = bool(info and baseline.is_coloros17_or_newer(info))
     while (now := monotonic()) < deadline:
         try:
@@ -2328,11 +2389,32 @@ def _wait_for_fastboot_device(
                 ["fastboot", "devices"],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False,
             )
+            broken_count = 0
+            saw_no_perm = False
             for line in (res.stdout or "").splitlines():
                 fields = line.split()
                 if len(fields) >= 2 and fields[0] == serial and fields[1] == "fastboot":
                     return
-        except OSError:
+                if len(fields) >= 2 and fields[1] == "fastboot" and _is_broken_fastboot_serial(fields[0]):
+                    broken_count += 1
+                elif "no permissions" in line.lower():
+                    saw_no_perm = True
+            if broken_count > baseline_broken_count:
+                broken_serial_streak += 1
+                if broken_serial_streak >= 3:
+                    raise FastbootLinkError(_fastboot_warm_reboot_guidance(serial))
+            else:
+                broken_serial_streak = 0
+            if saw_no_perm and os.name != "nt":
+                no_perm_streak += 1
+                if no_perm_streak >= 3:
+                    raise RuntimeError(
+                        f"检测到 Fastboot 设备权限不足（no permissions，目标序列号 {serial}）。"
+                        "请配置 USB udev 规则或使用 sudo 执行 Fastboot 操作后重试。"
+                    )
+            else:
+                no_perm_streak = 0
+        except (OSError, subprocess.SubprocessError):
             pass
         elapsed = now - start
         if not driver_attempted and run_probe is None and elapsed >= 10.0:
@@ -2385,16 +2467,20 @@ def _boot(args, plan, digest, adb, fastboot, *, extra_cmdline=None, extra_files=
             image = clone_with_extra_cmdline(
                 image, Path(folder) / "installer-boot.img",
                 extra_cmdline or "", extra_files=extra_files)
+        baseline_broken = 0
         if info["mode"] != "fastboot":
             if info["mode"] == "recovery" and _tool("adb", adb, serial, "shell", host.HOLD_STATUS) != "0":
                 raise RuntimeError("Recovery 引导盘事务挂起或状态未知，请勿重启或关机")
+            if fastboot is subprocess.run:
+                baseline_broken = _count_broken_fastboot_devices(subprocess.run)
             _log("  -> 正在将平板重启至 Fastboot 引导加载程序...")
             _tool("adb", adb, serial, "reboot", "bootloader")
         _log("  -> 正在等待 Fastboot 设备上线并复查解锁状态与活动槽位...")
         with _ActivityHeartbeat("正在等待平板进入 Fastboot 模式"):
             if info["mode"] != "fastboot":
                 _wait_for_fastboot_device(
-                    serial, fastboot, adb=adb, expect_bootloader_from_adb=True, info=info
+                    serial, fastboot, adb=adb, expect_bootloader_from_adb=True, info=info,
+                    baseline_broken_count=baseline_broken,
                 )
             live = _check_device(_fastboot_info(serial, fastboot, info["model"], cache_dir=getattr(args, "cache_dir", None)))
         if live["current_slot"] != info["current_slot"]:

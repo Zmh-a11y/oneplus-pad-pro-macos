@@ -64,14 +64,26 @@ int main(void) {
     assert(opd2404_should_reverse_scroll(false, false, true) == false);
     assert(opd2404_should_reverse_scroll(false, true, false) == true);
 
-    /* 5. SoC/GPU 温度摘要解析 */
+    /* 5. SoC/GPU 温度摘要解析（CPU 核心加权均温 + 热点保留 + cpuss 回退 + 平滑滤波） */
     const char *thermReport =
         "OPD2404 thermal: stage=2 n=15 d0=41.2/55.0 d1=42.0/58.1 d2=46.8/63.0 "
         "d3=43.1/60.2 cpuss=42.8/59.0 gpu=39.4/52.0 modem=-/- other=38.0/45.0 valid=1,1,1\n";
     PadThermalSummary ts;
     assert(opd2404_parse_thermal_summary(thermReport, &ts));
-    assert(ts.has_cpu && ts.cpu_deci_c == 468);
+    /* (2*412 + 2*420 + 1*468 + 3*431 + 4) / 8 = 3429 / 8 = 428 */
+    assert(ts.has_cpu && ts.cpu_deci_c == 428);
+    assert(ts.has_cpu_hotspot && ts.cpu_hotspot_deci_c == 468);
     assert(ts.has_gpu && ts.gpu_deci_c == 394);
+
+    PadThermalSummary tsFallback;
+    assert(opd2404_parse_thermal_summary("OPD2404 thermal: stage=2 cpuss=51.5/60.0 gpu=-/-", &tsFallback));
+    assert(tsFallback.has_cpu && tsFallback.cpu_deci_c == 515);
+    assert(tsFallback.has_cpu_hotspot && tsFallback.cpu_hotspot_deci_c == 515);
+
+    assert(opd2404_smooth_temp_deci_c(0, false, 500) == 500);
+    assert(opd2404_smooth_temp_deci_c(500, true, 600) == 540);
+    assert(opd2404_smooth_temp_deci_c(500, true, 800) == 800);
+
     PadThermalSummary tsEmpty;
     assert(!opd2404_parse_thermal_summary("OPD2404 thermal: stage=1 d0=-/- gpu=-/-", &tsEmpty));
 

@@ -178,7 +178,7 @@ Daily OS switching uses PMK8550 PMIC SDAM2 one-shot flags without rewriting `boo
 | Hold **Volume Up** on boot | Forces the 3K bilingual UEFI boot menu |
 | Hold **Power + Volume Down** (~10 s) | Enters stock `bootloader fastboot` |
 
-- **Inside macOS**: Click the **`PadCompanion`** menu bar icon to view live telemetry (battery, power, charging protocol, CPU frequency, SoC/GPU temperature, stylus battery, refresh rate), control rear torch brightness, toggle Keep Awake / auto-rotate / OSK focus mode / independent scroll direction, open the **Reinstall / Upgrade Maintenance** preflight menu, or reboot directly into Android / Boot Menu / Fastboot.
+- **Inside macOS**: Click the **`PadCompanion`** menu bar icon to view live telemetry (battery, power, charging protocol, CPU frequency, SoC/GPU temperature, stylus battery, refresh rate), control rear torch brightness, toggle Keep Awake / auto-rotate / Touch Keyboard / independent scroll direction, open the **Reinstall / Upgrade Maintenance** preflight menu, or reboot directly into Android / Boot Menu / Fastboot.
 - **CLI switching**: `sudo boot-switch next android` (macOS), `sh pad-boot-switch.sh next macos` (rooted Android), or `python3 scripts/pad_install.py switch macos` (host USB).
 
 ---
@@ -210,6 +210,7 @@ python3 scripts/pad_maint_prepare.py --arm-handoff <EFI/MAINT-dir> --action upgr
 
 - **Automatic Rollback Guard**: After **2 consecutive failed boots** to the macOS desktop, UEFI automatically falls back to `EFI/PREV/`. After 2 more failures, UEFI pauses on the bilingual menu instead of boot-looping.
 - **Instant Android Escape Hatch**: Hold **Volume Down** during power-on to bypass UEFI straight into stock Android.
+- **Fastboot `????????????` / `no link` after Android `adb reboot bootloader`**: Warm rebooting from Android into stock ABL Fastboot can leave the USB controller unreset. Prefer clicking the **Fastboot** button at the bottom of the macOS `PadCompanion` panel, or fully power off from Android and cold-boot into Fastboot via **Volume Down + Power** (replugging to a native USB port or force-powering off if already stuck).
 - **Qualcomm `900E` Soft Reset**: If a kernel panic drops to `900E` with no ADB/Fastboot, connect USB and run `python3 scripts/pad_sahara_recover.py`.
 - **Full Stock Android Restore**: Use `pwsh -File scripts\win_install.ps1 -Action restore` (or `python3 scripts/pad_install.py bootstrap --action restore`), or manual Recovery mode:
   ```sh

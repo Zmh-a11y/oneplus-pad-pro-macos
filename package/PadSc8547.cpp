@@ -68,12 +68,16 @@ struct Sc8547State {
     bool initialized = false;
     bool ready = false;
     bool workerStarted = false, session = false, pumps = false, latency = false;
+    bool pollPhy = true, retried = false;
     bool slavePumps = false;
     bool ucpArmed[2] = {};
     uint8_t slaveLowStreak = 0;
+    uint8_t restarts = 0, slaveRestarts = 0;
+    bool switchingGrace = false;
     uint64_t slaveSettleUntil = 0;
     uint8_t armStep = 0;
     uint8_t lastR0f[2] = {};
+    uint8_t lastErrRx = 0, lastErrFlags = 0;
     bool giveBack = false, stopFailed = false, routeRequested = false;
     IOPMDriverAssertionID assertion = 0;
     PadSvoocState phy{};
@@ -131,11 +135,11 @@ void ioWr(void *ctx, uint32_t reg, uint32_t value)
 int geniPoll(GeniI2c &g)
 {
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        for (unsigned i = 0; i < (gSc.latency ? 150u : 4000u); ++i) {
+        for (unsigned i = 0; i < (gSc.latency ? 500u : 4000u); ++i) {
             const int r = geni_i2c_poll(&g);
             if (r == GeniDone) return 0;
             if (r == GeniFailed) { ++gSc.i2cFail; return -1; }
-            IODelay(10);
+            IODelay(gSc.latency ? 3 : 10);
         }
         if (geni_i2c_timeout(&g) == GeniDone) return 0;
     }
@@ -369,7 +373,7 @@ bool verifiedMask(unsigned i, uint8_t reg, uint8_t val, uint8_t mask)
            ((rd & mask) == (val & mask));
 }
 
-bool sampleLeg(unsigned i, PadPumpAdc &adc)
+bool sampleLeg(unsigned i, PadPumpAdc &adc, bool *legEnabledOut = nullptr)
 {
     const bool legOn = i ? gSc.slavePumps : gSc.pumps;
     // Ignore REG_0E live levels and check REG_0F only while this leg is enabled.
@@ -380,7 +384,15 @@ bool sampleLeg(unsigned i, PadPumpAdc &adc)
         if (r0f & 0xf8u) return false;
     }
     uint8_t ctrl, wd;
-    if (!scReadReg(i, 0x07u, ctrl) || (((ctrl & 0x80u) != 0) != legOn)) return false;
+    if (!scReadReg(i, 0x07u, ctrl)) return false;
+    const bool chgEn = (ctrl & 0x80u) != 0;
+    if (!legOn) {
+        if (chgEn) return false;
+    } else if (legEnabledOut) {
+        *legEnabledOut = chgEn;
+    } else if (!chgEn) {
+        return false;
+    }
     if (!scReadReg(i, 0x09u, wd) || (legOn && !(wd & 0x07u))) return false;
     auto readPair = [&](uint8_t reg, uint8_t highMask, uint16_t &value) {
         // A continuous conversion can roll the high byte during a two-byte read.
@@ -404,12 +416,36 @@ bool sampleLeg(unsigned i, PadPumpAdc &adc)
     return true;
 }
 
+// 调压帧专用极速采样：仅读主片 VBUS 与 VBAT（< 0.25 ms），确保不超时错过 VOOCPHY 硬件回传窗口。
+bool sampleMasterFast(PadPumpAdc &master, PadPumpAdc &slave)
+{
+    auto readFastPair = [&](uint8_t reg, uint16_t &value) {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            uint16_t pair = 0;
+            uint8_t check = 0;
+            if (!scReadWord(0, reg, pair) || !scReadReg(0, reg, check)) return false;
+            if ((check & 0x0fu) == (uint8_t(pair) & 0x0fu)) {
+                value = uint16_t(((uint8_t(pair) & 0x0fu) << 8) | uint8_t(pair >> 8));
+                return true;
+            }
+        }
+        return false;
+    };
+    uint16_t bus = 0, cell = 0;
+    if (!readFastPair(0x15u, bus) || !readFastPair(0x1bu, cell)) return false;
+    master.vbus = bus * 375u / 100u;
+    master.vbat = (cell * 125u + 99u) / 100u;
+    slave.vbus = master.vbus;
+    return true;
+}
+
 void resetSlaveAndUcp()
 {
     gSc.slavePumps = false;
     gSc.slaveSettleUntil = 0;
     gSc.ucpArmed[0] = gSc.ucpArmed[1] = false;
     gSc.slaveLowStreak = 0;
+    gSc.slaveRestarts = 0;
 }
 
 void giveBackLocked()
@@ -426,14 +462,16 @@ void giveBackLocked()
     bool off = true;
     for (unsigned i = 0; i < 2; ++i) {
         if (!gSc.present[i]) continue;
-        if (!verifiedMask(i, 0x07u, i ? 0x05u : 0x04u, 0x80u)) off = false;
+        if (!verifiedMask(i, 0x07u, i ? 0x01u : 0x00u, 0x80u)) off = false;
     }
     gSc.pumps = false;
     resetSlaveAndUcp();
     if (gSc.present[0]) {
+        (void)scWriteReg(0, 0x30u, 0x7fu);
         (void)scWriteWord(0x2c, gSc.phy.reply);
         if (!verifiedMask(0, 0x2bu, 0x00u, 0x80u)) off = false;
-        (void)scWriteReg(0,0x21,0xc0);
+        (void)scWriteWord(0x31u, 0u);
+        (void)scWriteReg(0, 0x21u, 0xc0u);
     }
     if (gSc.routeRequested && !opd2404_wcd_route_dpdm(false)) off = false;
     else gSc.routeRequested = false;
@@ -452,6 +490,7 @@ bool beginLocked()
 {
     uint32_t status = 0;
     gSc.lastR0f[0] = gSc.lastR0f[1] = 0;
+    gSc.lastErrRx = gSc.lastErrFlags = 0;
     gSc.slaveSettleUntil = 0;
     gSc.fault = PadVoocArm;
     gSc.armStep = 1;
@@ -470,16 +509,24 @@ bool beginLocked()
     gSc.phy.challenge = uint16_t(mach_absolute_time() & 0x7f7fu);
     if (!gSc.phy.challenge) gSc.phy.challenge = 1;
     gSc.derateUntil = 0;
+    gSc.pollPhy = true;
     gSc.pumps = false;
+    gSc.restarts = 0;
+    gSc.switchingGrace = false;
     resetSlaveAndUcp();
     gSc.armStep = 3;
     // REG_08 keeps its low five bits. REG_0D includes live, read-only comparator bits.
+    // 对齐 SC8547A 硬件初始化：禁用未接分流电阻的 IBAT_OCP (0x01=0xbf) 并补齐 0x10/0x3a/0x3b。
     for (unsigned i = 0; i < 2; ++i) {
-        if (!verifiedMask(i, 0x07u, i ? 0x05u : 0x04u, 0x80u) ||
-            !scWriteReg(i, 0x00u, kScVbatOvp) || !scWriteReg(i, 0x02u, 0x01u) ||
-            !scWriteReg(i, 0x04u, 0x50u) || !scWriteReg(i, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+        if (!verifiedMask(i, 0x07u, i ? 0x01u : 0x00u, 0x80u) ||
+            !scWriteReg(i, 0x11u, 0x00u) ||
+            !scWriteReg(i, 0x00u, kScVbatOvp) || !scWriteReg(i, 0x01u, 0xbfu) ||
+            !scWriteReg(i, 0x02u, 0x01u) || !scWriteReg(i, 0x04u, 0x50u) ||
+            !scWriteReg(i, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
             !scUpdateBits(i, 0x08u, 0xe0u, 0x00u) || !scWriteReg(i, 0x0du, 0x70u) ||
-            !scWriteReg(i, 0x09u, kScWatchdog) || !scWriteReg(i, 0x12u, 0x00u) ||
+            !scWriteReg(i, 0x09u, kScWatchdog) || !scWriteReg(i, 0x10u, 0x02u) ||
+            !scWriteReg(i, 0x12u, 0x00u) || !scWriteReg(i, 0x3au, 0x60u) ||
+            !scWriteReg(i, 0x3bu, 0x04u) ||
             (i && !scWriteReg(1, 0x3cu, 0x40u)) || !scWriteReg(i, 0x11u, 0x80u)) return false;
     }
     gSc.armStep = 4;
@@ -510,10 +557,15 @@ bool beginLocked()
     gSc.armStep = 10;
     uint16_t stale;
     if (!verifiedMask(0, 0x2bu, 0x00u, 0x80u) || !scWriteWord(0x31,0) ||
-        !scWriteReg(0,0x3a,0x60) || !scWriteReg(0,0x21,0x21) ||
+        !scUpdateBits(0, 0x3au, 0x40u, 0x40u) || !scWriteReg(0,0x21,0x21) ||
         !scWriteReg(0,0x22,0) || !scWriteReg(0,0x33,0xd1) ||
         !scWriteWord(0x2c,0) || !scWriteReg(0,0x30,0x05) ||
         !scReadWord(0,0x2e,stale)) return false;
+    if (gSc.retried) {
+        gSc.retried = false;
+        IOSleep(120);
+        if (!portClear() || !scReadWord(0, 0x2eu, stale)) return false;
+    }
     gSc.armStep = 11;
     phyInterruptEnable(true);
     if (!scWriteReg(0, 0x2bu, 0x81u)) return false;
@@ -538,12 +590,29 @@ bool serviceLocked()
     if (now >= gSc.gaugeUntil) return stop(PadVoocGauge);
     if (!&opd2404_charge_limit_pct ||
         gSc.input.soc >= __atomic_load_n(&opd2404_charge_limit_pct,__ATOMIC_ACQUIRE)) return stop(PadVoocLimit);
-    uint16_t frame;
-    if (!scReadWord(0,0x2e,frame)) return stop(PadVoocIo);
-    const uint8_t flags = uint8_t(frame >> 8);
-    if (flags & 0x58) return stop(PadVoocFrame);
-    if (now >= gSc.adcAt || ((flags & 2) && gSc.phy.allowed && !gSc.pumps)) {
-        if (!sampleLeg(0,gSc.input.leg[0]) || !sampleLeg(1,gSc.input.leg[1])) return stop(PadVoocProtection);
+    uint16_t frame = 0;
+    uint8_t flags = 0;
+    if (gSc.pollPhy) {
+        if (!scReadWord(0, 0x2eu, frame)) return stop(PadVoocIo);
+        flags = uint8_t(frame >> 8);
+    }
+    const bool adjustFrame = (flags & 2u) && gSc.phy.allowed && !gSc.pumps;
+    if (adjustFrame) {
+        if (!sampleMasterFast(gSc.input.leg[0], gSc.input.leg[1]) || !padVoocCeiling(&gSc.input))
+            return stop(PadVoocProtection);
+    } else if (now >= gSc.adcAt) {
+        bool masterEn = false, slaveEn = false;
+        if (!sampleLeg(0,gSc.input.leg[0],&masterEn) || !sampleLeg(1,gSc.input.leg[1],&slaveEn))
+            return stop(PadVoocProtection);
+        // 授权升压后未开泵斜坡期，主从顺序采样时差可能大于 500 mV，重采主片并对齐斜坡采样。
+        if (gSc.phy.allowed && !gSc.pumps &&
+            gSc.input.leg[0].vbus >= 4000u && gSc.input.leg[0].vbus <= 10500u &&
+            gSc.input.leg[1].vbus >= 4000u && gSc.input.leg[1].vbus <= 10500u &&
+            (gSc.input.leg[0].vbus > gSc.input.leg[1].vbus + 500u ||
+             gSc.input.leg[1].vbus > gSc.input.leg[0].vbus + 500u)) {
+            if (!sampleLeg(0, gSc.input.leg[0], &masterEn)) return stop(PadVoocProtection);
+            gSc.input.leg[1].vbus = gSc.input.leg[0].vbus;
+        }
         const auto &a = gSc.input;
         uint8_t cap = padVoocCeiling(&a);
         if (!cap) return stop(PadVoocProtection);
@@ -551,9 +620,9 @@ bool serviceLocked()
         if (modelCap && cap > modelCap) cap = modelCap;
         // A lower thermal code must reach the adapter promptly, even when
         // it continues sending voltage queries but stops requesting current.
-        // 降额还需核对两路实测总电流，防止适配器收到新请求后仍维持原电流。
-        if (gSc.phy.code > cap || (gSc.pumps && a.leg[0].ibus + a.leg[1].ibus > cap * 100u)) {
-            if (!gSc.derateUntil) clock_interval_to_deadline(100,kMillisecondScale,&gSc.derateUntil);
+        // 降额还需核对两路实测总电流，并预留恒流环路稳流容差与软降流窗口。
+        if (gSc.phy.code > cap || (gSc.pumps && a.leg[0].ibus + a.leg[1].ibus > cap * 100u + kScCurrentMarginMa)) {
+            if (!gSc.derateUntil) clock_interval_to_deadline(450,kMillisecondScale,&gSc.derateUntil);
             if (now >= gSc.derateUntil) return stop(PadVoocProtection);
         } else gSc.derateUntil = 0;
         if (!gSc.phy.allowed && (a.leg[0].vbus > 5500 || a.leg[1].vbus > 5500))
@@ -562,6 +631,33 @@ bool serviceLocked()
         if (gSc.pumps) {
             const auto &master = a.leg[0];
             const auto &slave = a.leg[1];
+            // CHG_EN 自清零时在健康压差窗口内尝试自愈恢复，避免瞬态掉电误杀整场直充。
+            if (!masterEn) {
+                const int margin = int(master.vbus) - 2 * int(master.vbat);
+                uint8_t stale0 = 0;
+                if (margin < 60 || margin > 700 || gSc.restarts >= 3 ||
+                    !scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+                    !scUpdateBits(0, 0x08u, 0xe0u, 0x00u) ||
+                    !scWriteReg(0, 0x09u, kScWatchdog) || !scWriteReg(0, 0x11u, 0x80u) ||
+                    !scReadReg(0, 0x0fu, stale0) || !scWriteReg(0, 0x07u, 0x80u))
+                    return stop(PadVoocProtection);
+                gSc.ucpArmed[0] = false;
+                gSc.switchingGrace = true;
+                ++gSc.restarts;
+            }
+            if (gSc.slavePumps && !slaveEn) {
+                const uint32_t sRef = (slave.vbat >= 500u) ? slave.vbat : master.vbat;
+                const int sMargin = int(slave.vbus) - 2 * int(sRef);
+                uint8_t stale1 = 0;
+                if (sMargin < 50 || sMargin > 700 || gSc.slaveRestarts >= 2 ||
+                    !scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+                    !scUpdateBits(1, 0x08u, 0xe0u, 0x00u) ||
+                    !scWriteReg(1, 0x09u, kScWatchdog) || !scWriteReg(1, 0x11u, 0x80u) ||
+                    !scReadReg(1, 0x0fu, stale1) || !scWriteReg(1, 0x07u, 0x81u))
+                    return stop(PadVoocProtection);
+                gSc.ucpArmed[1] = false;
+                ++gSc.slaveRestarts;
+            }
             for (unsigned i = 0; i < (gSc.slavePumps ? 2u : 1u); ++i) {
                 const auto &leg = a.leg[i];
                 const uint32_t refVbat = (leg.vbat >= 500u) ? leg.vbat : master.vbat;
@@ -573,40 +669,50 @@ bool serviceLocked()
                 }
             }
             const uint32_t slaveRefVbat = (slave.vbat >= 500u) ? slave.vbat : master.vbat;
-            if (!gSc.slavePumps && modelCap > 30 && master.ibus > 1400 &&
+            if (!gSc.slavePumps && cap >= 30 && master.ibus > 1400 &&
                 slave.vbus + 50u >= 2u * slaveRefVbat && slave.vbus <= 10500u) {
                 uint8_t stale1 = 0;
-                if (!scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+                // 从泵并联切入瞬间临时挂起主泵硬件 UCP 40 ms，吸收分流阶跃防甩负荷跳闸。
+                if (!scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+                    !scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
                     !scUpdateBits(1, 0x08u, 0xe0u, 0x00u) ||
                     !scWriteReg(1, 0x09u, kScWatchdog) || !scWriteReg(1, 0x11u, 0x80u) ||
                     !scReadReg(1, 0x0fu, stale1) ||
-                    !verifiedMask(1, 0x07u, 0x85u, 0x80u)) return stop(PadVoocIo);
+                    !scWriteReg(1, 0x07u, 0x81u)) return stop(PadVoocIo);
+                gSc.ucpArmed[0] = false;
                 gSc.slavePumps = true;
-                gSc.reg07[1] = 0x85u;
+                gSc.reg07[1] = 0x81u;
                 gSc.ucpArmed[1] = false;
                 gSc.slaveLowStreak = 0;
+                gSc.slaveRestarts = 0;
                 clock_interval_to_deadline(250, kMillisecondScale, &gSc.slaveSettleUntil);
             } else if (gSc.slavePumps) {
                 if (master.ibus + slave.ibus >= 1100) gSc.slaveLowStreak = 0;
                 else if (++gSc.slaveLowStreak >= 4) {
-                    if (!verifiedMask(1, 0x07u, 0x05u, 0x80u)) return stop(PadVoocIo);
+                    if (!verifiedMask(1, 0x07u, 0x01u, 0x80u)) return stop(PadVoocIo);
                     gSc.slavePumps = false;
-                    gSc.reg07[1] = 0x05u;
+                    gSc.reg07[1] = 0x01u;
                     gSc.slaveSettleUntil = 0;
                     gSc.ucpArmed[1] = false;
                     gSc.slaveLowStreak = 0;
+                    gSc.slaveRestarts = 0;
                 }
             }
             gSc.activePowerMw = padPumpPowerMw(a.leg);
             if (gSc.activeSessionPeakMw < gSc.activePowerMw) gSc.activeSessionPeakMw = gSc.activePowerMw;
             gSc.peakPowerMw = gSc.activeSessionPeakMw;
         }
-        clock_interval_to_deadline(40,kMillisecondScale,&gSc.adcAt);
+        clock_interval_to_deadline((gSc.pumps && gSc.phy.code && !gSc.slavePumps) ? 15 : 40,kMillisecondScale,&gSc.adcAt);
         if (now >= gSc.feedAt) {
             if (gSc.pumps) {
                 uint8_t converter;
                 if (!scReadReg(0,0x06,converter)) return stop(PadVoocIo);
-                if (!(converter & 4u)) return stop(PadVoocProtection);
+                if (!(converter & 4u)) {
+                    if (!gSc.phy.code && gSc.switchingGrace) gSc.switchingGrace = false;
+                    else return stop(PadVoocProtection);
+                } else {
+                    gSc.switchingGrace = false;
+                }
                 // Never judge a newly enabled slave from its pre-enable sample.
                 if (slaveWasOn && gSc.slavePumps) {
                     if (!scReadReg(1, 0x06u, converter)) return stop(PadVoocIo);
@@ -624,40 +730,85 @@ bool serviceLocked()
     if (gSc.derateUntil && now >= gSc.derateUntil && gSc.phy.code > padVoocCeiling(&gSc.input))
         return stop(PadVoocProtection);
     if (!(flags & 2)) return true;
+    const bool wasAllowed = gSc.phy.allowed;
+    const uint8_t prevCode = gSc.phy.code;
     gSc.phy.buckReady = gSc.input.buckReady;
-    if (!padVoocStep(&gSc.phy,&gSc.input,uint8_t(frame),flags)) return stop(PadVoocFrame);
+    if (!padVoocStep(&gSc.phy,&gSc.input,uint8_t(frame),flags)) {
+        gSc.lastErrRx = uint8_t(frame);
+        gSc.lastErrFlags = flags;
+        return stop(PadVoocFrame);
+    }
     if (!portClear() || !opd2404_wcd_pump_owned()) return stop(PadVoocPort);
+    if (!scWriteWord(0x2c,gSc.phy.reply) || (gSc.phy.predata && !scWriteWord(0x31,gSc.phy.predata)))
+        return stop(PadVoocIo);
+    if (!wasAllowed && gSc.phy.allowed && !scWriteReg(0, 0x3au, 0x60u))
+        return stop(PadVoocIo);
     if (gSc.phy.phase == PadVoocRun && !gSc.pumps) {
         const auto &master = gSc.input.leg[0];
         if (master.vbus < 2*master.vbat + 50 || master.vbus > 2*master.vbat + 400)
             return stop(PadVoocProtection);
         uint8_t stale0 = 0;
-        if (!gSc.input.buckReady || !scWriteReg(0, 0x09u, kScWatchdog) ||
+        if (!gSc.input.buckReady ||
+            !scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+            !scUpdateBits(0, 0x08u, 0xe0u, 0x00u) ||
+            !scWriteReg(0, 0x09u, kScWatchdog) || !scWriteReg(0, 0x11u, 0x80u) ||
             !scReadReg(0, 0x0fu, stale0) ||
-            !verifiedMask(0, 0x07u, 0x84u, 0x80u)) return stop(PadVoocIo);
+            !scWriteReg(0, 0x07u, 0x80u)) return stop(PadVoocIo);
         gSc.pumps = true;
-        gSc.reg07[0] = 0x84u;
+        gSc.restarts = 0;
+        gSc.switchingGrace = true;
+        gSc.reg07[0] = 0x80u;
         resetSlaveAndUcp();
+        clock_interval_to_deadline(40,kMillisecondScale,&gSc.adcAt);
         clock_interval_to_deadline(200,kMillisecondScale,&gSc.feedAt);
     }
-    if (!scWriteWord(0x2c,gSc.phy.reply) || (gSc.phy.predata && !scWriteWord(0x31,gSc.phy.predata)))
-        return stop(PadVoocIo);
+    if (!prevCode && gSc.phy.code && gSc.pumps && !gSc.slavePumps)
+        clock_interval_to_deadline(15,kMillisecondScale,&gSc.adcAt);
     ++gSc.frames;
-    clock_interval_to_deadline(kScFrameTimeoutMs,kMillisecondScale,&gSc.rxUntil);
+    if (padVoocIdentified(&gSc.phy) && !gSc.phy.allowed && gSc.identifyUntil > now) {
+        gSc.rxUntil = gSc.identifyUntil;
+    } else {
+        clock_interval_to_deadline(kScFrameTimeoutMs, kMillisecondScale, &gSc.rxUntil);
+    }
     return true;
 }
 
 void phyWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "opd2404-voocphy");
+    uint32_t lastIrq = __atomic_load_n(&gSc.irqCount, __ATOMIC_ACQUIRE);
+    uint64_t nextPhyCheck = 0;
     for (;;) {
         IOLockLock(gSc.lock);
-        while (!gSc.session) IOLockSleep(gSc.lock,&gSc.session,THREAD_UNINT);
+        while (!gSc.session) {
+            nextPhyCheck = 0;
+            IOLockSleep(gSc.lock, &gSc.session, THREAD_UNINT);
+            lastIrq = __atomic_load_n(&gSc.irqCount, __ATOMIC_ACQUIRE);
+        }
+        const uint64_t now = mach_absolute_time();
+        const uint32_t curIrq = __atomic_load_n(&gSc.irqCount, __ATOMIC_ACQUIRE);
+        const bool intLow = gSc.irqAttached && !(rd32(gSc.irqPin.va, 4) & 1u);
+        gSc.pollPhy = !gSc.irqAttached || (curIrq != lastIrq) || intLow ||
+                      !nextPhyCheck || (now >= nextPhyCheck);
+        if (gSc.pollPhy) {
+            lastIrq = curIrq;
+            clock_interval_to_deadline(60, kMillisecondScale, &nextPhyCheck);
+        }
         if (!serviceLocked()) giveBackLocked();
         if (gSc.session) {
-            uint64_t deadline;
-            clock_interval_to_deadline(2,kMillisecondScale,&deadline);
-            IOLockSleepDeadline(gSc.lock,&gSc.session,deadline,THREAD_UNINT);
+            const uint32_t afterIrq = __atomic_load_n(&gSc.irqCount, __ATOMIC_ACQUIRE);
+            const bool stillLow = gSc.irqAttached && !(rd32(gSc.irqPin.va, 4) & 1u);
+            if (afterIrq == lastIrq && !stillLow) {
+                uint64_t deadline = gSc.adcAt;
+                auto earlier = [&](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
+                earlier(gSc.feedAt);
+                earlier(gSc.rxUntil);
+                earlier(gSc.gaugeUntil);
+                earlier(gSc.derateUntil);
+                if (gSc.irqAttached) earlier(nextPhyCheck);
+                else clock_interval_to_deadline(2, kMillisecondScale, &deadline);
+                IOLockSleepDeadline(gSc.lock, &gSc.session, deadline, THREAD_UNINT);
+            }
         }
         IOLockUnlock(gSc.lock);
     }
@@ -785,7 +936,7 @@ extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
         "sc8547: st=%d m=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) "
         "s=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) pdqc=%u fail=%u "
         "phy=%u code=%u pumps=%u frames=%u cutoffs=%u off_err=%u reason=%u model=%#x irq=%u/%u"
-        " arm=%u slv=%u vb=%u/%u vc=%u/%u ib=%u/%u f=0x%02x/0x%02x",
+        " arm=%u slv=%u vb=%u/%u vc=%u/%u ib=%u/%u f=0x%02x/0x%02x c2=%u c3=%u rst=%u er=0x%02x/0x%02x",
         gSc.stage,
         gSc.present[0] ? 1u : 0u, gSc.devId[0], gSc.reg04[0], gSc.reg07[0], gSc.reg2b[0],
         gSc.present[1] ? 1u : 0u, gSc.devId[1], gSc.reg04[1], gSc.reg07[1], gSc.reg2b[1],
@@ -797,7 +948,9 @@ extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
         gSc.input.leg[0].vbus, gSc.input.leg[1].vbus,
         gSc.input.leg[0].vbat, gSc.input.leg[1].vbat,
         gSc.input.leg[0].ibus, gSc.input.leg[1].ibus,
-        gSc.lastR0f[0], gSc.lastR0f[1]);
+        gSc.lastR0f[0], gSc.lastR0f[1],
+        unsigned(gSc.phy.askVbusCount), unsigned(gSc.phy.askCurrentCount),
+        unsigned(gSc.restarts), unsigned(gSc.lastErrRx), unsigned(gSc.lastErrFlags));
     IOLockUnlock(gSc.lock);
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
 }
@@ -809,18 +962,23 @@ extern "C" bool opd2404_svooc_update(const PadSvoocInputs *in, PadChargerState *
     if (!gSc.lock) return false;
     IOLockLock(gSc.lock);
     if (!in || !in->wall || !in->fresh || !in->limitOk) {
-        if (gSc.session || gSc.stopFailed) giveBackLocked();
+        if (gSc.session || gSc.stopFailed) {
+            if (gSc.fault == PadVoocOk && in)
+                gSc.fault = !in->wall ? PadVoocPort : !in->fresh ? PadVoocGauge : PadVoocLimit;
+            giveBackLocked();
+        }
     } else if (!gSc.giveBack) {
         PadPumpAdc cached[2] = {gSc.input.leg[0],gSc.input.leg[1]};
         gSc.input = *in;
         gSc.input.leg[0] = cached[0];
         gSc.input.leg[1] = cached[1];
-        clock_interval_to_deadline(900,kMillisecondScale,&gSc.gaugeUntil);
+        clock_interval_to_deadline(6000,kMillisecondScale,&gSc.gaugeUntil);
         if (!gSc.session && !beginLocked()) giveBackLocked();
         IOLockWakeup(gSc.lock,&gSc.session,false);
     }
     if (out) {
-        out->voocIdentified = gSc.session && padVoocIdentified(&gSc.phy);
+        out->voocIdentified = gSc.session &&
+            (padVoocIdentified(&gSc.phy) || padVoocAdapterVerified(&gSc.phy));
         out->voocFault = gSc.fault;
         out->voocPhase = gSc.phy.phase;
         out->voocCode = gSc.phy.code;
@@ -845,8 +1003,11 @@ extern "C" bool opd2404_svooc_retry()
     if (!gSc.lock) return false;
     IOLockLock(gSc.lock);
     const bool ok = gSc.giveBack && !gSc.session && !gSc.stopFailed &&
-                    (gSc.fault == PadVoocTimeout || gSc.fault == PadVoocArm);
-    if (ok) gSc.giveBack = false;
+                    (gSc.fault == PadVoocTimeout || gSc.fault == PadVoocArm || gSc.fault == PadVoocFrame);
+    if (ok) {
+        gSc.giveBack = false;
+        gSc.retried = true;
+    }
     IOLockUnlock(gSc.lock);
     return ok;
 }
@@ -866,7 +1027,10 @@ extern "C" bool opd2404_svooc_stopped(bool detached)
     if (!gSc.lock) return true;
     IOLockLock(gSc.lock);
     const bool ok = !gSc.session && !gSc.stopFailed;
-    if (detached && ok) gSc.giveBack = false;
+    if (detached && ok) {
+        gSc.giveBack = false;
+        gSc.retried = false;
+    }
     IOLockUnlock(gSc.lock);
     return ok;
 }

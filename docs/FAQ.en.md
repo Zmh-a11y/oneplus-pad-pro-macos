@@ -31,9 +31,13 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 - OnePlus Pad Pro / Pad 2 uses seamless A/B slots (`boot_a` / `boot_b`). The installer automatically tracks whichever slot is active instead of assuming Slot A.
 - If Android recently installed an OTA update whose dynamic partition snapshots have not finished merging, modifying partitions risks breaking Android. Boot back into Android, wait for the merge to finish, and re-run `inspect`.
 
-### 4. Windows `adb` or `fastboot` cannot detect the tablet
+### 4. Windows `adb` or `fastboot` cannot detect the tablet, or shows `????????????` / `no link`
 - Enable **USB Debugging** in Developer Options and accept the RSA authorization prompt.
 - In Windows Device Manager, if an `Android` or `ADB Interface` device shows a warning icon in Fastboot mode, install the Microsoft-signed **Google Android USB Driver (WinUSB)** and select **Android Bootloader Interface** manually.
+- If entering Fastboot via `adb reboot bootloader` from Android leaves `fastboot devices` stuck at `???????????? fastboot` or causes `Write to device failed (no link)`, the stock ABL USB controller did not reset cleanly on the warm-reboot path:
+  - Prefer restarting into Fastboot from the **Fastboot** button at the bottom of the macOS `PadCompanion` menu bar panel;
+  - When in Android, power off completely first, then cold-boot into Fastboot by holding **Volume Down + Power**;
+  - If already stuck on the broken Fastboot screen, replug the USB-C cable or switch to a native motherboard USB port, or hold Power to force shut down and cold-boot into Fastboot.
 - Plug directly into a native host USB port with a reliable cable instead of an unpowered hub.
 
 ### 5. Why does my tablet fail to stay in Fastboot on ColorOS 17 (`OPD2404_17.0.0.x` / Android 17)?
@@ -64,9 +68,9 @@ This guide answers common questions for **OnePlus Pad Pro (`OPD2404`)** and glob
 
 ### 1. I have no physical keyboard. How do I log in and type?
 - The built-in **`pad-osk`** daemon monitors LoginWindow, Lock Screen, and Aqua desktop:
-  - Automatically shows the native macOS Accessibility Keyboard when no physical keyboard is connected;
+  - Automatically shows the system Accessibility Keyboard on LoginWindow and Lock Screen, and enables the half-screen Touch Keyboard by default on the unlocked desktop when no physical keyboard is connected;
   - Hides automatically when the magnetic keyboard, Bluetooth keyboard, or USB keyboard attaches, while accurately filtering stylus/digitizer HID interfaces so attaching a stylus never suppresses the on-screen keyboard;
-  - Supports both the default always-on mode (with manual-hide memory) and an optional **Focus Auto-Show mode** (shows on text input focus, hides on blur; safely falls back to always-on at LoginWindow or without Accessibility permission).
+  - Supports two modes with full reboot persistence: **Touch Keyboard** enabled by default (auto-shows on text focus, remembers docked/floating layout, landscape style, floating position, and manual pinned visibility), or toggle it off in `PadCompanion` to switch back to the compact macOS system virtual keyboard (desktop open/closed preference persists across reboots, while LoginWindow and Lock Screen always keep it available).
 
 ### 2. How does Wi-Fi work across menus and sleep?
 - WCN7850 is exposed as native `en0`, supporting 2.4 GHz / 5 GHz (Open / WPA2 / WPA3-SAE) directly from the macOS menu bar and Control Center.
@@ -79,7 +83,7 @@ Click the tablet icon in the top-right menu bar:
   - **Keep Awake**: Prevent display idle sleep;
   - **Auto-Rotate Screen**: Lock/unlock 4-way auto-rotation immediately;
   - **Rear Torch**: Graphical toggle and multi-level brightness submenu (25% / 50% / 75% / 100% / Off) backed by `pad-torch` with guided administrator authorization;
-  - **On-Screen Keyboard**: Manual toggle + Focus Auto-Show mode toggle;
+  - **On-Screen Keyboard & Touch Keyboard**: Manually toggle visibility or enable/disable the half-screen **Touch Keyboard** (turning it off switches to the system virtual keyboard and hides the Docked/Floating selector while persisting your state across reboots);
   - **Mac Keyboard Layout & Stylus Anti-Drop / Idle Refresh (30 Hz / 120 Hz)**: Toggle keyboard modifier layout and adaptive refresh floor (gracefully disabled with hint on older kernels);
   - **Battery Charge Limit (80% / 90% / 100%)**: Set charge-cap presets with live charge policy & peak wattage status;
   - **Night Shift (Hardware Warm Color)**: Switch between Off / 4800K / 3800K / 3000K presets backed by DSPP color matrix;

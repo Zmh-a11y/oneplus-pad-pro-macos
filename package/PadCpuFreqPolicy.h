@@ -104,6 +104,34 @@ inline constexpr unsigned storageBoostFloorPct(unsigned domain, int32_t domTempM
     }
 }
 
+// 冷启动助推窗口：开机前 45 秒内为 LaunchDaemons（如代理/网络核心）与系统服务并发启动
+// 提供 CPU/L3/DDR 响应下限，避免固件遗留 480/499 MHz 导致后台服务冷启动超时。
+inline constexpr uint64_t kBootBoostWindowNs = 45000000000ull;
+inline constexpr int32_t kBootBoostTempLimitMc = 85000;
+inline constexpr unsigned kBootBoostL3Pct = 75u;
+inline constexpr unsigned kBootBoostMinDdrLevel = 5u;
+
+inline constexpr bool bootBoostActive(uint64_t uptimeNs, int32_t maxCpuTempMc, bool ecoMode) {
+    return !ecoMode &&
+           uptimeNs < kBootBoostWindowNs &&
+           (maxCpuTempMc <= 0 || maxCpuTempMc < kBootBoostTempLimitMc);
+}
+
+inline constexpr unsigned bootBoostClusterFloorPct(unsigned domain) {
+    switch (domain) {
+    case 3: // A720-high
+        return 85u;
+    case 2: // X4 Prime
+        return 80u;
+    case 1: // A720-low
+        return 80u;
+    case 0: // A520 E cluster
+        return 70u;
+    default:
+        return 0u;
+    }
+}
+
 // Smooth pre-LMh thermal cap curve (%) for pure-CPU workloads (!activeGaming && !warmUiGpu).
 // Gives A720-low (d1) its own earlier curve matching its lower SM8650 LMh cliff relative
 // to A720-high (d3), and glides X4 (d2) and d3 gently before bang-bang 480-729 MHz droop

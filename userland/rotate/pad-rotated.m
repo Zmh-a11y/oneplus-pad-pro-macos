@@ -780,9 +780,17 @@ static void refresh_rotation(void) {
             }
             return;
         }
+        const bool wasParked = gParked;
         gParked = false;
         uint64_t next = step_rotation_once();
-        if (!gRotationInFlight && can_park(gPanelAsleep, monotonic_ms(), gWakeGraceUntil)) {
+        if (!gPanelAsleep && !gPendingSessionReset) gWakeGraceUntil = 0;
+        uint64_t nowMs = monotonic_ms();
+        if (wasParked && gPanelAsleep && gWakeGraceUntil == 0) {
+            gWakeGraceUntil = nowMs + 1500ULL;
+        }
+        if (!gRotationInFlight && gPanelAsleep && nowMs < gWakeGraceUntil) {
+            next = OPD2404_ROTATE_SAMPLE_MS;
+        } else if (!gRotationInFlight && can_park(gPanelAsleep, nowMs, gWakeGraceUntil)) {
             gParked = true;
             next = kMissedWakeRetryMs;
         }
@@ -790,7 +798,7 @@ static void refresh_rotation(void) {
             intervalMs = next;
             uint64_t ns = next * NSEC_PER_MSEC;
             dispatch_source_set_timer(gPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
-                                      ns, next >= OPD2404_ROTATE_IDLE_MS ? ns / 10 : 0);
+                                      ns, (gParked || next >= OPD2404_ROTATE_IDLE_MS) ? ns / 10 : 0);
         }
         if (recheck || gPendingSessionReset) {
             recheck = false;
@@ -1051,13 +1059,15 @@ int main(int argc, char **argv) {
         NSMutableArray *observers = [NSMutableArray array];
         void (^onWorkspaceEvent)(bool) = ^(bool isWake) {
             if (isWake) { gParked = false; gWakeGraceUntil = monotonic_ms() + 1500ULL; }
+            else { gWakeGraceUntil = 0; }
             if (gRotationInFlight) gPendingSessionReset = true;
             else { gLastSyncedTouchDeg = -1; opd2404_accel_filter_init(&gAccelFilter); }
         };
         for (NSString *name in @[NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
                                  NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidResignActiveNotification,
                                  NSWorkspaceSessionDidBecomeActiveNotification]) {
-            bool isWake = [name hasSuffix:@"WakeNotification"];
+            bool isWake = [name hasSuffix:@"WakeNotification"] ||
+                          [name isEqualToString:NSWorkspaceSessionDidBecomeActiveNotification];
             id token = [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
                                           usingBlock:^(NSNotification *note) {
                 (void)note;

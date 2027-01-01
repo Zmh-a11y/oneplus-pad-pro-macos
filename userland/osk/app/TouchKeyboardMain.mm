@@ -34,6 +34,8 @@
 #ifndef TOUCH_KEYBOARD_INHIBIT_NOTIFICATION
 #define TOUCH_KEYBOARD_INHIBIT_NOTIFICATION "org.opd2404.touchkeyboard.inhibit"
 #endif
+#define OPD2404_OSK_PREFS_DOMAIN_STR "org.opd2404.osk"
+#define OPD2404_LEGACY_COMPANION_DOMAIN_STR "org.opd2404.companion"
 
 using namespace pad::osk;
 
@@ -134,6 +136,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     NSRect _floatingFrame;
     BOOL _hasUserFloatingOrigin;
     NSRect _focusedFrameInScreen;
+    BOOL _restoreVisibleOnLaunch;
+    BOOL _pendingLaunchRestore;
+    BOOL _userPinnedVisible;
 
     BOOL _shown;
     int _visibleToken;
@@ -185,6 +190,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _contextKind = InputContextKind::Normal;
     _isDark = isSystemDarkAppearance();
     _morphProgress = 1.0;
+    [self loadPersistedSettings];
 
     _imkServer = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection"
                                 bundleIdentifier:@TOUCH_KEYBOARD_ID];
@@ -212,6 +218,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         if (connected) {
             strong->_manualForceShow = NO;
             [strong hidePanelAnimated:NO];
+        } else {
+            [strong tryRestorePinnedOrLaunchVisible];
+            [strong->_focus refreshContextAsync];
         }
     };
     _inhibitedByExternalKbd = _hid.hasExternalHardwareKeyboard;
@@ -227,7 +236,123 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     [self setupObservers];
     [self syncAppearanceAndInputSource];
     [self layoutForCurrentModeAnimated:NO];
+    if (_pendingLaunchRestore) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong __typeof__(weakSelf) strong = weakSelf;
+            if (!strong) return;
+            [strong tryRestorePinnedOrLaunchVisible];
+        });
+    }
     return self;
+}
+
+- (void)tryRestorePinnedOrLaunchVisible {
+    if ((!_pendingLaunchRestore && !_userPinnedVisible) || ![self canShowNow]) return;
+    _pendingLaunchRestore = NO;
+    _userPinnedVisible = YES;
+    _manualForceShow = YES;
+    _lastManualShowSec = CACurrentMediaTime();
+    if (!_shown) {
+        [self showPanelAnimated:NO];
+    }
+}
+
+#pragma mark - 偏好跨重启持久化
+
+- (void)loadPersistedSettings {
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    id rawLayout = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR(OPD2404_OSK_PREF_LAYOUT), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR)));
+    NSString *layoutStr = [rawLayout isKindOfClass:[NSString class]] ? (NSString *)rawLayout : nil;
+    if (!layoutStr.length) {
+        for (NSString *legacyDomain in @[@OPD2404_LEGACY_COMPANION_DOMAIN_STR, @"pad-companion"]) {
+            CFStringRef domRef = (__bridge CFStringRef)legacyDomain;
+            CFPreferencesAppSynchronize(domRef);
+            id legacyLayout = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("OskPreferredLayout"), domRef));
+            if ([legacyLayout isKindOfClass:[NSString class]] && ((NSString *)legacyLayout).length > 0) {
+                layoutStr = (NSString *)legacyLayout;
+                const char *migrated = opd2404_osk_normalize_layout(layoutStr.UTF8String);
+                CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_LAYOUT),
+                                         strcmp(migrated, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
+                                         CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+                CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+                break;
+            }
+        }
+    }
+    const char *normLayout = opd2404_osk_normalize_layout(layoutStr.UTF8String);
+    _preferredMode = (strcmp(normLayout, "floating") == 0) ? PresentationMode::Floating : PresentationMode::Docked;
+    _effectiveMode = _preferredMode;
+
+    id rawStyle = CFBridgingRelease(CFPreferencesCopyAppValue(
+        CFSTR(OPD2404_OSK_PREF_STYLE), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR)));
+    NSString *styleStr = [rawStyle isKindOfClass:[NSString class]] ? (NSString *)rawStyle : nil;
+    const char *normStyle = opd2404_osk_normalize_style(styleStr.UTF8String);
+    _landscapeStyle = (strcmp(normStyle, "pro") == 0) ? LandscapeStyle::Pro : LandscapeStyle::Comfort;
+
+    Boolean hasFloatValid = false;
+    Boolean hasFloat = CFPreferencesGetAppBooleanValue(
+        CFSTR(OPD2404_OSK_PREF_HAS_FLOAT_POS), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR), &hasFloatValid);
+    if (hasFloatValid && hasFloat) {
+        id rx = CFBridgingRelease(CFPreferencesCopyAppValue(
+            CFSTR(OPD2404_OSK_PREF_FLOAT_X), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR)));
+        id ry = CFBridgingRelease(CFPreferencesCopyAppValue(
+            CFSTR(OPD2404_OSK_PREF_FLOAT_Y), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR)));
+        if ([rx isKindOfClass:[NSNumber class]] && [ry isKindOfClass:[NSNumber class]]) {
+            const double fx = [(NSNumber *)rx doubleValue];
+            const double fy = [(NSNumber *)ry doubleValue];
+            if (std::isfinite(fx) && std::isfinite(fy)) {
+                NSScreen *scr = resolveBuiltinScreen();
+                const pad::osk::Rect scrRect = scr ? rectFromNSRect(scr.frame) : pad::osk::Rect{0, 0, 1500, 1060};
+                const pad::osk::Size flSz = Geometry::floatingSize(scrRect);
+                const pad::osk::Rect candidate = {fx, fy, flSz.width, flSz.height};
+                if (Geometry::isValidFloatingFrame(candidate, scrRect)) {
+                    _floatingFrame = nsRectFromRect(candidate);
+                    _hasUserFloatingOrigin = YES;
+                }
+            }
+        }
+    }
+
+    Boolean visValid = false;
+    Boolean restoreVis = CFPreferencesGetAppBooleanValue(
+        CFSTR(OPD2404_OSK_PREF_TOUCH_VISIBLE), CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR), &visValid);
+    _restoreVisibleOnLaunch = (visValid && restoreVis) ? YES : NO;
+    _pendingLaunchRestore = _restoreVisibleOnLaunch;
+}
+
+- (void)savePersistedSettingsPostNotify:(BOOL)postNotify {
+    CFStringRef layoutVal = (_preferredMode == PresentationMode::Floating) ? CFSTR("floating") : CFSTR("docked");
+    CFStringRef styleVal = (_landscapeStyle == LandscapeStyle::Pro) ? CFSTR("pro") : CFSTR("comfort");
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_LAYOUT), layoutVal, CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_STYLE), styleVal, CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_HAS_FLOAT_POS),
+                             _hasUserFloatingOrigin ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    if (_hasUserFloatingOrigin && std::isfinite(_floatingFrame.origin.x) && std::isfinite(_floatingFrame.origin.y)) {
+        CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_FLOAT_X),
+                                 (__bridge CFNumberRef)@((double)_floatingFrame.origin.x),
+                                 CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+        CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_FLOAT_Y),
+                                 (__bridge CFNumberRef)@((double)_floatingFrame.origin.y),
+                                 CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    }
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    if (postNotify) notify_post(OPD2404_OSK_NOTIFY_PREFS);
+}
+
+- (void)savePersistedRestoreVisible:(BOOL)visible {
+    _restoreVisibleOnLaunch = visible;
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_TOUCH_VISIBLE),
+                             visible ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN_STR));
+}
+
+- (void)handleWillPowerOff {
+    /* 仅落盘最新形态/风格/坐标；不以可能被菜单栏点击暂时收起的瞬时 _shown 覆盖用户显式开关偏好 */
+    [self savePersistedSettingsPostNotify:NO];
 }
 
 - (void)dealloc {
@@ -300,6 +425,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
     [ws addObserver:self selector:@selector(handleSleepOrResign) name:NSWorkspaceWillSleepNotification object:nil];
     [ws addObserver:self selector:@selector(handleSleepOrResign) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [ws addObserver:self selector:@selector(handleWillPowerOff) name:NSWorkspaceWillPowerOffNotification object:nil];
     [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceScreensDidWakeNotification object:nil];
     [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceDidWakeNotification object:nil];
     [ws addObserver:self selector:@selector(syncLockState) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
@@ -388,9 +514,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     switch (cmd) {
         case PAD_OSK_CMD_DOCKED:
             [self stopMorphAnimator];
-            _hasUserFloatingOrigin = NO;
-            _floatingFrame = NSZeroRect;
-            [self switchPresentationTo:PresentationMode::Docked animated:NO];
+            [self switchPresentationTo:PresentationMode::Docked animated:NO postNotify:NO];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
                 _lastManualShowSec = CACurrentMediaTime();
@@ -398,7 +522,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             }
             break;
         case PAD_OSK_CMD_FLOATING:
-            [self switchPresentationTo:PresentationMode::Floating animated:YES];
+            [self switchPresentationTo:PresentationMode::Floating animated:YES postNotify:NO];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
                 _lastManualShowSec = CACurrentMediaTime();
@@ -421,7 +545,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             const PresentationMode next = (_preferredMode == PresentationMode::Floating)
                 ? PresentationMode::Docked
                 : PresentationMode::Floating;
-            [self switchPresentationTo:next animated:YES];
+            [self switchPresentationTo:next animated:YES postNotify:YES];
             if (!_shown && [self canShowNow]) {
                 _manualForceShow = YES;
                 _lastManualShowSec = CACurrentMediaTime();
@@ -439,6 +563,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         _manualForceShow = NO;
         [self hidePanelAnimated:NO];
     } else {
+        [self tryRestorePinnedOrLaunchVisible];
         [_focus refreshContextAsync];
     }
 }
@@ -463,6 +588,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _hasUserFloatingOrigin = NO;
     _floatingFrame = NSZeroRect;
     _preferredMode = PresentationMode::Docked;
+    [self savePersistedSettingsPostNotify:YES];
     [self layoutForCurrentModeAnimated:NO];
 }
 
@@ -505,6 +631,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (void)handleScreenUnlocked {
     _locked = NO;
+    [self tryRestorePinnedOrLaunchVisible];
     [_focus refreshContextAsync];
 }
 
@@ -518,6 +645,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         [self handleSleepOrResign];
         [self hidePanelAnimated:NO];
     } else {
+        [self tryRestorePinnedOrLaunchVisible];
         [_focus refreshContextAsync];
     }
 }
@@ -552,7 +680,15 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)switchPresentationTo:(PresentationMode)target animated:(BOOL)animated {
+    [self switchPresentationTo:target animated:animated postNotify:YES];
+}
+
+- (void)switchPresentationTo:(PresentationMode)target animated:(BOOL)animated postNotify:(BOOL)postNotify {
+    const BOOL changed = (_preferredMode != target);
     _preferredMode = target;
+    if (changed || postNotify) {
+        [self savePersistedSettingsPostNotify:postNotify];
+    }
     NSScreen *scr = resolveBuiltinScreen();
     const pad::osk::Rect scrRect = scr ? rectFromNSRect(scr.frame) : pad::osk::Rect{0, 0, 1500, 1060};
     const PresentationMode nextEff = Geometry::resolveEffectiveMode(_preferredMode, scrRect);
@@ -587,6 +723,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     _landscapeStyle = (_landscapeStyle == LandscapeStyle::Pro) ? LandscapeStyle::Comfort : LandscapeStyle::Pro;
     _topBar.landscapeStyle = _landscapeStyle;
     _keyView.landscapeStyle = _landscapeStyle;
+    [self savePersistedSettingsPostNotify:YES];
     [_keyView rebuildKeyplane];
 }
 
@@ -787,8 +924,11 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)manualDismiss {
+    _userPinnedVisible = NO;
+    _pendingLaunchRestore = NO;
     _manualForceShow = NO;
     _lastManualDismissSec = CACurrentMediaTime();
+    [self savePersistedRestoreVisible:NO];
     [_focus notifyManualDismiss];
     [self hidePanelAnimated:YES];
 }
@@ -797,8 +937,12 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     if (_shown) {
         [self manualDismiss];
     } else {
+        if (![self canShowNow]) return;
+        _userPinnedVisible = YES;
+        _pendingLaunchRestore = NO;
         _manualForceShow = YES;
         _lastManualShowSec = CACurrentMediaTime();
+        [self savePersistedRestoreVisible:YES];
         [self showPanelAnimated:YES];
     }
 }
@@ -848,7 +992,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 
 - (BOOL)focusMonitorCanAutoDismissOnExternalTap:(PadFocusMonitor *)monitor {
     (void)monitor;
-    return _shown && ((CACurrentMediaTime() - _lastManualShowSec) >= 0.35);
+    return _shown && !_userPinnedVisible && ((CACurrentMediaTime() - _lastManualShowSec) >= 0.35);
 }
 
 - (void)focusMonitorDidDetectCursorOrFocusInvalidation:(PadFocusMonitor *)monitor {
@@ -897,6 +1041,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
         }
         [self showPanelAnimated:YES];
     } else {
+        if (_userPinnedVisible) {
+            return;
+        }
         if (!_manualForceShow || (CACurrentMediaTime() - _lastManualShowSec) >= 0.35) {
             _manualForceShow = NO;
             [self hidePanelAnimated:YES];
@@ -1093,6 +1240,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     const pad::osk::Rect snapped = Geometry::clampAndSnapFloating(cur, scrRect, true);
     _floatingFrame = nsRectFromRect(snapped);
     _hasUserFloatingOrigin = YES;
+    [self savePersistedSettingsPostNotify:NO];
     [_panel setFrame:_floatingFrame display:YES];
 }
 
@@ -1137,6 +1285,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     const PresentationMode next = (prog < 0.55) ? PresentationMode::Floating : PresentationMode::Docked;
     _preferredMode = next;
     _effectiveMode = Geometry::resolveEffectiveMode(next, scrRect);
+    [self savePersistedSettingsPostNotify:YES];
     _morphFloatingStart = flR;
     _morphDockedEnd = dockedR;
     _morphTarget = (_effectiveMode == PresentationMode::Floating) ? 0.0 : 1.0;

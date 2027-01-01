@@ -445,7 +445,26 @@ class HostTransport:
         return self._shell(command, **kwargs).decode().strip()
 
     def _fastboot_state(self):
-        result = self._run("fastboot", "getvar", "all", timeout=10)
+        try:
+            result = self._run("fastboot", "getvar", "all", timeout=10)
+        except subprocess.TimeoutExpired as exc:
+            if pad_device_identity.has_only_broken_fastboot(self.serial):
+                raise pad_device_identity.FastbootLinkError(
+                    pad_device_identity.fastboot_warm_reboot_guidance(self.serial)
+                ) from exc
+            raise
+        except subprocess.CalledProcessError as exc:
+            combined = b"\n".join(
+                part for part in (exc.stdout or b"", exc.stderr or b"") if part
+            ).decode(errors="replace").strip()
+            if (pad_device_identity.is_fastboot_link_error_text(combined)
+                    or pad_device_identity.has_only_broken_fastboot(self.serial)):
+                summary = combined.splitlines()[0] if combined else str(exc)
+                raise pad_device_identity.FastbootLinkError(
+                    f"Fastboot 通信失败（{summary}）。\n"
+                    f"{pad_device_identity.fastboot_warm_reboot_guidance(self.serial)}"
+                ) from exc
+            raise
         text = (result.stderr + result.stdout).decode(errors="replace")
         fields = dict(re.findall(r"(?m)^(?:\(bootloader\)\s*)?([\w-]+(?::[\w-]+)?):[ \t]*([^\r\n]+)", text))
         sizes = {k.split(":")[1]: _integer(v) for k, v in fields.items() if k.startswith("partition-size:")}

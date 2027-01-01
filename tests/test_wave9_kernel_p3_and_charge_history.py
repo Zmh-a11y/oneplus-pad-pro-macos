@@ -159,7 +159,7 @@ struct Session {
     bool otgInitPending = false, pumpFailed = false, pumpCandidate = false;
     unsigned hvRequests = 0;
     bool weSuspendedCharger = false, bypassActive = false, fccInitialized = false, fastPollNeeded = false;
-    bool chgEnableRetrySent = false;
+    bool chgEnableRetrySent = false, unsuspendSent = false;
     PadChargerState chg{};
     uint32_t lastOp = 0, lastId = 0, lastVal = 0;
     uint32_t chgEnableWrites = 0, lastChgEnableVal = 1u;

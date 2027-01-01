@@ -446,6 +446,9 @@ int main(void) {
             self.assertIn("refresh_rotation();", source[start:start + 700])
         self.assertIn("dispatch_source_set_timer(gPollTimer", source)
         self.assertNotIn("scheduledTimerWithTimeInterval:0.10", source)
+        self.assertIn("gPanelAsleep && nowMs < gWakeGraceUntil", source)
+        self.assertIn("next = OPD2404_ROTATE_SAMPLE_MS;", source)
+        self.assertIn("else { gWakeGraceUntil = 0; }", source)
 
     def test_rotated_build_stage_compose_and_kernel_contracts(self):
         self.assertIn("build_pad_rotated", build_installer_img.RUNTIME["scripts"])

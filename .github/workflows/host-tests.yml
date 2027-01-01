@@ -197,4 +197,5 @@ jobs:
             tests.test_upstream_pins_and_gpu_provenance `
             tests.test_ram_storage_tier_matrix `
             tests.test_ota_rollback `
-            tests.test_github_online_update
+            tests.test_github_online_update `
+            tests.test_pad_install_fastboot_link

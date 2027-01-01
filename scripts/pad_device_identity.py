@@ -18,6 +18,35 @@ EXCLUDED_SERIALS = frozenset()
 DEFAULT_SUPPORTED_MODELS = ("OPD2404", "OPD2403")
 
 
+class FastbootLinkError(RuntimeError):
+    """Fastboot USB 链路异常（序列号显示为 ???????????? 或命令返回 no link）。"""
+
+
+def is_broken_fastboot_serial(token: str) -> bool:
+    """识别 SM8650 Android 暖复位进 Fastboot 后常见的纯问号异常序列号（如 ????????????）。"""
+    cleaned = (token or "").strip()
+    return len(cleaned) >= 4 and set(cleaned) == {"?"}
+
+
+def is_fastboot_link_error_text(text: str) -> bool:
+    lowered = (text or "").lower()
+    return "no link" in lowered or "write to device failed" in lowered
+
+
+def fastboot_warm_reboot_guidance(serial: str = "") -> str:
+    target = serial or "目标平板"
+    return (
+        f"检测到设备 {target} 处于 Fastboot 异常 USB 链路状态（序列号显示为 ???????????? 或命令返回 no link）。\n"
+        "该现象通常发生在 Android 系统内直接通过 `adb reboot bootloader` 暖复位进入 Fastboot 时，"
+        "原厂 ABL USB 控制器未能完成干净复位。\n"
+        "建议按以下方式恢复：\n"
+        "1. 优先在 macOS 顶部状态栏控制面板底部点击「Fastboot」按钮重启进入；\n"
+        "2. 若当前位于 Android，请先彻底关机，再长按「音量下键 + 电源键」冷启动进入 Fastboot；\n"
+        "3. 若平板已停留在异常 Fastboot 界面，可尝试重新插拔 USB-C 数据线或更换电脑主板原生 USB 口，"
+        "如仍无法识别请长按电源键强制关机后冷启动进入 Fastboot。"
+    )
+
+
 def load_identity():
     identity = json.loads(CONFIG.read_text(encoding="utf-8"))
     if LOCAL_CONFIG.is_file():
@@ -88,10 +117,37 @@ def discover_usb_serials(transport="adb"):
         serial, state = fields[0], fields[1]
         if transport == "adb" and state not in ("device", "recovery"):
             continue
+        if transport == "fastboot" and state != "fastboot":
+            continue
         if ":" in serial:
             continue
         serials.append(serial)
     return serials
+
+
+def has_only_broken_fastboot(target_serial: str = "") -> bool:
+    """快检 fastboot devices：当未见目标真序列号但存在 ???????????? fastboot 时返回 True。"""
+    try:
+        res = subprocess.run(
+            ["fastboot", "devices"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    has_target = False
+    has_broken = False
+    for line in (res.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "fastboot":
+            if target_serial and fields[0] == target_serial:
+                has_target = True
+            elif is_broken_fastboot_serial(fields[0]):
+                has_broken = True
+    return has_broken and not has_target
 
 
 def resolve_serial(transport="adb", explicit=None, autodetect=True, identity=None):
@@ -108,7 +164,14 @@ def resolve_serial(transport="adb", explicit=None, autodetect=True, identity=Non
     if not autodetect:
         return None
     excluded = EXCLUDED_SERIALS | set(data.get("excluded_serials", []))
-    candidates = [s for s in discover_usb_serials(transport) if s not in excluded]
+    raw_candidates = [s for s in discover_usb_serials(transport) if s not in excluded]
+    if transport == "fastboot":
+        valid_candidates = [s for s in raw_candidates if not is_broken_fastboot_serial(s)]
+        if not valid_candidates and any(is_broken_fastboot_serial(s) for s in raw_candidates):
+            raise FastbootLinkError(fastboot_warm_reboot_guidance(""))
+        candidates = valid_candidates
+    else:
+        candidates = raw_candidates
     if len(candidates) == 1:
         return validate_serial(candidates[0], data)
     if not candidates:

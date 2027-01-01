@@ -4,6 +4,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>org.opd2404.osk</string>
+    <key>ProcessType</key><string>Interactive</string>
     <key>ProgramArguments</key>
     <array><string>/private/var/ngpu/bin/pad-osk</string></array>
     <key>LimitLoadToSessionType</key>

@@ -15,6 +15,13 @@
 #define OPD2404_COVER_PRODUCT_ID 0x3869u
 
 #define OPD2404_OSK_PREF_MODE "OskMode"
+#define OPD2404_OSK_PREF_LAYOUT "TouchKeyboardLayout"
+#define OPD2404_OSK_PREF_STYLE "TouchKeyboardStyle"
+#define OPD2404_OSK_PREF_FLOAT_X "TouchKeyboardFloatingX"
+#define OPD2404_OSK_PREF_FLOAT_Y "TouchKeyboardFloatingY"
+#define OPD2404_OSK_PREF_HAS_FLOAT_POS "TouchKeyboardHasFloatingOrigin"
+#define OPD2404_OSK_PREF_TOUCH_VISIBLE "TouchKeyboardRestoreVisible"
+#define OPD2404_OSK_PREF_SYSTEM_DESIRED "SystemOskDesired"
 #define OPD2404_OSK_NOTIFY_PREFS "org.opd2404.osk.prefs"
 #define OPD2404_OSK_MODE_NOTIFY "org.opd2404.osk.mode"
 #define OPD2404_ROTATED_DID_CHANGE_NOTIFY "org.opd2404.rotated.didChange"
@@ -349,13 +356,23 @@ typedef struct {
     enum PadOskDualState system;
 } PadOskDualTarget;
 
+static inline const char *opd2404_osk_normalize_layout(const char *layout) {
+    if (layout && strcmp(layout, "floating") == 0) return "floating";
+    return "docked";
+}
+
+static inline const char *opd2404_osk_normalize_style(const char *style) {
+    if (style && strcmp(style, "pro") == 0) return "pro";
+    return "comfort";
+}
+
 static inline bool opd2404_osk_starts_touch(enum PadTouchKeyboardState *touch, bool wanted) {
     if (!touch || !wanted || *touch != PAD_TOUCH_ABSENT) return false;
     *touch = PAD_TOUCH_STARTING;
     return true;
 }
 
-static inline PadOskDualTarget opd2404_osk_dual_target(PadOskDualFacts now) {
+static inline PadOskDualTarget opd2404_osk_dual_target_ex(PadOskDualFacts now, bool systemOskDesired) {
     PadOskDualTarget target = {PAD_OSK_DUAL_LEAVE, PAD_OSK_DUAL_LEAVE};
     if (now.switchControl) return target;
     if (now.keyboard) {
@@ -366,13 +383,17 @@ static inline PadOskDualTarget opd2404_osk_dual_target(PadOskDualFacts now) {
         target.system = PAD_OSK_DUAL_ON;
     } else if (now.alwaysSystemOsk) {
         target.touch = PAD_OSK_DUAL_OFF;
-        target.system = PAD_OSK_DUAL_ON;
+        target.system = systemOskDesired ? PAD_OSK_DUAL_ON : PAD_OSK_DUAL_OFF;
     } else {
         target.touch = PAD_OSK_DUAL_ON;
         /* 仅在 PadTouchKeyboard 确认就绪（IMK + 虚拟 HID 均上线）后才关闭系统兜底键盘，避免启动空窗期无键盘 */
         target.system = (now.touchKeyboard == PAD_TOUCH_THERE) ? PAD_OSK_DUAL_OFF : PAD_OSK_DUAL_ON;
     }
     return target;
+}
+
+static inline PadOskDualTarget opd2404_osk_dual_target(PadOskDualFacts now) {
+    return opd2404_osk_dual_target_ex(now, true);
 }
 
 /* 根据偏好开关（enabled）与 Assistive Control 进程存活状态（running）综合判断是否需要切换系统软键盘。 */

@@ -98,13 +98,14 @@ static inline bool opd2404_charge_limit_eval(PadChargeLimitState *st, int soc_pc
 }
 
 /*
- * 电芯温控安全阶梯曲线（temp_deci_c 单位为 0.1°C，例如 380 表示 38.0°C）：
+ * 电芯温控安全阶梯曲线（temp_deci_c 单位为 0.1°C，对齐一加官方平板 SUPERVOOC 策略）：
  * - < 0.0°C       : 低温停充（0 mA，关闭电荷泵）
  * - 0.0..15.0°C   : 低温缓充（1500 mA，关闭电荷泵）
- * - 15.1..38.0°C  : 正常全速（6000 mA，允许双 SC8547A 电荷泵）
- * - 38.1..43.0°C  : 温热降流（3000 mA，允许双电荷泵降档）
- * - 43.1..48.0°C  : 高温限流（1500 mA，关闭电荷泵切回主充）
- * - > 48.0°C      : 过温停充（0 mA，关闭电荷泵）
+ * - 15.1..42.0°C  : 正常全速（6000 mA / 67W，允许双 SC8547A 电荷泵）
+ * - 42.1..44.5°C  : 常温高段（4500 mA / ~38W，允许双电荷泵高速闪充）
+ * - 44.6..48.0°C  : 温热持续（3000 mA / ~25W，允许双电荷泵维持闪充协议）
+ * - 48.1..51.0°C  : 高温限流（1500 mA，关闭电荷泵切回主充）
+ * - > 51.0°C      : 过温停充（0 mA，关闭电荷泵）
  */
 static inline void opd2404_charge_thermal_step(int temp_deci_c, uint8_t *out_tier,
                                                uint32_t *out_max_ma, bool *out_cp_ok) {
@@ -120,15 +121,19 @@ static inline void opd2404_charge_thermal_step(int temp_deci_c, uint8_t *out_tie
         tier = PAD_CHG_THERMAL_COOL;
         max_ma = 1500u;
         cp_ok = false;
-    } else if (temp_deci_c <= 380) {
+    } else if (temp_deci_c <= 420) {
         tier = PAD_CHG_THERMAL_NORMAL;
         max_ma = 6000u;
         cp_ok = true;
-    } else if (temp_deci_c <= 430) {
+    } else if (temp_deci_c <= 445) {
+        tier = PAD_CHG_THERMAL_WARM;
+        max_ma = 4500u;
+        cp_ok = true;
+    } else if (temp_deci_c <= 480) {
         tier = PAD_CHG_THERMAL_WARM;
         max_ma = 3000u;
         cp_ok = true;
-    } else if (temp_deci_c <= 480) {
+    } else if (temp_deci_c <= 510) {
         tier = PAD_CHG_THERMAL_HOT;
         max_ma = 1500u;
         cp_ok = false;
@@ -149,8 +154,9 @@ static inline uint32_t opd2404_charge_float_mv(int deci_c) {
     return deci_c >= 450 ? 4130u : (deci_c < 50 ? 4430u : 4455u);
 }
 static inline uint8_t opd2404_charge_request_code(int deci_c) {
-    if (deci_c <= 150 || deci_c > 430) return 0;
-    if (deci_c > 380) return 30;
+    if (deci_c <= 150 || deci_c > 480) return 0;
+    if (deci_c > 445) return 30;
+    if (deci_c > 420) return 45;
     return 61;
 }
 

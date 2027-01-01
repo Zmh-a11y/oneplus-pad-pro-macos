@@ -114,6 +114,18 @@ int main(void) {
 
     PadChargerDetail cdThermHold = {true, PAD_CHG_PROTO_PD_9V, true, true, 9000, 0, 0};
     assert(opd2404_charger_is_bypass_or_hold(&bmCharging, &cdThermHold) == true);
+
+    /* 5. 日历残留进程清理判定与同源触控键盘布局规范化 */
+    assert(opd2404_window_is_regular_visible(0, 800.0, 600.0) == true);
+    assert(opd2404_window_is_regular_visible(0, 1.0, 1.0) == false);
+    assert(opd2404_window_is_regular_visible(25, 800.0, 600.0) == false);
+    assert(opd2404_should_terminate_windowless_calendar(true, false) == true);
+    assert(opd2404_should_terminate_windowless_calendar(true, true) == false);
+    assert(opd2404_should_terminate_windowless_calendar(false, false) == false);
+    assert(strcmp(opd2404_companion_normalize_osk_layout("floating"), "floating") == 0);
+    assert(strcmp(opd2404_companion_normalize_osk_layout("docked"), "docked") == 0);
+    assert(strcmp(opd2404_companion_normalize_osk_layout("portrait"), "docked") == 0);
+    assert(strcmp(opd2404_companion_normalize_osk_layout(NULL), "docked") == 0);
     return 0;
 }
 '''
@@ -197,6 +209,27 @@ int main(void) {
     opd2404_osk_init(&p);
     d = opd2404_osk_evaluate_ex(&p, 0, 0, false, false, PAD_OSK_MODE_FOCUS, false, false, false);
     assert(d.action == PAD_OSK_SHOW && strcmp(d.reason, "startup-no-keyboard") == 0);
+
+    /* 5. 双层键盘系统键盘开关记忆与布局/风格规范化 */
+    assert(strcmp(opd2404_osk_normalize_layout("floating"), "floating") == 0);
+    assert(strcmp(opd2404_osk_normalize_layout("docked"), "docked") == 0);
+    assert(strcmp(opd2404_osk_normalize_layout(NULL), "docked") == 0);
+    assert(strcmp(opd2404_osk_normalize_style("pro"), "pro") == 0);
+    assert(strcmp(opd2404_osk_normalize_style("comfort"), "comfort") == 0);
+    assert(strcmp(opd2404_osk_normalize_style(NULL), "comfort") == 0);
+
+    PadOskDualFacts sysFacts = {false, false, false, true, PAD_TOUCH_ABSENT};
+    PadOskDualTarget sysOn = opd2404_osk_dual_target_ex(sysFacts, true);
+    assert(sysOn.touch == PAD_OSK_DUAL_OFF && sysOn.system == PAD_OSK_DUAL_ON);
+    PadOskDualTarget sysOff = opd2404_osk_dual_target_ex(sysFacts, false);
+    assert(sysOff.touch == PAD_OSK_DUAL_OFF && sysOff.system == PAD_OSK_DUAL_OFF);
+    /* 锁屏/登录页始终强制开启系统软键盘以便输入密码，不受桌面关闭记忆影响 */
+    PadOskDualFacts lockFacts = {false, false, true, true, PAD_TOUCH_ABSENT};
+    PadOskDualTarget lockTarget = opd2404_osk_dual_target_ex(lockFacts, false);
+    assert(lockTarget.touch == PAD_OSK_DUAL_LEAVE && lockTarget.system == PAD_OSK_DUAL_ON);
+    /* 原接口保持默认开启系统键盘向后兼容 */
+    PadOskDualTarget compatTarget = opd2404_osk_dual_target(sysFacts);
+    assert(compatTarget.touch == PAD_OSK_DUAL_OFF && compatTarget.system == PAD_OSK_DUAL_ON);
     return 0;
 }
 '''
@@ -274,6 +307,11 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
             "opd2404_charger_protocol_label",
             "actionToggleOskFocusMode:",
             "OPD2404_OSK_NOTIFY_NAME",
+            "OPD2404_OSK_PREFS_LAYOUT_KEY",
+            "OPD2404_OSK_PREFS_SYS_DESIRED_KEY",
+            "OPD2404_COMPANION_PREF_REOPEN_WINDOWS",
+            "PadTerminateWindowlessCalendarIfNeeded",
+            "半屏触控键盘",
             "errno == EINTR",
             "totalWritten < payload.length",
             "totalRead < sizeof(buf) - 1",
@@ -290,16 +328,23 @@ class Wave2UxCompanionOskTests(unittest.TestCase):
     def test_pad_osk_wave2_source_contracts(self):
         src = (ROOT / "userland/osk/pad-osk.m").read_text(encoding="utf-8")
         hdr = (ROOT / "userland/osk/OskPolicy.h").read_text(encoding="utf-8")
+        touch_main = (ROOT / "userland/osk/app/TouchKeyboardMain.mm").read_text(encoding="utf-8")
         for token in (
             "kIOHIDProductKey",
             "opd2404_osk_is_external_keyboard_ex",
-            "opd2404_osk_dual_target",
+            "opd2404_osk_dual_target_ex",
+            "OPD2404_OSK_PREF_SYSTEM_DESIRED",
             "OPD2404_OSK_NOTIFY_PREFS",
             "--mode",
         ):
             self.assertIn(token, src)
-        for token in ("opd2404_osk_evaluate_ex", "opd2404_osk_is_text_input_role"):
+        for token in ("opd2404_osk_evaluate_ex", "opd2404_osk_is_text_input_role",
+                      "opd2404_osk_dual_target_ex", "OPD2404_OSK_PREF_TOUCH_VISIBLE"):
             self.assertIn(token, hdr)
+        for token in ("loadPersistedSettings", "savePersistedSettingsPostNotify:",
+                      "savePersistedRestoreVisible:", "NSWorkspaceWillPowerOffNotification",
+                      "OPD2404_OSK_PREF_TOUCH_VISIBLE"):
+            self.assertIn(token, touch_main)
 
     def test_bilingual_readme_alignment(self):
         zh = (ROOT / "README.md").read_text(encoding="utf-8")

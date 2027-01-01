@@ -189,9 +189,13 @@ public:
         const bool present = (v[Present] == 1);
         const bool online = (v[Online] == 1);
         const bool fullyCharged = (present && v[Status] == 4);
+        PadChargerState chg{};
+        const bool haveChg = opd2404_charger_state(&chg);
+        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
         // The firmware can report CHARGING while the adapter is supplying only
         // part of the system load. The gauge measures the current into the cell.
-        const bool charging = (present && online && v[Status] == 1 && v[Current] < 0);
+        const bool charging = (present && online &&
+            ((v[Status] == 1 && v[Current] < 0) || (pump && (v[Current] < 0 || chg.pumpIbusMa >= 500))));
         setBatteryInstalled(present);
         setExternalConnected(online);
         flag("AppleRawExternalConnected", online);
@@ -234,9 +238,6 @@ public:
         if ((valid & (1u << Temperature)) && v[Temperature] >= -4000 && v[Temperature] <= 12000)
             number("Temperature", static_cast<uint32_t>((v[Temperature] + 27315) / 10));
         else clearReading("Temperature");
-        PadChargerState chg{};
-        const bool haveChg = opd2404_charger_state(&chg);
-        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
         // 直充时主充输入已挂起，供电能力来自运行中的电荷泵。
         setExternalChargeCapable(pump || (online && (valid & (1u << UsbLimit)) && v[UsbLimit] > 0));
         // IOPM counts the logical power source exposed by this driver.

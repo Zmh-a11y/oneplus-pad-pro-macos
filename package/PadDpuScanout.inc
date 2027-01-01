@@ -1956,6 +1956,7 @@ bool padColdBringup(bool pulseReset) {
     padPipeFlipMask = 0u;
     padUsedPipeMask = 0xfu;
     padUsedMrMask = 0u;
+    padCurPlan = {};
     padLayoutLatched = false;
     padLayoutQueued = false;
     padCustomMode = false;
@@ -3471,6 +3472,22 @@ bool padAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
     note(1, -1, request);
     return true;
 }
+static bool padPlanMatches(const pad_dpu::rm::Plan &a, const pad_dpu::rm::Plan &b) {
+    if (a.count != b.count || a.activeMask != b.activeMask || a.pipeMask != b.pipeMask ||
+        a.mrPipeMask != b.mrPipeMask || a.usesDma45 != b.usesDma45) {
+        return false;
+    }
+    for (unsigned i = 0; i < a.count; ++i) {
+        const auto &x = a.items[i];
+        const auto &y = b.items[i];
+        if (x.pipe != y.pipe || x.rect != y.rect || x.layer != y.layer || x.slice != y.slice ||
+            x.stage != y.stage || x.mrMode != y.mrMode || x.ox0 != y.ox0 || x.ox1 != y.ox1 ||
+            x.oy0 != y.oy0 || x.oy1 != y.oy1) {
+            return false;
+        }
+    }
+    return true;
+}
 bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwapPlan &plan) {
     __atomic_fetch_add(&opd2404_dpu_detach_stats[44], 1u, __ATOMIC_RELAXED);
     if (!gpuBypass && !native_legacy_prepare_scanout()) {
@@ -3611,6 +3628,39 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         opd2404_dpu_detach_stats[45] = failCode ? failCode : 7u;
         for (auto &view : views) OSSafeReleaseNULL(view);
         native_legacy_transfer_observed(kIOReturnNoMemory, request, 0);
+        finishTransfer(request, true);
+        return true;
+    }
+    if (!padPending && padShadowFlushMask && padDisplayBusLive()) {
+        padShadowFlushMask &= padRead(0x16018u);
+    }
+    const bool noopSwap = !padPending && !padChangingMode && !padBlanked &&
+                          !padLayoutQueued && !padShadowFlushMask &&
+                          padCurPlan.count > 0 && padCurPlan.pipeMask == padUsedPipeMask &&
+                          padCurPlan.mrPipeMask == padUsedMrMask &&
+                          !(padCurPlan.usesDma45 && opd2404_dpu_rm_dp_active()) &&
+                          padPlanMatches(padCurPlan, route) &&
+                          !(route.activeMask & ~3u) && !padCurActive[2] && !padCurActive[3] &&
+                          !video[0].enabled() && !video[1].enabled() &&
+                          !plan.layers[0].updated && !plan.layers[1].updated &&
+                          active[0] && slots[0] >= 0 && slots[0] == shownSlot &&
+                          padCurActive[0] == active[0] && padCurActive[1] == active[1] &&
+                          (active[1] ? (padShownSlot1 >= 0 && slots[1] == padShownSlot1)
+                                     : padShownSlot1 < 0) &&
+                          plan.background == padCurBg &&
+                          strides[0] == padCurStride[0] && (!active[1] || strides[1] == padCurStride[1]) &&
+                          fmts[0] == padCurFormat[0] && (!active[1] || fmts[1] == padCurFormat[1]) &&
+                          trs[0] == padCurTransfer[0] && (!active[1] || trs[1] == padCurTransfer[1]) &&
+                          flips[0] == padCurFlip[0] && (!active[1] || flips[1] == padCurFlip[1]) &&
+                          padCurGeom[0] == geoms[0] && (!active[1] || padCurGeom[1] == geoms[1]) &&
+                          padCurUbwcInfo[0] == candUbwc[0] &&
+                          (!active[1] || padCurUbwcInfo[1] == candUbwc[1]);
+    if (noopSwap) {
+        for (auto &view : views) OSSafeReleaseNULL(view);
+        if (padMeasuredSwap == request) padMeasuredSwap = nullptr;
+        padReleaseReservations();
+        padArmVblank();
+        native_legacy_transfer_observed(kIOReturnSuccess, request, 0);
         finishTransfer(request, true);
         return true;
     }

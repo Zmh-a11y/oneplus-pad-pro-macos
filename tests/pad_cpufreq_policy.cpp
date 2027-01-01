@@ -128,6 +128,21 @@ int main() {
         assert(pad_cpufreq::storageBoostFloorPct(3, 90000) == 58u);
     }
 
+    // 6. BootBoost: active inside 45s cold-boot window when cool and not in eco/LPM mode.
+    {
+        assert(pad_cpufreq::bootBoostActive(0ull, 0, false));
+        assert(pad_cpufreq::bootBoostActive(10000000000ull, 65000, false));
+        assert(pad_cpufreq::bootBoostActive(pad_cpufreq::kBootBoostWindowNs - 1ull, 84999, false));
+        assert(!pad_cpufreq::bootBoostActive(pad_cpufreq::kBootBoostWindowNs, 50000, false));
+        assert(!pad_cpufreq::bootBoostActive(1000000000ull, 85000, false));
+        assert(!pad_cpufreq::bootBoostActive(1000000000ull, 40000, true));
+        assert(pad_cpufreq::bootBoostClusterFloorPct(0) == 70u);
+        assert(pad_cpufreq::bootBoostClusterFloorPct(1) == 80u);
+        assert(pad_cpufreq::bootBoostClusterFloorPct(2) == 80u);
+        assert(pad_cpufreq::bootBoostClusterFloorPct(3) == 85u);
+        assert(pad_cpufreq::bootBoostClusterFloorPct(4) == 0u);
+    }
+
     puts("PASS: pad_cpufreq_policy");
     return 0;
 }

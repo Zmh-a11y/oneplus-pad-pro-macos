@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "OskPolicy.h"
 
@@ -97,6 +98,11 @@ static bool gSessionInactive;
 static bool gLockVerifyPending;
 static dispatch_source_t gLockPollTimer;
 static bool gAlwaysSystemOsk;
+static bool gSystemOskDesired = true;
+static uint64_t gSuppressUaUntilNs;
+static bool gSuppressUaValue;
+static bool gPrevLoginOrLocked;
+static bool gPrevKeyboard;
 static enum PadTouchKeyboardState gTouchKeyboard = PAD_TOUCH_ABSENT;
 static uint64_t gTouchDevice;
 static enum PadOskDualState gSystemWanted = PAD_OSK_DUAL_LEAVE;
@@ -165,6 +171,23 @@ static void loadHitoolboxRomanSwitch(void) {
     }
 }
 
+static uint64_t monotonicNowNs(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+}
+
+/* 仅对与刚写入/强制态同向的滞后 UA 通知做短窗单向抑制，绝不吞掉用户反向的手动关窗操作。 */
+static void armUaEchoSuppression(bool expectedEchoValue) {
+    gSuppressUaValue = expectedEchoValue;
+    gSuppressUaUntilNs = monotonicNowNs() + 600000000ULL;
+}
+
+static bool isSystemVirtualKeyboardRunning(void) {
+    if (gUa.isRunning) return (bool)gUa.isRunning();
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.AssistiveControl"];
+    return apps.count > 0;
+}
+
 static void ensureSystemVirtualKeyboardProcess(void) {
     if (gUa.switchControl && gUa.switchControl()) return;
     if (gUa.setControlType) gUa.setControlType(2);
@@ -211,10 +234,38 @@ static bool readAlwaysSystemPref(void) {
     return [val isKindOfClass:[NSString class]] && [(NSString *)val isEqualToString:@"always"];
 }
 
+static bool readSystemOskDesiredPref(void) {
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    Boolean valid = false;
+    Boolean desired = CFPreferencesGetAppBooleanValue(CFSTR(OPD2404_OSK_PREF_SYSTEM_DESIRED),
+                                                      CFSTR(APP_ID), &valid);
+    return !valid || desired;
+}
+
+static void writeSystemOskDesiredPref(bool desired, bool postNotify) {
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_SYSTEM_DESIRED),
+                             desired ? kCFBooleanTrue : kCFBooleanFalse,
+                             CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    if (postNotify) notify_post(OPD2404_OSK_NOTIFY_PREFS);
+}
+
+static void writeLayoutPref(const char *layout) {
+    const char *norm = opd2404_osk_normalize_layout(layout);
+    CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_LAYOUT),
+                             strcmp(norm, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
+                             CFSTR(APP_ID));
+    CFPreferencesAppSynchronize(CFSTR(APP_ID));
+    notify_post(OPD2404_OSK_NOTIFY_PREFS);
+}
+
 static void writeModePref(enum PadOskMode mode) {
     CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_MODE),
                              mode == PAD_OSK_MODE_FOCUS ? CFSTR("focus") : CFSTR("always"),
                              CFSTR(APP_ID));
+    if (mode == PAD_OSK_MODE_ALWAYS) {
+        CFPreferencesSetAppValue(CFSTR(OPD2404_OSK_PREF_SYSTEM_DESIRED), kCFBooleanTrue, CFSTR(APP_ID));
+    }
     CFPreferencesAppSynchronize(CFSTR(APP_ID));
     notify_post(OPD2404_OSK_NOTIFY_PREFS);
 }
@@ -353,8 +404,9 @@ static void reconcile(const char *trigger) {
         migrateCapsLockSwitchPreferenceOnce();
         migrateLiquidGlassDefaultOnce();
         gAlwaysSystemOsk = readAlwaysSystemPref();
+        gSystemOskDesired = readSystemOskDesiredPref();
     }
-    const enum PadOskDualState touch = opd2404_osk_dual_target(currentFacts()).touch;
+    const enum PadOskDualState touch = opd2404_osk_dual_target_ex(currentFacts(), gSystemOskDesired).touch;
     if (touch != PAD_OSK_DUAL_LEAVE) setTouchKeyboard(touch == PAD_OSK_DUAL_ON);
     if (opd2404_osk_starts_touch(&gTouchKeyboard, touch == PAD_OSK_DUAL_ON)) startTouchKeyboard();
 
@@ -364,22 +416,34 @@ static void reconcile(const char *trigger) {
         notify_set_state(gInhibitNotifyToken, inhibit);
         notify_post(TOUCH_KEYBOARD_INHIBIT_NOTIFY);
     }
-    const PadOskDualTarget target = opd2404_osk_dual_target(now);
+    const PadOskDualTarget target = opd2404_osk_dual_target_ex(now, gSystemOskDesired);
+    if (gPrevLoginOrLocked && !now.loginOrLocked && !gSystemOskDesired) {
+        armUaEchoSuppression(true);
+    } else if (gPrevKeyboard && !now.keyboard && gSystemOskDesired) {
+        armUaEchoSuppression(false);
+    }
+    gPrevLoginOrLocked = now.loginOrLocked;
+    gPrevKeyboard = now.keyboard;
     const bool enabled = gUa.isEnabled();
-    const bool running = gUa.isRunning ? (bool)gUa.isRunning() : enabled;
+    const bool uaRunning = gUa.isRunning ? (bool)gUa.isRunning() : enabled;
+    const bool running = gUa.isRunning ? uaRunning : isSystemVirtualKeyboardRunning();
     const bool lockTrigger = isLockOrWakeTrigger(trigger);
+    const bool startupOrPrefsTrigger = trigger &&
+        (!strcmp(trigger, "startup") || !strcmp(trigger, "prefs-changed") || !strcmp(trigger, "once"));
     if (opd2404_osk_dual_switches_state(&gSystemWanted, target.system, enabled, running)) {
         const bool turnOn = (target.system == PAD_OSK_DUAL_ON);
         if (turnOn && gUa.setControlType && !(gUa.switchControl && gUa.switchControl())) {
             gUa.setControlType(2);
         }
+        armUaEchoSuppression(turnOn);
         gUa.setEnabled(target.system == PAD_OSK_DUAL_ON, false, true, true);
         if (turnOn) ensureSystemVirtualKeyboardProcess();
-        const bool afterRunning = gUa.isRunning ? (bool)gUa.isRunning() : (bool)gUa.isEnabled();
+        const bool afterRunning = isSystemVirtualKeyboardRunning();
         note("trigger=%s keyboard=%d login-or-locked=%d touch=%d -> system=%d (enabled=%d->%d running=%d->%d)",
              trigger, now.keyboard, now.loginOrLocked, (int)now.touchKeyboard,
              (int)target.system, enabled, gUa.isEnabled(), running, afterRunning);
-    } else if (target.system == PAD_OSK_DUAL_ON && now.loginOrLocked && enabled && lockTrigger) {
+    } else if (target.system == PAD_OSK_DUAL_ON && enabled &&
+               (!running || (now.loginOrLocked && lockTrigger) || startupOrPrefsTrigger)) {
         ensureSystemVirtualKeyboardProcess();
     }
     if (now.loginOrLocked && !now.keyboard && lockTrigger) {
@@ -541,6 +605,17 @@ static void uaChanged(CFNotificationCenterRef center, void *observer, CFNotifica
         id pid = ((__bridge NSDictionary *)userInfo)[@"pid"];
         if ([pid respondsToSelector:@selector(intValue)] && [pid intValue] == getpid()) return;
         CFPreferencesAppSynchronize(UA_DOMAIN);
+        readSessionLockState();
+        const PadOskDualFacts f = currentFacts();
+        if (gUa.ready && !f.switchControl && !f.keyboard && !f.loginOrLocked && f.alwaysSystemOsk) {
+            const bool curEnabled = gUa.isEnabled();
+            const bool isSuppressedEcho = (monotonicNowNs() < gSuppressUaUntilNs &&
+                                           curEnabled == gSuppressUaValue);
+            if (!isSuppressedEcho && curEnabled != gSystemOskDesired) {
+                gSystemOskDesired = curEnabled;
+                writeSystemOskDesiredPref(curEnabled, false);
+            }
+        }
         reconcile("ua-changed");
     }
 }
@@ -751,13 +826,18 @@ int main(int argc, char **argv) {
 
         const bool ready = loadUa();
         gAlwaysSystemOsk = readAlwaysSystemPref();
+        gSystemOskDesired = readSystemOskDesiredPref();
         readSessionLockState();
 
         if (presentArg) {
             uint64_t cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
-            if (!strcmp(presentArg, "docked")) cmd = PAD_OSK_CMD_DOCKED;
-            else if (!strcmp(presentArg, "floating")) cmd = PAD_OSK_CMD_FLOATING;
-            else if (!strcmp(presentArg, "layout")) cmd = PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE;
+            if (!strcmp(presentArg, "docked")) {
+                cmd = PAD_OSK_CMD_DOCKED;
+                writeLayoutPref("docked");
+            } else if (!strcmp(presentArg, "floating")) {
+                cmd = PAD_OSK_CMD_FLOATING;
+                writeLayoutPref("floating");
+            } else if (!strcmp(presentArg, "layout")) cmd = PAD_OSK_CMD_TOGGLE_LAYOUT_STYLE;
             else if (!strcmp(presentArg, "toggle")) cmd = PAD_OSK_CMD_TOGGLE_PRESENTATION;
             else return 2;
             ensureTouchKeyboardAppLaunched();
@@ -774,8 +854,17 @@ int main(int argc, char **argv) {
                 return notify_post(OPD2404_TOUCH_KEYBOARD_TOGGLE_NOTIFY) == NOTIFY_STATUS_OK ? 0 : 1;
             }
             if (!ready) return 1;
-            const bool cur = gUa.isEnabled();
-            gUa.setEnabled(!cur, false, true, true);
+            const bool hasPhysKbd = watchKeyboards() && (coverCount() > 0 || gExternalCount > 0);
+            if (hasPhysKbd) return 0;
+            const bool next = !gUa.isEnabled();
+            if (!atLoginWindow() && !gLocked && gAlwaysSystemOsk) {
+                writeSystemOskDesiredPref(next, true);
+            }
+            if (next && gUa.setControlType && !(gUa.switchControl && gUa.switchControl())) {
+                gUa.setControlType(2);
+            }
+            gUa.setEnabled(next, false, true, true);
+            if (next) ensureSystemVirtualKeyboardProcess();
             return 0;
         }
 
@@ -784,10 +873,10 @@ int main(int argc, char **argv) {
 
         if (probe) {
             const PadOskDualFacts f = currentFacts();
-            const PadOskDualTarget t = opd2404_osk_dual_target(f);
-            printf("session=%s locked=%d covers=%u external=%u touch=%d always_sys=%d target_touch=%d target_sys=%d ua=%d running=%d\n",
+            const PadOskDualTarget t = opd2404_osk_dual_target_ex(f, gSystemOskDesired);
+            printf("session=%s locked=%d covers=%u external=%u touch=%d always_sys=%d sys_desired=%d target_touch=%d target_sys=%d ua=%d running=%d\n",
                    atLoginWindow() ? "loginwindow" : "aqua", gLocked, coverCount(), gExternalCount,
-                   (int)gTouchKeyboard, gAlwaysSystemOsk, (int)t.touch, (int)t.system,
+                   (int)gTouchKeyboard, gAlwaysSystemOsk, gSystemOskDesired, (int)t.touch, (int)t.system,
                    ready ? (int)gUa.isEnabled() : -1,
                    (ready && gUa.isRunning) ? (int)gUa.isRunning() : -1);
             return ready ? 0 : 1;
@@ -870,6 +959,7 @@ int main(int argc, char **argv) {
         notify_register_dispatch(OPD2404_OSK_NOTIFY_PREFS, &gPrefsNotifyToken, dispatch_get_main_queue(), ^(int token) {
             (void)token;
             gAlwaysSystemOsk = readAlwaysSystemPref();
+            gSystemOskDesired = readSystemOskDesiredPref();
             reconcile("prefs-changed");
         });
         notify_register_check(TOUCH_KEYBOARD_INHIBIT_NOTIFY, &gInhibitNotifyToken);

@@ -54,6 +54,7 @@ class GpuDcvsTests(unittest.TestCase):
         harness = r"""
 #include <cassert>
 #include <cstdint>
+#include "package/PadCpuFreqPolicy.h"
 
 // Model the two weak imports and continuous submissions at an 8 ms poll interval.
 #define opd2404_gpu_busy_pct (*busy)
@@ -111,7 +112,7 @@ int main() {
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "policy"
-            subprocess.run([CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", str(exe)],
+            subprocess.run([CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT), "-x", "c++", "-", "-o", str(exe)],
                            input=harness, text=True, check=True)
             subprocess.run([str(exe)], check=True)
 
@@ -128,6 +129,7 @@ int main() {
         harness = r"""
 #include <cassert>
 #include <cstdint>
+#include "package/PadCpuFreqPolicy.h"
 
 struct IOLock { bool held = false; } lock;
 IOLock *gDdrDpLock = &lock;
@@ -168,7 +170,7 @@ struct Tick {
         const unsigned kDdrLevels = 10, maxPBusy = 280;
         const int maxCpuTempMc = 43000, domTempMc[] = {0, 0, 0, 43000};
         const bool heavyCpuGaming = false, gpuSaturated = false, ecoMode = false;
-        const bool warmUiGpu = false, perfBoost = false;
+        const bool warmUiGpu = false, perfBoost = false, bootBoost = false;
         struct { bool ready; } gDdr{true};
 """ + submits + classify + ui + r"""
         assert(framing == expectedFrame && subWinCount == 0);
@@ -209,6 +211,47 @@ int main() {
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "screen-off"
-            subprocess.run([CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c++", "-", "-o", str(exe)],
+            subprocess.run([CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT), "-x", "c++", "-", "-o", str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(CXX, "requires a C++17 compiler")
+    def test_high_refresh_fence_miss_policy(self):
+        harness = r"""
+#include <cassert>
+#include "package/PadA750DcvsPolicy.h"
+
+int main() {
+    using pad_a750::highRefreshFenceMissTarget;
+    // 60 Hz、高温 (>=75C)、低电量/节能模式或无 fenceMiss 时不触发高刷提频
+    assert(highRefreshFenceMissTarget(60, 480, false, 6, 12, 1, 2, 0, 25) == 0u);
+    assert(highRefreshFenceMissTarget(144, 750, false, 6, 12, 1, 2, 0, 25) == 0u);
+    assert(highRefreshFenceMissTarget(144, 480, true, 6, 12, 1, 2, 0, 25) == 0u);
+    assert(highRefreshFenceMissTarget(144, 480, false, 6, 12, 0, 0, 0, 25) == 0u);
+    // 90/120/144 Hz 凉机首次 fenceMiss 立即拉升至 9 档（734 MHz）
+    assert(highRefreshFenceMissTarget(90, 520, false, 6, 12, 1, 1, 0, 18) == 9u);
+    assert(highRefreshFenceMissTarget(144, 520, false, 6, 12, 1, 1, 0, 18) == 9u);
+    assert(highRefreshFenceMissTarget(120, 520, false, 6, 12, 0, 1, 0, 18) == 9u);
+    // 连续 fenceMiss 先平滑升至 10 档；无新丢帧（fenceMissDelta==0）严禁凭旧计数直接飙 12 档
+    assert(highRefreshFenceMissTarget(144, 520, false, 8, 12, 1, 2, 0, 25) == 10u);
+    assert(highRefreshFenceMissTarget(144, 520, false, 10, 12, 0, 3, 0, 25) == 10u);
+    assert(highRefreshFenceMissTarget(144, 520, false, 9, 12, 1, 3, 0, 15) == 10u);
+    // 已在 >=10 档且当前 tick 仍有新丢帧（fenceMissDelta>=1）才继续升至顶频（12 档 903 MHz）
+    assert(highRefreshFenceMissTarget(144, 520, false, 10, 12, 1, 2, 0, 25) == 12u);
+    assert(highRefreshFenceMissTarget(144, 520, false, 10, 12, 1, 3, 0, 15) == 12u);
+    // 受 ceiling 钳制不越界
+    assert(highRefreshFenceMissTarget(144, 520, false, 6, 8, 1, 3, 1, 30) == 8u);
+    return 0;
+}
+"""
+        dcvs_src = (ROOT / "package/PadA750Dcvs.inc").read_text(encoding="utf-8")
+        self.assertIn("const bool ceilingExpanded = (ceiling < effTopLevel);", dcvs_src)
+        self.assertIn("pad_a750::highRefreshFenceMissTarget(", dcvs_src)
+        self.assertIn("if (hrTarget > 0u && fenceMissDelta >= 1u)", dcvs_src)
+        self.assertIn("now < hrFenceHold10Until", dcvs_src)
+        self.assertIn("now < hrFenceHold8Until", dcvs_src)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "hr-dcvs"
+            subprocess.run([CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT), "-x", "c++", "-", "-o", str(exe)],
                            input=harness, text=True, check=True)
             subprocess.run([str(exe)], check=True)

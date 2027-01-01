@@ -4,6 +4,8 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>org.opd2404.companion</string>
+    <key>ProcessType</key><string>App</string>
+    <key>POSIXSpawnType</key><string>App</string>
     <key>ProgramArguments</key>
     <array>
         <string>/private/var/ngpu/bin/pad-companion</string>

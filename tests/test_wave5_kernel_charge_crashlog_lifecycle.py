@@ -67,13 +67,16 @@ int main(void) {
     assert(d.allow_charging && d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_NORMAL && d.max_current_ma == 6000u);
     assert(d.max_power_mw == 66000u);
 
-    d = opd2404_charge_policy_evaluate(&st, 50, 100, 410, PAD_CHARGE_PROTO_PD9V, 9000u, true);
-    assert(d.allow_charging && d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_WARM && d.max_current_ma == 3000u);
+    d = opd2404_charge_policy_evaluate(&st, 50, 100, 430, PAD_CHARGE_PROTO_PD9V, 9000u, true);
+    assert(d.allow_charging && d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_WARM && d.max_current_ma == 4500u);
 
     d = opd2404_charge_policy_evaluate(&st, 50, 100, 460, PAD_CHARGE_PROTO_PD9V, 9000u, true);
+    assert(d.allow_charging && d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_WARM && d.max_current_ma == 3000u);
+
+    d = opd2404_charge_policy_evaluate(&st, 50, 100, 495, PAD_CHARGE_PROTO_PD9V, 9000u, true);
     assert(d.allow_charging && !d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_HOT && d.max_current_ma == 1500u);
 
-    d = opd2404_charge_policy_evaluate(&st, 50, 100, 500, PAD_CHARGE_PROTO_PD9V, 9000u, true);
+    d = opd2404_charge_policy_evaluate(&st, 50, 100, 520, PAD_CHARGE_PROTO_PD9V, 9000u, true);
     assert(!d.allow_charging && !d.allow_charge_pump && d.thermal_tier == PAD_CHG_THERMAL_CRITICAL_STOP && d.max_current_ma == 0u);
 
     assert(strcmp(opd2404_charge_protocol_name(PAD_CHARGE_PROTO_SVOOC_CP), "svooc-cp") == 0);

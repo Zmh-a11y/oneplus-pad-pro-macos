@@ -422,20 +422,72 @@ static int authorized(int fd)
     return cred.cr_uid == 0 || (cred.cr_uid != (uid_t)-1 && cred.cr_uid == console_owner());
 }
 
-static void restart_helper(int power_off)
+static int run_power_helper_with_timeout(const char *path, char *const argv[], int timeout_ms)
 {
-    /* 等待脚本的退出状态，只有调用失败时才走系统关机程序。 */
-    signal(SIGCHLD, SIG_DFL);
     pid_t child = fork();
-    if (!child) {
-        execl("/usr/bin/osascript", "osascript", "-e",
-              power_off ? "tell application \"System Events\" to shut down" :
-                          "tell application \"System Events\" to restart", (char *)NULL);
+    if (child < 0) return -1;
+    if (child == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execv(path, argv);
         _exit(127);
     }
-    int status;
-    if (child > 0 && waitpid(child, &status, 0) == child &&
-        WIFEXITED(status) && !WEXITSTATUS(status)) _exit(0);
+    int status = 0;
+    int waited_ms = 0;
+    for (;;) {
+        pid_t rc = waitpid(child, &status, WNOHANG);
+        if (rc == child) {
+            return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+        }
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (waited_ms >= timeout_ms) break;
+        usleep(50000);
+        waited_ms += 50;
+    }
+    kill(child, SIGTERM);
+    for (int i = 0; i < 10; ++i) {
+        pid_t rc = waitpid(child, &status, WNOHANG);
+        if (rc == child) return -1;
+        if (rc < 0 && errno != EINTR) return -1;
+        usleep(50000);
+    }
+    kill(child, SIGKILL);
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return -1;
+}
+
+static void restart_helper(int power_off)
+{
+    /* 优先在当前桌面用户会话内向 loginwindow 发送无弹窗优雅关机/重启事件，超时或失败再回退。 */
+    signal(SIGCHLD, SIG_DFL);
+    const char *loginEvent = power_off
+        ? "tell application \"loginwindow\" to \xc2\xab" "event aevtshut\xc2\xbb"
+        : "tell application \"loginwindow\" to \xc2\xab" "event aevtrest\xc2\xbb";
+    uid_t uid = console_owner();
+    if (uid != (uid_t)-1 && uid >= 500) {
+        char uid_str[32];
+        snprintf(uid_str, sizeof(uid_str), "%u", (unsigned)uid);
+        char *const gui_argv[] = {
+            "launchctl", "asuser", uid_str,
+            "/usr/bin/osascript", "-e", (char *)loginEvent, NULL
+        };
+        if (run_power_helper_with_timeout("/bin/launchctl", gui_argv, 4000) == 0) _exit(0);
+    }
+    char *const se_argv[] = {
+        "osascript", "-e",
+        (char *)(power_off ? "tell application \"System Events\" to shut down"
+                           : "tell application \"System Events\" to restart"),
+        NULL
+    };
+    if (run_power_helper_with_timeout("/usr/bin/osascript", se_argv, 4000) == 0) _exit(0);
     execl("/sbin/shutdown", "shutdown", power_off ? "-h" : "-r", "now", (char *)NULL);
     _exit(127);
 }

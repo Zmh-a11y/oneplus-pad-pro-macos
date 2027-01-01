@@ -70,6 +70,27 @@ inline constexpr unsigned gpuInputBoostFloorLevel(int activePanelHz, int tempDec
     return 6u; // 578 MHz
 }
 
+// High-refresh (90/120/144 Hz) cool-die GPU target when DPU misses VSync waiting on GPU fence.
+// Prevents Maps / Electron / WebKit workloads with 5-7.9 ms frame times (avgPct < 42%,
+// sumOver8 == 0) from stalling at 680-770 MHz or sawtoothing between 578 and 720 MHz.
+// Escalation beyond level 10 to ceiling requires a fresh fenceMissDelta >= 1 so stale
+// ring-buffer counts from lower clocks cannot slam 903 MHz on tick 2 with zero new misses.
+inline constexpr unsigned highRefreshFenceMissTarget(int activePanelHz, int tempDeciC, bool ecoOrLpm,
+                                                     unsigned currentLevel, unsigned ceiling,
+                                                     uint32_t fenceMissDelta, uint32_t sumFenceMiss,
+                                                     uint32_t sumOver8, unsigned avgPct) {
+    if (activePanelHz < 90 || tempDeciC >= 750 || ecoOrLpm || ceiling == 0u) return 0u;
+    if (fenceMissDelta == 0u && sumFenceMiss == 0u) return 0u;
+    if (fenceMissDelta >= 1u && currentLevel >= 10u &&
+        (sumFenceMiss >= 3u || (sumFenceMiss >= 2u && (avgPct >= 20u || sumOver8 >= 1u)))) {
+        return ceiling;
+    }
+    if (sumFenceMiss >= 2u || sumOver8 >= 1u) {
+        return (ceiling >= 10u) ? 10u : ceiling;
+    }
+    return (ceiling >= 9u) ? 9u : ceiling;
+}
+
 // Bounded retry backoff for the GBIF average bandwidth meter.
 // Replaces permanently locking padBusMeterState = 3 on the very first rejected
 // measured HFI vote (observed on live OPD2404 v0.6.67, collapsing BusAppliedMBps
