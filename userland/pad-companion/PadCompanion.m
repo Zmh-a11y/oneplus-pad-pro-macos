@@ -1656,6 +1656,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, strong) CaihongOtaSnapshot *otaSnapshot;
 @property (nonatomic, copy) NSString *otaPendingTag;
 @property (nonatomic, assign) BOOL otaPendingPrerelease;
+@property (nonatomic, assign) BOOL otaPendingForceReinstall;
 @property (nonatomic, strong) CaihongMetricsCollector *metricsCollector;
 @property (nonatomic, strong) CaihongMenuBarRenderer *barRenderer;
 @property (nonatomic, copy) NSString *currentNextTarget;
@@ -1713,26 +1714,31 @@ typedef NS_ENUM(NSUInteger, PadPowerdSettingKey) {
 };
 
 static BOOL PadReadDisableAutoUpdateCheckPref(void) {
+    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+    CFTypeRef raw = CFPreferencesCopyAppValue(
+        CFSTR(OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE),
+        CFSTR(PAD_COMPANION_ID));
+    if (raw != NULL) {
+        id obj = CFBridgingRelease(raw);
+        if ([obj respondsToSelector:@selector(boolValue)]) {
+            return [obj boolValue] ? YES : NO;
+        }
+        return NO;
+    }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    id val = [defaults objectForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
-    if (val != nil) {
+    if ([defaults objectForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE] != nil) {
         return [defaults boolForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
     }
-    CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
-    Boolean valid = false;
-    Boolean disabled = CFPreferencesGetAppBooleanValue(
-        CFSTR(OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE),
-        CFSTR(PAD_COMPANION_ID), &valid);
-    return valid ? (disabled ? YES : NO) : NO;
+    return NO;
 }
 
 static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
-    [[NSUserDefaults standardUserDefaults] setBool:disabled
-                                            forKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
     CFPreferencesSetAppValue(CFSTR(OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE),
                              disabled ? kCFBooleanTrue : kCFBooleanFalse,
                              CFSTR(PAD_COMPANION_ID));
     CFPreferencesAppSynchronize(CFSTR(PAD_COMPANION_ID));
+    /* 清理裸可执行文件默认域残留键值，防止覆盖 org.opd2404.companion 权威偏好域 */
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@OPD2404_COMPANION_PREF_DISABLE_AUTO_UPDATE];
 }
 
 @implementation PadCompanionController {
@@ -2122,7 +2128,12 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     if (opd2404_should_run_silent_update_check(self.disableAutoUpdateCheck ? true : false)) {
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [weakSelf checkUpdatesSilently:YES];
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!opd2404_should_run_silent_update_check(strongSelf.disableAutoUpdateCheck ? true : false)) {
+                return;
+            }
+            [strongSelf checkUpdatesSilently:YES];
         });
     }
 }
@@ -3936,6 +3947,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     /* 先保存待重试参数，即使本次启动请求短暂失败，重试按钮也能精准复用目标版本与渠道 */
     self.otaPendingTag = normTag;
     self.otaPendingPrerelease = allowPre;
+    self.otaPendingForceReinstall = forceReinstall;
 
     NSString *cmd = nil;
     if (forceReinstall) {
@@ -4094,7 +4106,13 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)updateWindowRequestRetry {
     if (self.otaJobIsRollback || self.otaSnapshot.isRollback) return;
     if (self.otaSnapshot.state != CaihongOtaError && self.otaSnapshot.state != CaihongOtaCancelled) return;
-    [self launchOnlineUpdateCommandWithTag:self.otaPendingTag allowPrerelease:self.otaPendingPrerelease];
+    /* 若尚未进入下载阶段（如准备运行环境/解析远端版本）即中断，继续保留重刷意图；
+     * 若已进入下载及后续阶段，则按断点续传重试，避免重复清空已下载的分片缓存。 */
+    NSInteger failedStep = CaihongOtaStepIndex(CaihongOtaStepStage(self.otaSnapshot), self.otaSnapshot.state);
+    BOOL keepReinstall = self.otaPendingForceReinstall && (failedStep == 0);
+    [self launchOnlineUpdateCommandWithTag:self.otaPendingTag
+                           allowPrerelease:self.otaPendingPrerelease
+                            forceReinstall:keepReinstall];
 }
 
 - (void)updateWindowRequestRetryRollback {
@@ -4145,6 +4163,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         }
         self.updatingOnline = NO;
         self.otaJobIsRollback = NO;
+        self.otaPendingForceReinstall = NO;
         self.otaPercent = 0;
         self.otaStage = @"idle";
         CaihongOtaSnapshot *idleSnap = [[CaihongOtaSnapshot alloc] init];

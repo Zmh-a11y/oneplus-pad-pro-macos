@@ -174,6 +174,7 @@ uint32_t gLastOppKhz = 0;
 uint64_t gDownSinceNs = 0;
 uint32_t gDvfsStats[4] = {};  // switches, fails, rpmhOk, rpmhFail
 uint32_t gSleepStats[4] = {}; // collapses, wakes, collapseTo, wakeTo
+uint32_t gMdssLiftGen = 0;
 uint32_t gDsiStats[8] = {};   // on, off, fail, lastPllSt, dsi0St, dsi1St, dsi0Fifo, dsi1Fifo
 volatile int gDpOwnsDma45 = 0;
 Opd2404DpuRmReleaseFn gRmReleaseFn = nullptr;
@@ -702,6 +703,7 @@ static bool liftMdssLocked() {
     gLastOppKhz = readMdpKhzWithCc(gGcc.va, cc);
     gDownSinceNs = 0u;
     ++gSleepStats[1];
+    __atomic_fetch_add(&gMdssLiftGen, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDpuBusLiveFast, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -1057,6 +1059,10 @@ extern "C" bool opd2404_dpu_power_ref(uint32_t clientMask, bool on) {
 
 extern "C" uint32_t opd2404_dpu_power_refmask(void) {
     return __atomic_load_n(&gRefMask, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t opd2404_dpu_lift_gen(void) {
+    return __atomic_load_n(&gMdssLiftGen, __ATOMIC_ACQUIRE);
 }
 
 extern "C" uint32_t opd2404_dpu_read_mdp_khz(void) {

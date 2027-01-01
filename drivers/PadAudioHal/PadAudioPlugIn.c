@@ -93,16 +93,16 @@ static PadAudioDspControl *gDspCtl;
 static int16_t *gOut, *gIn, *gDpOut, *gHphOut;
 static int32_t *gOutQ28;
 static atomic_uint gIoUsers, gMicIoUsers, gDpIoUsers, gHphIoUsers;
-static Float32 gVolume = 1.0f;
-static Float32 gVolumeL = 1.0f;
-static Float32 gVolumeR = 1.0f;
-static UInt32  gMute = 0;
-static Float32 gInVolume = 0.5f;
-static UInt32  gInMute = 0;
-static Float32 gDpVolume = 1.0f;
-static UInt32  gDpMute = 0;
-static Float32 gHphVolume = 1.0f;
-static UInt32  gHphMute = 0;
+static _Atomic Float32 gVolume = 1.0f;
+static _Atomic Float32 gVolumeL = 1.0f;
+static _Atomic Float32 gVolumeR = 1.0f;
+static _Atomic UInt32  gMute = 0;
+static _Atomic Float32 gInVolume = 0.5f;
+static _Atomic UInt32  gInMute = 0;
+static _Atomic Float32 gDpVolume = 1.0f;
+static _Atomic UInt32  gDpMute = 0;
+static _Atomic Float32 gHphVolume = 1.0f;
+static _Atomic UInt32  gHphMute = 0;
 static UInt32  gBufferFrames = 512;
 static Float64 gHostTicksPerFrame;
 static atomic_uint gDitherRng = 0x12345678u;
@@ -349,9 +349,10 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
             gWatchStarted = 1;
         }
     }
+    const int hasQ28 = (gOutQ28 != NULL);
     pthread_mutex_unlock(&gLock);
     os_log_error(OS_LOG_DEFAULT, "OPD2404Audio: loaded, service %{public}s (dp=%d hph=%d q28=%d)",
-                 connected ? "not connected" : "connected", dpAvailable(), hphAvailable(), gOutQ28 != NULL);
+                 connected ? "not connected" : "connected", dpAvailable(), hphAvailable(), hasQ28);
     return 0;
 }
 

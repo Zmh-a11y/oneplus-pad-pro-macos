@@ -50,6 +50,7 @@ void opd2404_dpu_setup_wb_qos(unsigned wbIdx, bool cdpEnable);
 // and opd2404_dpu_deep_sleep_enable != 0.
 bool opd2404_dpu_power_ref(uint32_t clientMask, bool on);
 uint32_t opd2404_dpu_power_refmask(void);
+uint32_t opd2404_dpu_lift_gen(void);
 
 // Read live MDP core clock in kHz from DISPCC PLL0/PLL1 + mdp_clk_src RCG.
 // Returns 0 if clocks/bus are offline.

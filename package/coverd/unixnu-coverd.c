@@ -384,7 +384,7 @@ static void query_wired_cover(WiredCoverInfo *info) {
                                                         kCFAllocatorDefault, 0);
         if (bat && CFGetTypeID(bat) == CFDictionaryGetTypeID()) {
             int lvl = -1, cs = 0, ma = 0;
-            if (cf_dict_get_int((CFDictionaryRef)bat, CFSTR("Level"), &lvl) && lvl >= 0 && lvl <= 100) {
+            if (cf_dict_get_int((CFDictionaryRef)bat, CFSTR("Level"), &lvl) && lvl >= 1 && lvl <= 100) {
                 info->has_battery = true;
                 info->battery_level = lvl;
                 (void)cf_dict_get_int((CFDictionaryRef)bat, CFSTR("ChargeState"), &cs);
@@ -409,7 +409,7 @@ static void query_wired_cover(WiredCoverInfo *info) {
                                                            kCFAllocatorDefault, 0);
             if (bp && CFGetTypeID(bp) == CFNumberGetTypeID()) {
                 int lvl = -1;
-                if (CFNumberGetValue((CFNumberRef)bp, kCFNumberIntType, &lvl) && lvl >= 0 && lvl <= 100) {
+                if (CFNumberGetValue((CFNumberRef)bp, kCFNumberIntType, &lvl) && lvl >= 1 && lvl <= 100) {
                     info->has_battery = true;
                     info->battery_level = lvl;
                 }
@@ -1870,7 +1870,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-                if (nst.battery_percent >= 0) {
+                if (nst.battery_percent >= 1 && nst.battery_percent <= 100) {
                     battery_publisher_update(&nat, true, true, nst.battery_percent, false, st.serial);
                     if (__atomic_load_n(&g_native_kernel_attached, __ATOMIC_ACQUIRE)) {
                         kernel_wireless_battery((uint8_t)nst.battery_percent, 0);
@@ -1950,7 +1950,7 @@ int main(int argc, char **argv) {
                         uint16_t ah = (uint16_t)(ble.sdu[1] | ((uint16_t)ble.sdu[2] << 8));
                         ble_dispatch_notification(&ble, ah, ble.sdu + 3, (size_t)(slen - 3));
                     } else if (cid == 0x0004 && slen >= 2 && ble.sdu[0] == 0x0b && ble.bat_val) {
-                        if (ble.sdu[1] <= 100) {
+                        if (ble.sdu[1] >= 1 && ble.sdu[1] <= 100) {
                             ble.battery_level = ble.sdu[1];
                             ble.has_battery = true;
                             if (ble.kernel_attached) kernel_wireless_battery(ble.sdu[1], 0);

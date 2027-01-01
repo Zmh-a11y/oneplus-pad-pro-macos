@@ -27,7 +27,8 @@ BINARY = "bin/pad-companion"
 PLIST = "Library/LaunchAgents/org.opd2404.companion.plist"
 UPDATE_BIN = "bin/pad-update"
 DIAG_BIN = "bin/pad-diag.sh"
-OPTIONAL_RESOURCES = (UPDATE_BIN,)
+# 保留 DIAG_BIN 以兼容历史 v0.6.80 归档校验；新构建与发布流程不再将 DIAG_BIN 写入 pad-companion/report.json。
+OPTIONAL_RESOURCES = (UPDATE_BIN, DIAG_BIN)
 
 # 构建单文件自包含 bin/pad-update 所需的纯标准库源码文件清单
 _UPDATE_BUNDLE_FILES = (

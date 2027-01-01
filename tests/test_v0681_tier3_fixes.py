@@ -390,6 +390,52 @@ class V0681Tier3FixesTests(unittest.TestCase):
             ["ioreg", "-a", "-l", "-p", "IOService"],
         ])
 
+        # 首次返回另一台安装器（匹配 fallback VID/PID 但序列号不同）时，绝不提前短路，必须继续回退寻找目标序列号
+        calls.clear()
+        other_installer_tree = [
+            {
+                "kUSBSerialNumberString": "OTHER-PAD",
+                "idVendor": 0x1D6B,
+                "idProduct": 0x0104,
+                "IORegistryEntryChildren": [{"IOCalloutDevice": "/dev/cu.usbmodem2222"}],
+            }
+        ]
+
+        def fake_other_installer(cmd):
+            calls.append(cmd)
+            if "-c" in cmd:
+                return plistlib.dumps(other_installer_tree)
+            return plistlib.dumps(fallback_tree)
+
+        with (
+            patch.object(usb_transport.sys, "platform", "darwin"),
+            patch.object(usb_transport.subprocess, "check_output", side_effect=fake_other_installer),
+            patch.object(Path, "glob", return_value=[]),
+        ):
+            ports_other = usb_transport.discover_posix_ports("PAD-MAC-FB")
+        self.assertEqual(ports_other, ["/dev/cu.usbmodem6602"])
+        self.assertEqual(calls[:2], [
+            ["ioreg", "-a", "-r", "-l", "-p", "IOService", "-c", "IOUSBHostDevice"],
+            ["ioreg", "-a", "-l", "-p", "IOService"],
+        ])
+
+        # 首次返回截断畸形 XML（触发 ExpatError）时应优雅回退而不直接崩出
+        calls.clear()
+
+        def fake_truncated_xml(cmd):
+            calls.append(cmd)
+            if "-c" in cmd:
+                return b"<?xml version='1.0'?><plist><array><dict>"
+            return plistlib.dumps(fallback_tree)
+
+        with (
+            patch.object(usb_transport.sys, "platform", "darwin"),
+            patch.object(usb_transport.subprocess, "check_output", side_effect=fake_truncated_xml),
+            patch.object(Path, "glob", return_value=[]),
+        ):
+            ports_xml_fb = usb_transport.discover_posix_ports("PAD-MAC-FB")
+        self.assertEqual(ports_xml_fb, ["/dev/cu.usbmodem6602"])
+
         # 全部 ioreg 查询均失败时保留并抛出原始异常，避免掩盖工具缺失根因
         with (
             patch.object(usb_transport.sys, "platform", "darwin"),

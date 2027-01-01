@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from xml.parsers.expat import ExpatError
 import zlib
 
 from .state import file_sha256
@@ -412,7 +413,7 @@ def discover_posix_ports(serial=None):
             try:
                 raw = subprocess.check_output(cmd)
                 tree = plistlib.loads(raw)
-            except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError) as exc:
+            except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError, ValueError) as exc:
                 last_err = exc
                 return []
             any_ok = True
@@ -465,7 +466,7 @@ def discover_posix_ports(serial=None):
             ),
         )
         exact, fallback = _match_from(merged)
-        need_fallback = (not merged) or (bool(serial) and not exact and len(fallback) != 1)
+        need_fallback = (not merged) or (bool(serial) and not exact)
         if need_fallback:
             for fb_cmd in (["ioreg", "-a", "-l", "-p", "IOService"], ["ioreg", "-a", "-p", "IOService"]):
                 _merge_rows(merged, (row for root in _query_ioreg(fb_cmd) for row in walk(root)))
@@ -789,7 +790,7 @@ def open_tablet_transport(transport="auto", port=None, serial=None, timeout=120,
                         raise
             if transport == "adb" or (transport == "auto" and has_system_adb and serial and not port):
                 return AdbTransport(serial, timeout)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ExpatError) as exc:
             last = exc
         if time.monotonic() >= deadline:
             raise TimeoutError("等待平板安装器超时") from (serial_err or last)

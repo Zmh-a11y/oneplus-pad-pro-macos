@@ -886,7 +886,7 @@ static void padUfsAsyncFinishSlot (unsigned slotIdx, bool timedOut)
 // another submit succeeds, so hand the idle wake to the first successful issuer.
 static void padUfsNotifyAsyncSubmit (void)
 {
-  if (__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL)) {
+  if (__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_SEQ_CST)) {
     thread_wakeup ((event_t) (uintptr_t) &gPadAsyncDoneMask);
   }
 }
@@ -946,17 +946,17 @@ static void padUfsCompletionThread (void *, wait_result_t)
       if (assert_wait_deadline (event, THREAD_UNINT, nextSweep) != THREAD_WAITING) continue;
     } else {
       if (assert_wait (event, THREAD_UNINT) != THREAD_WAITING) continue;
-      // Pair the exchange with padUfsNotifyAsyncSubmit. Either the recheck below sees
-      // a submit made before arming, or the issuer wakes the already registered wait.
-      (void)__atomic_exchange_n (&gPadAsyncIdleWait, true, __ATOMIC_ACQ_REL);
+      // Pair the exchange with padUfsNotifyAsyncSubmit using SEQ_CST (Dekker ordering).
+      // Either the recheck below sees a submit made before arming, or the issuer wakes us.
+      (void)__atomic_exchange_n (&gPadAsyncIdleWait, true, __ATOMIC_SEQ_CST);
     }
-    if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_ACQUIRE) ||
-        (!active && __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_ACQUIRE))) {
+    if (__atomic_load_n (&gPadAsyncDoneMask, __ATOMIC_SEQ_CST) ||
+        (!active && __atomic_load_n (&gPadAsyncInFlight, __ATOMIC_SEQ_CST))) {
       clear_wait (current_thread (), THREAD_AWAKENED);
     } else {
       thread_block (THREAD_CONTINUE_NULL);
     }
-    if (!active) (void)__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_ACQ_REL);
+    if (!active) (void)__atomic_exchange_n (&gPadAsyncIdleWait, false, __ATOMIC_SEQ_CST);
   }
 }
 
@@ -1034,7 +1034,7 @@ static bool padDataAsyncSubmit (IOMemoryDescriptor *buffer, uint64_t rel, uint32
   }
   req.completion = *completion;
   __atomic_store_n (&req.state, 1U, __ATOMIC_RELEASE);
-  const uint32_t inflight = __atomic_add_fetch (&gPadAsyncInFlight, 1U, __ATOMIC_ACQ_REL);
+  const uint32_t inflight = __atomic_add_fetch (&gPadAsyncInFlight, 1U, __ATOMIC_SEQ_CST);
   uint32_t peak = __atomic_load_n (&gPadAsyncPeak, __ATOMIC_RELAXED);
   while (inflight > peak &&
          !__atomic_compare_exchange_n (&gPadAsyncPeak, &peak, inflight, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}

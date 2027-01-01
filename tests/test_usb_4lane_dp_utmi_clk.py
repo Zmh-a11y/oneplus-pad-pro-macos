@@ -52,6 +52,7 @@ struct Region { DummyMap *map = nullptr; volatile uint32_t *va = nullptr; };
 static uint32_t gScratchMem[16] = {};
 static uint32_t gQmpMem[0x3000 / 4] = {};
 static uint32_t gGccMem[4] = {};
+static uint32_t native_usb_stats[54] = {};
 static Region gScratch{&gDummyMap, gScratchMem};
 static Region gGcc{&gDummyMap, gGccMem};
 static bool gSuperSpeed = true;
@@ -93,18 +94,27 @@ static bool qmpInitLocked(bool, bool) {
 }
 """ + utmi_helpers + set_dp_mode + r"""
 int main() {
-    // 1. 2-lane DP + USB3 (fourLane=false): must keep PIPE clock (no UTMI fallback).
+    gUsbClocksReady = true;
+    // 1. 2-lane DP + USB3 (fourLane=false): must keep PIPE clock (no UTMI fallback) and sync orientation cache.
     gDpPhyActive = true;
-    qcom_qmp_set_dp_mode(true, false, false);
+    qcom_qmp_set_dp_mode(true, false, true);
     assert(!gUtmiPipeSelected);
     assert((gScratchMem[2] & 0x109u) == 0u);
     assert(gQmpMem[kPadQmpComMode / 4] == 3u);
+    assert(native_usb_stats[34] == 1u);
+
+    // 1b. Unplugging 2-lane DP (no UTMI fallback active) invalidates orientation cache to sentinel 3.
+    gDpPhyActive = false;
+    qcom_qmp_set_dp_mode(false, false, false);
+    assert(native_usb_stats[34] == 3u);
+    gDpPhyActive = true;
 
     // 2. 4-lane DP (Pin C/E, fourLane=true): MUST switch QSCRATCH to UTMI BEFORE setting COM_MODE=2 and clear gSuperSpeed!
     gOrderLog.clear();
     qcom_qmp_set_dp_mode(true, true, false);
     assert(gUtmiPipeSelected);
     assert(!gSuperSpeed);
+    assert(native_usb_stats[34] == 0u);
     assert((gScratchMem[2] & 0x109u) == 0x9u);
     assert(gQmpMem[kPadQmpComMode / 4] == 2u);
     assert(gOrderLog.size() >= 2 && gOrderLog[0] == 1u && gOrderLog[1] == (0x100u | 2u));
@@ -117,14 +127,17 @@ int main() {
     assert(gUtmiPipeSelected);
     assert((gScratchMem[2] & 0x109u) == 0x9u);
 
-    // 2c. Switch back to 4-lane DP then 2-lane DP+USB3 when USB3 PCS reinit succeeds: restores PIPE!
+    // 2c. Switch back to 4-lane DP then 2-lane DP+USB3 when pre-reinit PHYSTATUS bit 6 is STILL HIGH:
+    // qmpInitLocked() succeeds -> must refresh usb3Ready and restore PIPE clock!
     qcom_qmp_set_dp_mode(true, true, false);
+    gQmpMem[kPadQmpStatus / 4] = (1u << 6);
     gQmpInitShouldSucceed = true;
     qcom_qmp_set_dp_mode(true, false, false);
     assert(gQmpInitCalls == 2);
     assert(gSuperSpeed);
     assert(!gUtmiPipeSelected);
     assert((gScratchMem[2] & 0x109u) == 0u);
+    gQmpMem[kPadQmpStatus / 4] = 0u;
 
     // Enter 4-lane DP again to verify unplug restore paths.
     qcom_qmp_set_dp_mode(true, true, false);

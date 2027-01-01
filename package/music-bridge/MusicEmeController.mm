@@ -39,6 +39,76 @@ namespace {
 constexpr size_t kLogMaxBytes = 256 * 1024;
 constexpr size_t kMaxHttpResponseBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxWsFrameBytes = 8 * 1024 * 1024;
+constexpr int kQuarantineMaxDepth = 8;
+
+std::string deriveChromeAppRoot(const std::string &binPath) {
+    const size_t macosPos = binPath.rfind("/Contents/MacOS/");
+    if (macosPos != std::string::npos && macosPos >= 4 &&
+        binPath.compare(macosPos - 4, 4, ".app") == 0) {
+        return binPath.substr(0, macosPos);
+    }
+    const size_t appPos = binPath.rfind(".app/");
+    return (appPos == std::string::npos || appPos == 0) ? std::string() : binPath.substr(0, appPos + 4);
+}
+
+bool hasQuarantineAttr(const std::string &path) {
+    return !path.empty() &&
+           getxattr(path.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0;
+}
+
+bool clearQuarantineOne(const std::string &path, int *errOut) {
+    if (!hasQuarantineAttr(path)) return false;
+    if (removexattr(path.c_str(), "com.apple.quarantine", XATTR_NOFOLLOW) == 0) {
+        return true;
+    }
+    const int err = errno;
+    if (errOut && *errOut == 0) *errOut = err;
+    return false;
+}
+
+void walkQuarantineTree(const std::string &path, int depth, bool doClear,
+                        int &clearedCount, int &failedCount, int &firstErr, bool &foundAny) {
+    if (path.empty() || depth > kQuarantineMaxDepth) return;
+    if (!doClear && foundAny) return;
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) return;
+    if (hasQuarantineAttr(path)) {
+        foundAny = true;
+        if (doClear) {
+            int err = 0;
+            if (clearQuarantineOne(path, &err)) {
+                ++clearedCount;
+            } else {
+                ++failedCount;
+                if (firstErr == 0) firstErr = err;
+            }
+        } else {
+            return;
+        }
+    }
+    if (!S_ISDIR(st.st_mode) || depth == kQuarantineMaxDepth) return;
+    DIR *dir = opendir(path.c_str());
+    if (!dir) return;
+    while (struct dirent *ent = readdir(dir)) {
+        if (!ent->d_name[0] || strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        walkQuarantineTree(path + "/" + ent->d_name, depth + 1, doClear,
+                           clearedCount, failedCount, firstErr, foundAny);
+        if (!doClear && foundAny) break;
+    }
+    closedir(dir);
+}
+
+bool isChromeTreeQuarantined(const std::string &chromeBin, const std::string &chromeAppRoot) {
+    int cleared = 0, failed = 0, firstErr = 0;
+    bool found = false;
+    walkQuarantineTree(chromeBin, 0, false, cleared, failed, firstErr, found);
+    if (!found && !chromeAppRoot.empty()) {
+        walkQuarantineTree(chromeAppRoot, 0, false, cleared, failed, firstErr, found);
+    }
+    return found;
+}
 
 constexpr const char *kEmePlayerHtml = R"HTML(<!doctype html>
 <html><head><meta charset="utf-8"><title>UniXNU EME</title></head>
@@ -2295,6 +2365,10 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
         return false;
     }
 
+    const std::string chromeAppRoot = config_.externalCdpHttp.empty() ? deriveChromeAppRoot(config_.chromeBin) : std::string();
+    const std::string chromeGuideTarget = chromeAppRoot.empty() ? config_.chromeBin : chromeAppRoot;
+    bool quarantineClearFailed = false;
+
     if (config_.externalCdpHttp.empty()) {
         if (access(config_.chromeBin.c_str(), X_OK) != 0) {
             std::lock_guard<std::mutex> lk(stateMu_);
@@ -2303,40 +2377,23 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
             snapshot_.updatedAt = wallSec();
             return false;
         }
-        auto deriveChromeAppRoot = [](const std::string &binPath) -> std::string {
-            const size_t macosPos = binPath.rfind("/Contents/MacOS/");
-            if (macosPos != std::string::npos && macosPos >= 4 &&
-                binPath.compare(macosPos - 4, 4, ".app") == 0) {
-                return binPath.substr(0, macosPos);
-            }
-            const size_t appPos = binPath.rfind(".app/");
-            return (appPos == std::string::npos || appPos == 0) ? std::string() : binPath.substr(0, appPos + 4);
-        };
-        auto hasQuarantineAttr = [](const std::string &path) -> bool {
-            return !path.empty() &&
-                   getxattr(path.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0;
-        };
-        auto clearQuarantine = [&](const std::string &path) -> bool {
-            if (!hasQuarantineAttr(path)) return false;
-            if (removexattr(path.c_str(), "com.apple.quarantine", XATTR_NOFOLLOW) == 0) {
-                logLine("cleared com.apple.quarantine on " + path);
-                return true;
-            }
-            logLine("failed to clear com.apple.quarantine on " + path +
-                    " (errno=" + std::to_string(errno) + ")");
-            return false;
-        };
-        const std::string chromeAppRoot = deriveChromeAppRoot(config_.chromeBin);
-        const std::string chromeFrameworksDir =
-            chromeAppRoot.empty() ? std::string() : (chromeAppRoot + "/Contents/Frameworks");
-        auto isChromeQuarantined = [&]() -> bool {
-            return hasQuarantineAttr(config_.chromeBin) ||
-                   hasQuarantineAttr(chromeAppRoot) ||
-                   hasQuarantineAttr(chromeFrameworksDir);
-        };
-        (void)clearQuarantine(config_.chromeBin);
-        (void)clearQuarantine(chromeAppRoot);
-        (void)clearQuarantine(chromeFrameworksDir);
+        int qCleared = 0, qFailed = 0, qFirstErr = 0;
+        bool qFound = false;
+        if (!chromeAppRoot.empty()) {
+            walkQuarantineTree(chromeAppRoot, 0, true, qCleared, qFailed, qFirstErr, qFound);
+        }
+        if (chromeAppRoot.empty() || hasQuarantineAttr(config_.chromeBin)) {
+            walkQuarantineTree(config_.chromeBin, 0, true, qCleared, qFailed, qFirstErr, qFound);
+        }
+        if (qCleared > 0) {
+            logLine("cleared com.apple.quarantine on " + std::to_string(qCleared) +
+                    " item(s) under " + chromeGuideTarget);
+        }
+        if (qFailed > 0) {
+            quarantineClearFailed = true;
+            logLine("failed to clear com.apple.quarantine on " + std::to_string(qFailed) +
+                    " item(s) under " + chromeGuideTarget + " (errno=" + std::to_string(qFirstErr) + ")");
+        }
         seedProfileFromWebApp(profileDir_, config_.webappDir);
         mkdirsRecursive(profileDir_, 0700);
         reapStaleProfileChrome();
@@ -2353,8 +2410,10 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
             buildConsolidatedChromeArgs(config_.chromeBin, profileDir_, port, loginWindow, config_.loginUrl);
         pid_t pid = spawnDetachedGroup(args);
         if (pid <= 0) {
-            setError(isChromeQuarantined()
-                         ? "Failed to spawn Chrome (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"/Applications/Google Chrome.app\")"
+            const bool quarantined = quarantineClearFailed || isChromeTreeQuarantined(config_.chromeBin, chromeAppRoot);
+            setError(quarantined
+                         ? ("Failed to spawn Chrome (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"" +
+                            chromeGuideTarget + "\")")
                          : "Failed to spawn Chrome (请确认 Google Chrome 可正常启动)");
             noteLaunchFailure();
             return false;
@@ -2374,22 +2433,12 @@ bool MusicEmeController::ensureChrome(bool loginWindow) {
     }
 
     if (!attachWs(config_.attachTimeoutSec)) {
-        const bool quarantinedAfterSpawn = config_.externalCdpHttp.empty() && [&]() -> bool {
-            const size_t macosPos = config_.chromeBin.rfind("/Contents/MacOS/");
-            const std::string appRoot =
-                (macosPos != std::string::npos && macosPos >= 4 &&
-                 config_.chromeBin.compare(macosPos - 4, 4, ".app") == 0)
-                    ? config_.chromeBin.substr(0, macosPos)
-                    : std::string();
-            const std::string fwDir = appRoot.empty() ? std::string() : (appRoot + "/Contents/Frameworks");
-            return getxattr(config_.chromeBin.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0 ||
-                   (!appRoot.empty() &&
-                    getxattr(appRoot.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0) ||
-                   (!fwDir.empty() &&
-                    getxattr(fwDir.c_str(), "com.apple.quarantine", nullptr, 0, 0, XATTR_NOFOLLOW) >= 0);
-        }();
+        const bool quarantinedAfterSpawn =
+            config_.externalCdpHttp.empty() &&
+            (quarantineClearFailed || isChromeTreeQuarantined(config_.chromeBin, chromeAppRoot));
         setError(quarantinedAfterSpawn
-                     ? "Failed to attach to Chrome CDP target (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"/Applications/Google Chrome.app\")"
+                     ? ("Failed to attach to Chrome CDP target (quarantined: 请先手动打开一次 Google Chrome 或执行 xattr -dr com.apple.quarantine \"" +
+                        chromeGuideTarget + "\")")
                      : "Failed to attach to Chrome CDP target");
         teardownChrome("no devtools target", false);
         noteLaunchFailure();

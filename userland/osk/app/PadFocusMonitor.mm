@@ -312,6 +312,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 }
 
 - (void)notifyIMKActivatedTakesText:(BOOL)takesText caretRect:(NSRect)caretRect {
+    if (isInNativeLockScreen()) return;
     ++_focusEpoch;
     [self cancelHideDebounce];
     [self.delegate focusMonitorDidDetectCursorOrFocusInvalidation:self];
@@ -507,6 +508,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong __typeof__(weakSelf) strong = weakSelf;
             if (!strong || !strong->_started || strong->_focusEpoch != reqEpoch) return;
+            if (isInNativeLockScreen()) return;
             const BOOL shouldReopen = hitEditable || (axTimedOut && fallbackCached && [strong pointHitsCachedFocusedField:loc]);
             if (!shouldReopen) return;
             strong->_manuallyDismissed = NO;
@@ -561,6 +563,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 }
 
 - (void)handleExternalPointerDownAt:(NSPoint)loc now:(CFTimeInterval)now clickCount:(NSInteger)clickCount {
+    if (isInNativeLockScreen()) return;
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
     ++_focusEpoch;
     // 键盘区域外点击可能切换输入框或重定位光标/选区，立即失效历史 QuickType 词缓冲
@@ -606,6 +609,7 @@ static NSRect normalizedFocusOrCaretRect(NSRect r) {
 }
 
 - (void)handleExternalPointerUpAt:(NSPoint)loc {
+    if (isInNativeLockScreen()) return;
     if ([self.delegate focusMonitor:self pointIsInsideKeyboard:loc]) return;
     const CFTimeInterval tapSec = CACurrentMediaTime();
     _lastExternalTapUpSec = tapSec;

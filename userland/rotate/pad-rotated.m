@@ -12,7 +12,7 @@
  *   旋转生效后通过分布式通知 org.opd2404.rotated.didChange 通知 PadCompanion 与虚拟键盘。
  */
 #import <Foundation/Foundation.h>
-#import <AppKit/NSWorkspace.h>
+#import <AppKit/AppKit.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -695,7 +695,9 @@ static uint64_t step_rotation_once(void) {
     }
 
     int target = opd2404_rotate_step(&gState, &gCfg, edge, now);
-    if (target < 0) return opd2404_rotate_poll_ms(&gState, &gCfg);
+    if (target < 0) {
+        return (!synced && !gAllowUnrotatedTouch) ? gCfg.min_interval_ms : opd2404_rotate_poll_ms(&gState, &gCfg);
+    }
     if (target != 0 && !gAllowUnrotatedTouch && (!gTouchSyncReady || !synced)) {
         opd2404_rotate_notify_failed(&gState, now);
         return gCfg.min_interval_ms;
@@ -734,6 +736,8 @@ static uint64_t step_rotation_once(void) {
 
 /* All policy, display and timer state lives on the main run loop. A rotation
  * pumps that loop while waiting for WindowServer, so coalesce nested events. */
+static bool gPendingSessionReset = false;
+
 static void refresh_rotation(void) {
     static uint64_t intervalMs;
     static bool recheck;
@@ -741,6 +745,11 @@ static void refresh_rotation(void) {
     if (gRotationInFlight) {
         recheck = true;
         return;
+    }
+    if (gPendingSessionReset) {
+        gPendingSessionReset = false;
+        gLastSyncedTouchDeg = -1;
+        opd2404_accel_filter_init(&gAccelFilter);
     }
     @autoreleasepool {
         uint64_t next = step_rotation_once();
@@ -750,7 +759,7 @@ static void refresh_rotation(void) {
             dispatch_source_set_timer(gPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
                                       ns, next == OPD2404_ROTATE_IDLE_MS ? ns / 10 : 0);
         }
-        if (recheck) {
+        if (recheck || gPendingSessionReset) {
             recheck = false;
             dispatch_async(dispatch_get_main_queue(), ^{ refresh_rotation(); });
         }
@@ -998,9 +1007,13 @@ int main(int argc, char **argv) {
 
         gPollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (!gPollTimer) return 1;
+        dispatch_source_set_timer(gPollTimer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         dispatch_source_set_event_handler(gPollTimer, ^{ refresh_rotation(); });
         dispatch_resume(gPollTimer);
 
+        /* 初始化无界面 AppKit 连接，确保 NSWorkspace 睡眠/唤醒与会话切换通知稳定投递 */
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         NSMutableArray *observers = [NSMutableArray array];
         for (NSString *name in @[NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
@@ -1008,8 +1021,12 @@ int main(int argc, char **argv) {
             id token = [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
                                           usingBlock:^(NSNotification *note) {
                 (void)note;
-                gLastSyncedTouchDeg = -1;
-                opd2404_accel_filter_init(&gAccelFilter);
+                if (gRotationInFlight) {
+                    gPendingSessionReset = true;
+                } else {
+                    gLastSyncedTouchDeg = -1;
+                    opd2404_accel_filter_init(&gAccelFilter);
+                }
                 refresh_rotation();
             }];
             [observers addObject:token];

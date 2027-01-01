@@ -132,7 +132,7 @@ sudo /private/var/ngpu/bin/pad-torch off
   # 如需恢复多图层直出：
   sudo sysctl -w hw.opd2404_dpu_two_layer=1
   ```
-- **未登录 iCloud 时的系统同步后台日志**：未登录 Apple 账户时，macOS 自带的 `SafariBookmarksSyncAgent`、`AuthenticationServicesAgent` 等同步代理可能偶发重启日志，属于未鉴权环境下的系统常驻探测行为，不影响正常使用；如不需要 iCloud 同步，可在当前用户下按需暂停对应用户态代理（重启或 `launchctl enable` 可随时恢复）。
+- **未登录 iCloud 时的系统同步后台日志**：未登录 Apple 账户时，macOS 自带的 `SafariBookmarksSyncAgent`、`AuthenticationServicesAgent` 等同步代理可能偶发重启日志，属于未鉴权环境下的系统常驻探测行为，不影响正常使用；`PadCompanion` 已自动在未登录 iCloud 时执行可逆暂停、登录 Apple 账户后自动恢复启用（如需手动立即恢复，也可执行 `launchctl enable gui/$(id -u)/<代理标签>`）。
 
 ---
 

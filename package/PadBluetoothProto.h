@@ -1620,9 +1620,10 @@ static inline void pad_bt_expire_inflight(PadBtEngine *e, uint32_t now_ms,
         e->host_ext_scan_q_cnt = 0u;
         e->host_ext_scan_q_bits = 0u;
         if (e->host_rand_addr_direct_inflight) {
-            /* 直通命令未向主机合成失败，迟到 CC 仍可确认地址，但不再占用命令计数。 */
+            /* 直通命令超时后芯片侧随机地址已不确定，标记为未知；迟到 CC 仍可确认最新地址。 */
             e->host_rand_addr_direct_inflight = 0u;
             e->host_rand_addr_direct_late_valid = 1u;
+            e->hw_rand_addr_known = 0u;
         }
     }
     if (e->intern_inflight_op != 0u && pad_bt_elapsed_ge(now_ms, e->intern_inflight_ms, 500u)) {
@@ -1639,6 +1640,7 @@ static inline void pad_bt_expire_inflight(PadBtEngine *e, uint32_t now_ms,
         if (expired_op == 0x2005u) {
             e->host_rand_addr_timed_out_cc = 1u;
             e->host_rand_addr_timeout_ms = now_ms;
+            e->hw_rand_addr_known = 0u;
             if (e->host_rand_addr_inflight) {
                 e->host_rand_addr_inflight = 0u;
                 e->host_rand_addr_pend = 0u;
@@ -2639,7 +2641,15 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
                 /* CC 没有事务号，只有在宽限期内且没有新事务时才吸收一次迟到响应。 */
                 e->host_rand_addr_timed_out_cc = 0u;
                 if (e->intern_inflight_op != op && !e->host_rand_addr_direct_inflight &&
-                    !pad_bt_elapsed_ge(now_ms, e->host_rand_addr_timeout_ms, PAD_BT_RAND_CC_GRACE_MS)) return;
+                    !pad_bt_elapsed_ge(now_ms, e->host_rand_addr_timeout_ms, PAD_BT_RAND_CC_GRACE_MS)) {
+                    if (st == 0x00u) {
+                        /* 迟到成功 CC 表明芯片随机地址已被改写，将其标记为未知以促使后续重新同步。 */
+                        memset(e->hw_rand_addr, 0, 6u);
+                        e->hw_rand_addr_valid = 1u;
+                        e->hw_rand_addr_known = 0u;
+                    }
+                    return;
+                }
             }
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
                 e->intern_inflight_op = 0u;
@@ -2869,8 +2879,8 @@ static inline void pad_bt_process_chip_pkt(PadBtEngine *e, uint8_t *p, uint32_t 
             const uint8_t st = p[3];
             const uint16_t op = pad_bt_rd16(p + 5u);
             if (e->intern_inflight_op != 0u && op == e->intern_inflight_op) {
-                if (op == 0x2005u && e->host_rand_addr_inflight != 0u && st == 0u) {
-                    return; /* 等待真正的 Command Complete */
+                if (op == 0x2005u && st == 0u) {
+                    return; /* 主机串行化与 Multi-Adv 内部 0x2005 均须等待真正的 Command Complete */
                 }
                 const bool is_rlist_op = e->intern_inflight_rlist || op == 0x200eu;
                 e->intern_inflight_op = 0u;

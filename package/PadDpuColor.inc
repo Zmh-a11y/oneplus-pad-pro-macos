@@ -477,8 +477,9 @@ bool padRestoreColor(bool handoff=false) {
         if (s.gamutMode) ok &= (padSetGamutInternal(s.gamutMode, s.gamutManual) == kIOReturnSuccess);
     }
     bool nsSynced = !nsNeedsSync;
-    if (ok && nsNeedsSync) {
+    if (nsNeedsSync) {
         // 仅当目标夜览色温与上次下发不一致时，延迟交由 padSyncNightShift() 执行单次 PCC 合成提交，避免双次 DSPP Flush。
+        // 即便前方可选 LUT-DMA 恢复失败，也不可跳过基础 DSPP PCC 与夜览色温恢复。
         const IOReturn nsRc = padSyncNightShift();
         if (nsRc == kIOReturnSuccess) {
             nsSynced = true;

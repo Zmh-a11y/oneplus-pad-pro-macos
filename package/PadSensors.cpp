@@ -1250,6 +1250,7 @@ void sensorsThread(void *, wait_result_t)
         clock_interval_to_deadline(gSens.hallDebounce ? 50 : 200, kMillisecondScale, &deadline);
         IOLockLock(gSens.lock);
         if (!gSens.rxCount &&
+            !__atomic_load_n(&gSens.wakeHallResubReq, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&gSens.linkUpEvent, __ATOMIC_ACQUIRE) == prevUp &&
             __atomic_load_n(&gSens.linkDownEvent, __ATOMIC_ACQUIRE) == prevDown) {
             IOLockSleepDeadline(gSens.lock, &gSens.rxCount, deadline, THREAD_UNINT);
@@ -1318,9 +1319,12 @@ extern "C" int opd2404_sensors_refresh_hall_on_wake(void)
         IOLog("OPD2404 Hall: %s on wake (chg=%u)\n", closed ? "closed" : "open", gSens.hallChanges);
     }
     publishClamshell(closed);
-    if (gSens.sscFound && gSens.sens[kSensHall].hasSuid && !gSens.sens[kSensHall].events) {
-        __atomic_store_n(&gSens.wakeHallResubReq, 1u, __ATOMIC_RELEASE);
-        if (gSens.lock) IOLockWakeup(gSens.lock, &gSens.rxCount, false);
+    // 唤醒请求无条件投递给 sensorsThread 单线程核验并重订阅，持锁唤醒以防 lost-wakeup 竞态。
+    __atomic_store_n(&gSens.wakeHallResubReq, 1u, __ATOMIC_RELEASE);
+    if (gSens.lock) {
+        IOLockLock(gSens.lock);
+        IOLockWakeup(gSens.lock, &gSens.rxCount, false);
+        IOLockUnlock(gSens.lock);
     }
     return closed ? 1 : 0;
 }

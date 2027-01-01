@@ -2043,10 +2043,11 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
     // SM8650 widebus (2px/clk) and MERGE_3D H_ROW_INT require even widths and symmetric dual-LM <= 5120.
     if (!w || !h || (w & 1u) || w > 5120u) return false;
     if (!ensureMapped() || !dpDpuEnsureMapped()) return false;
-    if (!gDp.trained) return false;
 
     // A stream that was running is cut here, or was stopped right before a mode change.
+    // 模式切换失败后回滚时 gDp.trained 可能被上次失败清零，若 cut 为真且已有链路参数，允许进入下方重训练恢复。
     const bool cut = gDp.dpuActive || gDp.dpuRestarting;
+    if (!gDp.trained && !(cut && gDp.dpcdOk && gDp.linkRateKhz && gDp.linkLanes)) return false;
     // Stop previous DPU INTF_0 session cleanly before reprogramming timing
     if (gDp.dpuActive) dpDpuStopLocked();
 
@@ -2084,8 +2085,9 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
     if (!gDp.pixelClkOn) return false;
 
     const bool wasDown = !opd2404_dpu_bus_live();
+    const uint32_t liftGenBefore = opd2404_dpu_lift_gen();
     if (!opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, true)) return false;
-    if (wasDown) {
+    if (wasDown || opd2404_dpu_lift_gen() != liftGenBefore) {
         if (&native_ufs_dpu_smmu_rearm) (void)native_ufs_dpu_smmu_rearm();
         (void)opd2404_dpu_vbif_init();
         opd2404_dpu_invalidate_qos_cache();
@@ -3235,7 +3237,7 @@ bool opd2404_dp_dpu_start(const PadDpTiming *mode, uint32_t iova, uint32_t strid
     if (!mode || !gDp.lock) return false;
     IOLockLock(gDp.lock);
     const bool ok = dpDpuStartLocked(*mode, iova, stride, iova == 0u);
-    gDp.dpuRestarting = false;
+    if (ok) gDp.dpuRestarting = false;
     IOLockUnlock(gDp.lock);
     return ok;
 }

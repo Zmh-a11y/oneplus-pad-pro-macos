@@ -1485,10 +1485,15 @@ def verify_release_dir(release_dir, *, audit=True, public_keys=None, require_sig
                               "pad-companion/" + companion.BINARY, "pad-companion/" + companion.PLIST,
                               *("wifi-service/" + path for path in (service.BINARY, *service.RESOURCES))}
                     pad_update_member = "pad-companion/" + companion.UPDATE_BIN
+                    addon_diag_member = "addon/" + companion.DIAG_BIN
                     if require_all_packages:
                         needed.add(pad_update_member)
+                        needed.add(addon_diag_member)
                     optional = {"pad-companion/" + path for path in companion.OPTIONAL_RESOURCES}
-                    needed.update(m.name for m in members if m.name in optional)
+                    for member in members:
+                        if member.name == addon_diag_member and (member.issym() or not member.isfile()):
+                            raise ComplianceError(f"归档中的诊断脚本必须为普通文件 {member.name}")
+                    needed.update(m.name for m in members if m.name in optional or m.name == addon_diag_member)
                     # 在解包前检查归档原始类型、权限。Windows 文件系统会丢失 Unix 执行位。
                     declared = manifest.get("components", {}).get("native_metal")
                     prefix, marker = "addon/" + METAL_BUNDLE, "addon/" + METAL_MARKER
@@ -1520,6 +1525,8 @@ def verify_release_dir(release_dir, *, audit=True, public_keys=None, require_sig
                         raise ComplianceError("归档中的 pad-companion 缺少可执行权限")
                     if pad_update_member in selected and not selected[pad_update_member].mode & 0o111:
                         raise ComplianceError("归档中的 pad-update 缺少可执行权限")
+                    if addon_diag_member in selected and not selected[addon_diag_member].mode & 0o111:
+                        raise ComplianceError("归档中的 pad-diag.sh 缺少可执行权限")
                     if baa_members:
                         for rel in BAA_COMPAT_LIBS:
                             if not selected["addon/" + rel].mode & 0o111:

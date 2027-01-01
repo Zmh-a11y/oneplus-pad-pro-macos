@@ -116,8 +116,11 @@ def _write_v2_cmdline(header, text):
     else:
         # Android boot header v2 的 cmdline[512] 和 extra_cmdline[1024] 均须以 NUL 结尾，
         # 且优先在空格边界切分，避免 ABL 截断或插空格时拆坏跨界的 key=value 参数。
-        split = raw.rfind(b" ", 0, 511)
-        cut = split + 1 if split >= 0 else 511
+        if raw[511:512] == b" ":
+            cut = 511
+        else:
+            split = raw.rfind(b" ", 0, 511)
+            cut = split + 1 if split >= 0 else 511
         part1, part2 = raw[:cut], raw[cut:]
         if len(part2) > 1023:
             raise ValueError("启动参数过长")

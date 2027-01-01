@@ -824,6 +824,8 @@ static bool wirelessBackAsEsc = false;
 static bool wirelessSearchHeld = false;
 static bool wirelessSearchCombo = false;
 static uint64_t wirelessSearchDownAbs = 0;
+static uint8_t wirelessSearchLatchOrig[6]{};
+static uint8_t wirelessSearchLatchMapped[6]{};
 static uint8_t wirelessLastKeys[8]{};
 
 static bool submitWirelessMergedKeys(PadPogoKeyboard *kb)
@@ -831,21 +833,47 @@ static bool submitWirelessMergedKeys(PadPogoKeyboard *kb)
     uint8_t report[9] = { 1 };
     memcpy(report + 1, wirelessLastKeys, sizeof(wirelessLastKeys));
     report[1] = remapPogoModifiers(report[1]);
-    if (wirelessSearchHeld) {
-        bool anyKey = false;
+    // 先清理已松开的物理键锁存，保持重映射键在物理键松开前稳定输出
+    for (unsigned j = 0; j < 6; ++j) {
+        if (!wirelessSearchLatchOrig[j]) continue;
+        bool stillDown = false;
         for (unsigned slot = 3; slot < 9; ++slot) {
-            if (report[slot] > 3) {
-                const uint8_t mapped = remapSearchComboKey(report[slot]);
-                if (mapped != report[slot]) {
-                    report[slot] = mapped;
-                } else {
-                    report[1] |= 0x01u; // Left Control combo fallback
-                }
-                anyKey = true;
-            }
+            if (report[slot] == wirelessSearchLatchOrig[j]) { stillDown = true; break; }
         }
-        if (anyKey) wirelessSearchCombo = true;
+        if (!stillDown) {
+            wirelessSearchLatchOrig[j] = 0;
+            wirelessSearchLatchMapped[j] = 0;
+        }
     }
+    bool anySearchKey = false;
+    for (unsigned slot = 3; slot < 9; ++slot) {
+        const uint8_t orig = report[slot];
+        if (orig <= 3) continue;
+        uint8_t latched = 0;
+        for (unsigned j = 0; j < 6; ++j) {
+            if (wirelessSearchLatchOrig[j] == orig) { latched = wirelessSearchLatchMapped[j]; break; }
+        }
+        if (latched) {
+            report[slot] = latched;
+            if (wirelessSearchHeld) anySearchKey = true;
+        } else if (wirelessSearchHeld) {
+            const uint8_t mapped = remapSearchComboKey(orig);
+            if (mapped != orig) {
+                for (unsigned j = 0; j < 6; ++j) {
+                    if (!wirelessSearchLatchOrig[j]) {
+                        wirelessSearchLatchOrig[j] = orig;
+                        wirelessSearchLatchMapped[j] = mapped;
+                        break;
+                    }
+                }
+                report[slot] = mapped;
+            } else {
+                report[1] |= 0x01u; // Left Control combo fallback
+            }
+            anySearchKey = true;
+        }
+    }
+    if (wirelessSearchHeld && anySearchKey) wirelessSearchCombo = true;
     if (wirelessBackAsEsc) {
         bool present = false;
         for (unsigned slot = 3; slot < 9; ++slot) {
@@ -882,6 +910,8 @@ static void clearWirelessResidual(PadPogoKeyboard *kb, bool detach = false)
     wirelessSearchHeld = false;
     wirelessSearchCombo = false;
     wirelessSearchDownAbs = 0;
+    memset(wirelessSearchLatchOrig, 0, sizeof(wirelessSearchLatchOrig));
+    memset(wirelessSearchLatchMapped, 0, sizeof(wirelessSearchLatchMapped));
     memset(wirelessLastKeys, 0, sizeof(wirelessLastKeys));
     kb->releaseWirelessKeys(hasKeys);
     if (detach || wirelessActiveConsumer) {
@@ -1006,9 +1036,30 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                         }
                     }
                 };
-                if (usage == 0x0224 || (usage == 0 && wirelessBackAsEsc)) {
+                if (usage == 0 && (wirelessBackAsEsc || wirelessSearchHeld)) {
                     releaseWirelessConsumer();
-                    wirelessBackAsEsc = (usage == 0x0224);
+                    const bool hadEsc = wirelessBackAsEsc;
+                    const bool hadSearch = wirelessSearchHeld;
+                    bool shortTap = false;
+                    if (hadSearch) {
+                        uint64_t heldNs = 0;
+                        absolutetime_to_nanoseconds(mach_absolute_time() - wirelessSearchDownAbs, &heldNs);
+                        shortTap = !wirelessSearchCombo && heldNs < 300000000ULL;
+                    }
+                    wirelessBackAsEsc = false;
+                    wirelessSearchHeld = false;
+                    wirelessSearchCombo = false;
+                    bool ok = true;
+                    if (hadEsc || !shortTap) {
+                        ok = submitWirelessMergedKeys(wirelessCover);
+                    }
+                    if (shortTap) pulseWirelessInputSourceSwitch(wirelessCover);
+                    rc = ok ? 0 : EIO;
+                    break;
+                }
+                if (usage == 0x0224) {
+                    releaseWirelessConsumer();
+                    wirelessBackAsEsc = true;
                     rc = submitWirelessMergedKeys(wirelessCover) ? 0 : EIO;
                     break;
                 }
@@ -1019,18 +1070,6 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
                         wirelessSearchCombo = false;
                         wirelessSearchDownAbs = mach_absolute_time();
                     }
-                    rc = 0;
-                    break;
-                }
-                if (usage == 0 && wirelessSearchHeld) {
-                    releaseWirelessConsumer();
-                    uint64_t heldNs = 0;
-                    absolutetime_to_nanoseconds(mach_absolute_time() - wirelessSearchDownAbs, &heldNs);
-                    const bool shortTap = !wirelessSearchCombo && heldNs < 300000000ULL;
-                    wirelessSearchHeld = false;
-                    wirelessSearchCombo = false;
-                    if (shortTap) pulseWirelessInputSourceSwitch(wirelessCover);
-                    else (void)submitWirelessMergedKeys(wirelessCover);
                     rc = 0;
                     break;
                 }
@@ -1066,7 +1105,9 @@ extern "C" int opd2404_cover_wireless_cmd(const uint8_t *buf, size_t len)
     case kPadCoverBattery:
         if (!wirelessCover) rc = ENXIO;
         else if (len == 3 && buf[1] <= 100) {
-            opd2404_pogo_battery(wirelessCover, buf[1], buf[2], buf[2], -1);
+            if (buf[1] >= 1) {
+                opd2404_pogo_battery(wirelessCover, buf[1], buf[2], buf[2], -1);
+            }
             rc = 0;
         }
         break;

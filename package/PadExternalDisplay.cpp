@@ -469,6 +469,20 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                     directSlots[k].used = directClock;
                     return static_cast<int>(k);
                 }
+                if (static_cast<int>(k) != shownSlot && static_cast<int>(k) != pendingSlot) {
+                    if (native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0)) {
+                        if (directSlots[k].compMem) {
+                            directSlots[k].compMem->complete();
+                            OSSafeReleaseNULL(directSlots[k].compMem);
+                        } else if (directSlots[k].memory) {
+                            directSlots[k].memory->complete();
+                        }
+                        OSSafeReleaseNULL(directSlots[k].memory);
+                        OSSafeReleaseNULL(directSlots[k].surface);
+                        directSlots[k] = {};
+                        continue;
+                    }
+                }
                 directSlots[k].used = 0;
             }
         }
@@ -977,6 +991,15 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
         const bool isTen = extIsTen(fmt, planes);
+        const uint64_t minRowBytes = static_cast<uint64_t>(activeWidth) * (isHalf ? 8u : 4u);
+        if (native_legacy_surface_width(surface) < activeWidth ||
+            native_legacy_surface_height(surface) < activeHeight ||
+            srcStride < minRowBytes || srcStride > 0xffffu || (srcStride & 3u) != 0u ||
+            srcStride * activeHeight > allocBytes ||
+            srcStride * activeHeight > memory->getLength()) {
+            finishTransfer(request);
+            return;
+        }
         const bool allowDirect = extIsBgra(fmt, planes) || ((isTen || isHalf) && extWideDirectEnabled());
         uint32_t layer0Flags = 0u;
         memcpy(&layer0Flags, bytes + 0x268u, 4);
@@ -1110,7 +1133,27 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
     void handleHotplugOnGate(bool plug) {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
-            if (connected) return;
+            if (connected) {
+                if (opd2404_dp_is_active()) return;
+                bool dpuOk = false;
+                if (ensureScratch(activeWidth, activeHeight)) {
+                    dpuOk = opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride);
+                } else {
+                    dpuOk = opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
+                }
+                if (!dpuOk) {
+                    IOLog("PadExternalDisplay: DPU restart failed after link recovery for %ux%u@%uHz\n",
+                          activeWidth, activeHeight, vsyncHz);
+                    return;
+                }
+                shownSlot = -1;
+                pendingSlot = -1;
+                transferred = false;
+                announcePowered(true);
+                armFallbackVsync();
+                kickSwapQueue();
+                return;
+            }
             if (!publishEdidProperties()) {
                 IOLog("PadExternalDisplay: failed to publish EDID properties\n");
                 return;
@@ -1550,7 +1593,7 @@ public:
                     const uint64_t minRowBytes = static_cast<uint64_t>(width) * (extIsHalf(fmt, planes) ? 8u : 4u);
                     if (native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
-                        (extIsBgra(fmt, planes) || extIsTen(fmt, planes) || extIsHalf(fmt, planes)) &&
+                        (extIsBgra(fmt, planes) || (extIsTen(fmt, planes) && extWideDirectEnabled()) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
                         stride >= minRowBytes && stride <= 0xffffu && (stride & 3u) == 0u &&
                         stride * height <= allocBytes && stride * height <= memory->getLength() &&

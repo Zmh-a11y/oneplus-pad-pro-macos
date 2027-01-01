@@ -713,7 +713,13 @@ extern "C" bool opd2404_wifi_awdl_step(uint64_t now) {
         if (startRc) {
             stopRadio(true);
             if (startRc == -EOPNOTSUPP) {
-                resetRadioIntent();
+                if (gAwdlLock) {
+                    IOLockLock(gAwdlLock);
+                    resetRadioIntent();
+                    IOLockUnlock(gAwdlLock);
+                } else {
+                    resetRadioIntent();
+                }
                 gAwdlRetry.reset();
                 return false;
             }

@@ -61,6 +61,8 @@ static std::vector<RegWrite> gWrites;
 
 static bool gBusLive = true;
 static bool gPowerRefResult = true;
+static bool gConcurrentLift = false;
+static uint32_t gLiftGen = 0;
 static bool gAutoClearDetachFlush = true;
 static int gSmmuRearmCalls = 0, gVbifInitCalls = 0, gQosInvCalls = 0;
 static int gPerfCalls = 0, gRmAcqCalls = 0, gRmRelCalls = 0, gAudioPrepCalls = 0;
@@ -100,6 +102,7 @@ struct DpState {
     uint32_t linkRateKhz = 540000u;
     uint8_t linkLanes = 4u, altOri = 0u;
     uint8_t dpcd[16] = {0x12, 0x14, 0xc4};
+    bool dpcdOk = true;
     bool dpuActive = false, dpuRestarting = false, dpuDual = false, dpuNeedDualCleanup = false;
     uint32_t dpuWidth = 0, dpuHeight = 0, dpuIova = 0, dpuStride = 0, dpuFlips = 0;
     bool audioEnabled = false;
@@ -113,15 +116,21 @@ static uint32_t chooseLinkRateForMode(const PadDpTiming &, uint8_t, uint32_t max
 static bool dpTrainAt(uint32_t rate, uint8_t lanes, bool) {
     gDp.linkRateKhz = rate;
     gDp.linkLanes = lanes;
+    gDp.trained = true;
     return true;
 }
 static void dpProgramStream(const PadDpTiming &, bool, bool = true) { gDp.pixelClkOn = true; }
 static bool dpAudioPrepareLocked(uint32_t) { ++gAudioPrepCalls; return true; }
 static void opd2404_ext_vblank_enable(bool) {}
 static bool opd2404_dpu_bus_live() { return gBusLive; }
+static uint32_t opd2404_dpu_lift_gen() { return gLiftGen; }
 static bool opd2404_dpu_power_ref(uint32_t, bool on) {
     if (on && !gPowerRefResult) return false;
-    if (on) gBusLive = true;
+    if (on && (!gBusLive || gConcurrentLift)) {
+        gBusLive = true;
+        gConcurrentLift = false;
+        ++gLiftGen;
+    }
     return true;
 }
 static bool native_ufs_dpu_smmu_rearm() { ++gSmmuRearmCalls; return true; }
@@ -255,6 +264,24 @@ int main() {
     assert(dpDpuStartLocked(mode1440, 0x30000000u, 10240u, false));
     assert(gMdssRegs[kDpuCtl1 + 0x100u] == 0u);
     assert(findWrite(kDpuCtl1 + 0x018u, expectedColdFlush) >= 0);
+
+    // 8. Mode-switch failure leaves gDp.trained=false while dpuRestarting=true: rollback MUST retrain and recover!
+    dpDpuStopLocked();
+    gDp.dpuRestarting = true;
+    gDp.trained = false;
+    assert(dpDpuStartLocked(mode1440, 0x30000000u, 10240u, false));
+    assert(gDp.trained && gDp.dpuActive);
+
+    // 9. Concurrent MDSS collapse/lift between bus_live() and power_ref() detected via lift_gen -> rearm SMMU/VBIF!
+    gBusLive = true;
+    gConcurrentLift = true;
+    const int rearmBefore = gSmmuRearmCalls;
+    const int vbifBefore = gVbifInitCalls;
+    const int qosBefore = gQosInvCalls;
+    assert(dpDpuStartLocked(mode1440, 0x30000000u, 10240u, false));
+    assert(gSmmuRearmCalls == rearmBefore + 1);
+    assert(gVbifInitCalls == vbifBefore + 1);
+    assert(gQosInvCalls == qosBefore + 1);
     return 0;
 }
 """

@@ -5,6 +5,7 @@
 // 严格遵守视觉红线：100% 原生 SF Symbols，零 Emoji。
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <InputMethodKit/InputMethodKit.h>
 #import <QuartzCore/QuartzCore.h>
 #include <notify.h>
@@ -58,6 +59,22 @@ static BOOL isSystemDarkAppearance(void) {
     NSAppearance *app = NSApp.effectiveAppearance ?: [NSAppearance currentDrawingAppearance];
     NSAppearanceName best = [app bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
     return [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+static BOOL queryNativeLockScreen(BOOL *outLocked) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session isKindOfClass:[NSDictionary class]]) return NO;
+    BOOL locked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+    if (!locked) {
+        NSNumber *onConsole = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+        if (onConsole != nil && !onConsole.boolValue) locked = YES;
+    }
+    if (!locked) {
+        NSNumber *loginDone = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+        if (loginDone != nil && !loginDone.boolValue) locked = YES;
+    }
+    if (outLocked) *outLocked = locked;
+    return YES;
 }
 
 }  // namespace
@@ -199,9 +216,9 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
     };
     _inhibitedByExternalKbd = _hid.hasExternalHardwareKeyboard;
     {
-        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-        if ([session isKindOfClass:[NSDictionary class]]) {
-            _locked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+        BOOL initLocked = NO;
+        if (queryNativeLockScreen(&initLocked)) {
+            _locked = initLocked;
         }
     }
 
@@ -492,9 +509,8 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)syncLockState {
-    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    if (![session isKindOfClass:[NSDictionary class]]) return;
-    const BOOL nowLocked = [session[@"CGSSessionScreenIsLocked"] boolValue];
+    BOOL nowLocked = NO;
+    if (!queryNativeLockScreen(&nowLocked)) return;
     if (nowLocked == _locked) return;
     _locked = nowLocked;
     if (_locked) {
@@ -555,6 +571,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             rectFromNSRect(_focusedFrameInScreen), flSz, vis);
         flR = {orig.x, orig.y, flSz.width, flSz.height};
         _floatingFrame = nsRectFromRect(flR);
+        _hasUserFloatingOrigin = NO;
     }
 
     _morphFloatingStart = flR;
@@ -713,8 +730,12 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
 }
 
 - (void)showPanelAnimated:(BOOL)animated {
+    BOOL liveLocked = NO;
+    if (_locked || (queryNativeLockScreen(&liveLocked) && liveLocked)) {
+        _locked = YES;
+        return;
+    }
     if (![self canShowNow] && !_manualForceShow) return;
-    if (_locked) return;
     [self layoutForCurrentModeAnimated:NO];
     if (_shown) {
         [_panel orderFrontRegardless];
@@ -1091,6 +1112,7 @@ static PadTouchKeyboardCoordinator *gCoordinator = nil;
             rectFromNSRect(_focusedFrameInScreen), flSz, rectFromNSRect(scr.visibleFrame));
         flR = {orig.x, orig.y, flSz.width, flSz.height};
         _floatingFrame = nsRectFromRect(flR);
+        _hasUserFloatingOrigin = NO;
     }
 
     const BOOL fromFloating = (_effectiveMode == PresentationMode::Floating);

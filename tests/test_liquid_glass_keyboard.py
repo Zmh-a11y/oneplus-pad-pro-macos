@@ -688,6 +688,8 @@ bool NSPointInRect(NSPoint p, NSRect r) {
            p.y >= r.origin.y && p.y < r.origin.y + r.size.height;
 }
 double CACurrentMediaTime() { return 0; }
+static bool gLockScreenActive = false;
+static bool isInNativeLockScreen() { return gLockScreenActive; }
 ''' + "\n".join(constants + rect_helpers) + r'''
 struct Monitor {
     NSRect _lastFocusedFrameInScreen = {{100, 100}, {200, 20}};
@@ -747,6 +749,12 @@ int main() {
     assert(!caret.cachedHit({240, 110}) && !caret.cachedHit({110, 160}));
     caret.tap({180, 110}, 1.0);
     assert(caret.reopens == 1);
+
+    gLockScreenActive = true;
+    Monitor locked;
+    locked.tap(inside, 1.0);
+    assert(!locked.reopens && !locked.invalidations && locked._focusEpoch == 1);
+    gLockScreenActive = false;
 }
 '''
 

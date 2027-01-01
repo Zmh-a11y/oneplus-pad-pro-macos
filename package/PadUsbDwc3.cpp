@@ -373,6 +373,7 @@ void phyInit() {
 }
 
 static bool gUtmiPipeSelected = false;
+static bool gUsbClocksReady = false;
 static IOLock *gQmpLock = nullptr;
 
 // 串行化 QMP USB3/DP COM 模式切换、PHY 重初始化与 QSCRATCH UTMI/PIPE 时钟切换，
@@ -898,20 +899,29 @@ OSDefineMetaClassAndStructors(QcomDwc3Xhci, AppleUSBXHCI)
 namespace {
 bool bringUp() {
     stage(1);
+    Region scratch = {};
     if (!mapRegion(gGcc, kGcc, 0x1f0000) ||
         !mapRegion(gTcsrMap, kTcsr, 0x1000) ||
         !mapRegion(gPhy, kPhy, 0x1000) ||
-        !mapRegion(gScratch, kQscratch & ~0xfffULL, 0x1000)) {
+        !mapRegion(scratch, kQscratch & ~0xfffULL, 0x1000)) {
+        if (scratch.map) scratch.map->release();
         stage(-1);
         return false;
     }
-    gScratch.va += (kQscratch & 0xfffu) / 4u;
+    scratch.va += (kQscratch & 0xfffu) / 4u;
     stage(2);
-    if (!powerRails()) { stage(-2); return false; }
+    if (!powerRails()) { scratch.map->release(); stage(-2); return false; }
     stage(3);
-    if (!gdsc(0x50018, 6) || !gdsc(0x39004, 5)) { stage(-3); return false; }
+    if (!gdsc(0x50018, 6) || !gdsc(0x39004, 5)) { scratch.map->release(); stage(-3); return false; }
     stage(4);
-    if (!clocksAndResets()) { stage(-4); return false; }
+    if (!clocksAndResets()) { scratch.map->release(); stage(-4); return false; }
+    {
+        // 仅在电源轨、GDSC 与 USB 主时钟完全就绪后，在 QmpGuard 下统一发布 gScratch 与就绪标志，
+        // 防止并发 DP 初始化在 USB 控制器未上电时提前访问 QSCRATCH 或 GCC USB3 时钟寄存器。
+        QmpGuard qmpGuard;
+        gScratch = scratch;
+        __atomic_store_n(&gUsbClocksReady, true, __ATOMIC_RELEASE);
+    }
     stage(5);
     if (!smmuIdentity()) { stage(-5); return false; }
     stage(6);
@@ -1503,6 +1513,7 @@ extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
     wr(kPadQmpComPower, rd(kPadQmpComPower) | 1u);
     if (dpActive) {
         wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+        native_usb_stats[34] = reverse ? 1u : 0u;
     }
     const uint32_t mode = dpActive ? (fourLane ? 2u : 3u) : 1u;
     wr(kPadQmpComMode, mode);
@@ -1510,26 +1521,34 @@ extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
     wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~clr);
     wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
     wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
-    const bool usb3Ready = (rd(kPadQmpStatus) & (1u << 6)) == 0u;
+    bool usb3Ready = (rd(kPadQmpStatus) & (1u << 6)) == 0u;
     phy.map->release();
 
+    const bool usbReady = gGcc.va && __atomic_load_n(&gUsbClocksReady, __ATOMIC_ACQUIRE);
+    bool reinitDone = false;
     if (__atomic_load_n(&gUtmiPipeSelected, __ATOMIC_ACQUIRE)) {
-        if (!dpActive && gGcc.va && !(&opd2404_dp_phy_active && opd2404_dp_phy_active())) {
+        if (!dpActive && usbReady && !(&opd2404_dp_phy_active && opd2404_dp_phy_active())) {
             const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
             const bool ss = qmpInitLocked(ori >= 0, ori == 1);
+            reinitDone = true;
             __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
             if (ss) selectPipeClockLocked();
         } else if (dpActive && !fourLane) {
             // 从 4-lane DP 切回 2-lane DP+USB3 时 USB3 PCS 先前已被关闭，须先确认或重建 USB3 PCS，
-            // 严禁在 gSuperSpeed==false 时仅凭瞬态 status 位切回死的 PIPE 时钟。
+            // 重建成功后以新的 PHY 就绪状态刷新 usb3Ready，严禁在 gSuperSpeed==false 时切回死的 PIPE 时钟。
             bool ss = __atomic_load_n(&gSuperSpeed, __ATOMIC_ACQUIRE);
-            if (!ss && gGcc.va) {
+            if (!ss && usbReady) {
                 const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
                 ss = qmpInitLocked(ori >= 0, ori == 1);
+                usb3Ready = ss;
                 __atomic_store_n(&gSuperSpeed, ss, __ATOMIC_RELEASE);
             }
             if (ss && usb3Ready) selectPipeClockLocked();
         }
+    }
+    if (!dpActive && !reinitDone) {
+        // 卸载 DP 切回纯 USB 模式但本次未重建 QMP 时，标记方向缓存为哨兵值，促使后续 followOrientation() 重新校准。
+        native_usb_stats[34] = 3u;
     }
 }
 

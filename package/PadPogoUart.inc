@@ -409,6 +409,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     bool searchHeld = false;
     bool searchCombo = false;
     uint64_t searchDownTicks = 0;
+    uint8_t searchLatchOrig[6]{};
+    uint8_t searchLatchMapped[6]{};
     bool coverLcdAsleep = false;
     bool needWakeAck = false;
     uint64_t wakeDeadline = 0;
@@ -432,26 +434,54 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                 }
             }
         }
-        if (searchHeld) {
-            bool anyKey = false;
+        // 先解除已松开物理键的 Search 组合重映射锁存，避免提前松开 Search 键导致仍在按住的键回退为原键码
+        for (unsigned j = 0; j < 6; ++j) {
+            if (!searchLatchOrig[j]) continue;
+            bool stillDown = false;
             for (unsigned slot = 2; slot < 8; ++slot) {
-                if (merged[slot] > 3) {
-                    uint8_t remapped = merged[slot];
-                    switch (merged[slot]) {
-                    case 0x52: remapped = 0x4b; break; // Up -> Page Up
-                    case 0x51: remapped = 0x4e; break; // Down -> Page Down
-                    case 0x50: remapped = 0x4a; break; // Left -> Home
-                    case 0x4f: remapped = 0x4d; break; // Right -> End
-                    case 0x2a: remapped = 0x4c; break; // Backspace -> Forward Delete
-                    case 0x35: remapped = 0x29; break; // Grave (~) -> Escape
-                    default:   merged[0] |= 0x01u; break; // Left Control combo fallback
-                    }
-                    merged[slot] = remapped;
-                    anyKey = true;
-                }
+                if (merged[slot] == searchLatchOrig[j]) { stillDown = true; break; }
             }
-            if (anyKey) searchCombo = true;
+            if (!stillDown) {
+                searchLatchOrig[j] = 0;
+                searchLatchMapped[j] = 0;
+            }
         }
+        bool anySearchKey = false;
+        for (unsigned slot = 2; slot < 8; ++slot) {
+            const uint8_t orig = merged[slot];
+            if (orig <= 3) continue;
+            uint8_t latched = 0;
+            for (unsigned j = 0; j < 6; ++j) {
+                if (searchLatchOrig[j] == orig) { latched = searchLatchMapped[j]; break; }
+            }
+            if (latched) {
+                merged[slot] = latched;
+                if (searchHeld) anySearchKey = true;
+            } else if (searchHeld) {
+                uint8_t remapped = orig;
+                switch (orig) {
+                case 0x52: remapped = 0x4b; break; // Up -> Page Up
+                case 0x51: remapped = 0x4e; break; // Down -> Page Down
+                case 0x50: remapped = 0x4a; break; // Left -> Home
+                case 0x4f: remapped = 0x4d; break; // Right -> End
+                case 0x2a: remapped = 0x4c; break; // Backspace -> Forward Delete
+                case 0x35: remapped = 0x29; break; // Grave (~) -> Escape
+                default:   merged[0] |= 0x01u; break; // Left Control combo fallback
+                }
+                if (remapped != orig) {
+                    for (unsigned j = 0; j < 6; ++j) {
+                        if (!searchLatchOrig[j]) {
+                            searchLatchOrig[j] = orig;
+                            searchLatchMapped[j] = remapped;
+                            break;
+                        }
+                    }
+                }
+                merged[slot] = remapped;
+                anySearchKey = true;
+            }
+        }
+        if (searchHeld && anySearchKey) searchCombo = true;
         if (backAsEsc) {
             bool present = false;
             for (unsigned slot = 2; slot < 8; ++slot) {
@@ -478,6 +508,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                                  capsHoldDeadline || memcmp(lastKeys, released, sizeof(lastKeys));
         backAsEsc = searchHeld = searchCombo = capsPhysDown = false;
         searchDownTicks = capsPressTicks = capsHoldDeadline = 0;
+        memset(searchLatchOrig, 0, sizeof(searchLatchOrig));
+        memset(searchLatchMapped, 0, sizeof(searchLatchMapped));
         memset(lastKeys, 0, sizeof(lastKeys));
         if (releaseKeys) (void)opd2404_pogo_keys(keyboard, released);
         if (held) POGO_COUNT(releases);
@@ -507,12 +539,19 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
         opd2404_cover_wired_state(false);
         coverLcdAsleep = false;
         appliedLedSeq = lastLedTx = 0;
+        lastBattLevel = 0;
+        lastBattCharge = 0;
+        lastBattRaw = 0;
         haveBattLevel = false;
         lastBattMa = -1;
         lastBattTx = 0;
         battQueryStep = 0;
         POGO_SET(clients, 0);
         POGO_SET(battValid, 0);
+        POGO_SET(battLevel, 0);
+        POGO_SET(battCharge, 0);
+        POGO_SET(battRawState, 0);
+        POGO_SET(battCurrentMa, 0);
     };
     // Track the display edge separately from the rate-limited cover command.
     // A fresh physical press may wake the display only with the lid open and system awake.

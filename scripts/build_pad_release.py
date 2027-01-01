@@ -142,7 +142,7 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         cand_diag = Path(companion) / build_pad_companion.DIAG_BIN
         if cand_diag.is_file() and not cand_diag.is_symlink():
             diag_source = cand_diag
-    if diag_source is None and build_pad_companion.DIAG_SRC.is_file():
+    if diag_source is None and build_pad_companion.DIAG_SRC.is_file() and not build_pad_companion.DIAG_SRC.is_symlink():
         diag_source = build_pad_companion.DIAG_SRC
     if diag_source is not None:
         diag_dest = dest / "addon" / build_pad_companion.DIAG_BIN
@@ -192,6 +192,10 @@ def _stage_userland(dest, addon, cdhashes, boot_switch, companion, osk, wifi_ser
         # 只复制签名流程实际验证过的内容，排除构建目录的中间文件。
         verified = {}
         report = validate(verified, hashes, package, required=True)
+        if label == "pad-companion" and build_pad_companion.DIAG_BIN in (report.get("files") or {}):
+            raise ComplianceError(
+                "发布 pad-companion/report.json 不得包含 bin/pad-diag.sh（破坏旧版在线升级兼容）"
+            )
         folder.mkdir()
         summary = {key: report[key] for key in ("built", "files", "sha256", "cdhash")}
         if report.get("project_version"):

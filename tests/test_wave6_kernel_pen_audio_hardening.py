@@ -321,7 +321,9 @@ int main(void) {
         self.assertIn("opd2404_pogo_peek_led", uart)
         self.assertIn("backAsEsc = searchHeld = searchCombo = capsPhysDown = false;", uart)
         hid = (ROOT / "package/PadPogoHid.inc").read_text(encoding="utf-8")
-        self.assertIn("else (void)submitWirelessMergedKeys(wirelessCover);", hid)
+        self.assertIn("if (hadEsc || !shortTap)", hid)
+        self.assertIn("ok = submitWirelessMergedKeys(wirelessCover);", hid)
+        self.assertIn("if (shortTap) pulseWirelessInputSourceSwitch(wirelessCover);", hid)
         sc = (ROOT / "package/PadSc8547.cpp").read_text(encoding="utf-8")
         self.assertIn("IOLock *l = __atomic_load_n(&gSc.lock, __ATOMIC_ACQUIRE);", sc)
 

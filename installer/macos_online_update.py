@@ -1133,11 +1133,14 @@ def perform_online_update(
         rel_path = cache_root / f"release-v{target_version}"
         manifest = None
         if not dry_run:
+            _check_cancel_point()
             if force_reinstall:
-                if rel_path.is_symlink() or os.path.isfile(rel_path):
+                if rel_path.is_symlink() or rel_path.is_file():
                     rel_path.unlink()
-                elif rel_path.exists():
+                elif rel_path.is_dir():
                     shutil.rmtree(rel_path)
+                elif rel_path.exists():
+                    rel_path.unlink()
                 _log(f"  -> 已清理本地 v{target_version} 发布包缓存，准备重新下载...")
             _log(f"[1/5] 正在下载并校验 v{target_version} 发布包...")
             progress(4, "download")

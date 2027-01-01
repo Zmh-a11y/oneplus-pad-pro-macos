@@ -258,6 +258,17 @@ class BootV2Tests(unittest.TestCase):
         part2 = bytes(header[608:1632]).split(b"\0", 1)[0]
         self.assertTrue(part1.endswith(b" "))
         self.assertTrue(part2.startswith(b"pad.charging=1 "))
+
+        # 边界情况：索引 511 恰好是空格且总长 1534（511 + 1023）时应直接切在 511，既不拆坏参数也不误报过长
+        tok511 = "a" * 200 + " " + "b" * 310
+        self.assertEqual(len(tok511), 511)
+        exact_max = tok511 + " " + "c" * 1022
+        self.assertEqual(len(exact_max), 1534)
+        hdr2 = bytearray(builder.PAGE)
+        builder._write_v2_cmdline(hdr2, exact_max)
+        self.assertEqual(hdr2[64 + 511], 0)
+        self.assertEqual(hdr2[608 + 1023], 0)
+        self.assertEqual(builder._read_v2_cmdline(hdr2), exact_max)
         self.assertEqual(builder._read_v2_cmdline(header), cmdline)
 
         # 无论 ABL 直连还是在两段之间补空格，pad.* 键值都必须保持完整
