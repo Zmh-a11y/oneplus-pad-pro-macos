@@ -261,6 +261,7 @@ class AutoRotatePolicyTests(unittest.TestCase):
                       src[src.index("int main("):])
         functions = []
         for signature in ("static bool read_lock_pref(", "static int read_locked_degrees_pref(",
+                          "static bool driver_says_asleep(", "static bool can_park(",
                           "static bool sync_shown_rotation(", "static uint64_t step_rotation_once("):
             start = src.index(signature)
             functions.append(src[start:src.index("\n}", start) + 2])
@@ -280,6 +281,16 @@ static PadRotateConfig gCfg;
 static PadRotateState gState;
 static PadAccelFreshness gAccelFresh;
 static PadAccelFilter gAccelFilter;
+static bool gPanelAsleep;
+static int driverSleep, readError, driverReads;
+static size_t driverSize = sizeof(int);
+static int sysctlbyname(const char *name, void *out, size_t *len, void *in, size_t size) {
+    assert(!strcmp(name, "hw.opd2404_display_sleep") && !in && !size && *len == sizeof(int));
+    ++driverReads;
+    *(int *)out = driverSleep;
+    *len = driverSize;
+    return readError;
+}
 #define CFSTR(s) (s)
 #define kCFBooleanTrue true
 static bool CFPreferencesAppSynchronize(const char *app) { return strcmp(app, "org.opd2404.rotated") == 0; }
@@ -330,10 +341,26 @@ int main(void) {
     assert(validPref && pref && gState.locked);
     asleep = true;
     assert(step_rotation_once() == OPD2404_ROTATE_IDLE_MS);
-    assert(lastTarget == -1);
+    assert(lastTarget == -1 && gPanelAsleep);
+    /* 唤醒通知早于显示状态更新时保持轮询。两端一致且读数有效才可降频。 */
+    assert(!can_park(gPanelAsleep, 1499, 1500) && driverReads == 0);
+    assert(!can_park(gPanelAsleep, 1500, 1500)); /* 驱动已醒 */
+    driverSleep = 1;
+    assert(can_park(gPanelAsleep, 1500, 1500));
+    readError = -1;
+    assert(!can_park(gPanelAsleep, 1500, 1500));
+    readError = 0;
+    driverSize = 0;
+    assert(!can_park(gPanelAsleep, 1500, 1500));
+    driverSize = sizeof(int);
+    driverSleep = 2;
+    assert(!can_park(gPanelAsleep, 1500, 1500));
+    driverSleep = 1;
     asleep = false;
     service = true;
     step_rotation_once();
+    int reads = driverReads;
+    assert(!can_park(gPanelAsleep, 1600, 1500) && driverReads == reads);
     assert(lastTarget == 0 && pushCount == 1 && pushes[0] == 90);
     timeNow = 500;
     assert(step_rotation_once() == OPD2404_ROTATE_INTERVAL_MS);
@@ -429,6 +456,8 @@ int main(void) {
                 data, cdhash = signed_fixture()
 
             def tool(cmd, *, env, check):
+                if Path(cmd[0]).name == "clang":
+                    self.assertIn(("-framework", "AppKit"), list(zip(cmd, cmd[1:])))
                 if Path(cmd[0]).name == "ldid-metal":
                     Path(cmd[-1]).write_bytes(data)
 
@@ -502,6 +531,8 @@ int main(void) {
             "restore_display_hidpi_mode",
             "gRotationInFlight",
             "display_reconfig_cb",
+            "NSWorkspaceScreensDidWakeNotification",
+            "NSWorkspaceDidWakeNotification",
             "guard_external_displays",
             "OPD2404_ROTATE_DEGREES_KEY",
             "OPD2404_ROTATE_DID_CHANGE",

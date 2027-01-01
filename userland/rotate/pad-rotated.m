@@ -664,10 +664,29 @@ static void release_cover_watch(void) {
     }
 }
 
+/* 所有定时器与工作区通知均在主 RunLoop 串行执行。 */
+static bool gPanelAsleep;
+static bool gParked;
+static uint64_t gWakeGraceUntil;
+/* PadPowerButton.cpp 可能直接唤醒面板；休眠期降为 0.5 Hz 低频兜底检测唤醒。 */
+static const uint64_t kMissedWakeRetryMs = 2000ULL;
+
+static bool driver_says_asleep(void) {
+    int off = -1;
+    size_t n = sizeof off;
+    return sysctlbyname("hw.opd2404_display_sleep", &off, &n, NULL, 0) == 0 &&
+           n == sizeof off && off == 1;
+}
+
+static bool can_park(bool cgAsleep, uint64_t now, uint64_t graceUntil) {
+    return cgAsleep && now >= graceUntil && driver_says_asleep();
+}
+
 static uint64_t step_rotation_once(void) {
     uint64_t now = monotonic_ms();
     CGDirectDisplayID disp = builtin_panel_display();
-    if (!disp || CGDisplayIsAsleep(disp) || !session_is_on_console()) {
+    gPanelAsleep = disp && CGDisplayIsAsleep(disp);
+    if (!disp || gPanelAsleep || !session_is_on_console()) {
         /* 唤醒或切回本会话时，其他会话可能已经改写触控服务；同时重置低通滤波状态。 */
         gLastSyncedTouchDeg = -1;
         opd2404_accel_filter_init(&gAccelFilter);
@@ -752,12 +771,26 @@ static void refresh_rotation(void) {
         opd2404_accel_filter_init(&gAccelFilter);
     }
     @autoreleasepool {
+        if (gParked && driver_says_asleep()) {
+            if (intervalMs != kMissedWakeRetryMs) {
+                intervalMs = kMissedWakeRetryMs;
+                uint64_t ns = intervalMs * NSEC_PER_MSEC;
+                dispatch_source_set_timer(gPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
+                                          ns, ns / 10);
+            }
+            return;
+        }
+        gParked = false;
         uint64_t next = step_rotation_once();
+        if (!gRotationInFlight && can_park(gPanelAsleep, monotonic_ms(), gWakeGraceUntil)) {
+            gParked = true;
+            next = kMissedWakeRetryMs;
+        }
         if (next != intervalMs) {
             intervalMs = next;
             uint64_t ns = next * NSEC_PER_MSEC;
             dispatch_source_set_timer(gPollTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
-                                      ns, next == OPD2404_ROTATE_IDLE_MS ? ns / 10 : 0);
+                                      ns, next >= OPD2404_ROTATE_IDLE_MS ? ns / 10 : 0);
         }
         if (recheck || gPendingSessionReset) {
             recheck = false;
@@ -1016,17 +1049,19 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         NSMutableArray *observers = [NSMutableArray array];
+        void (^onWorkspaceEvent)(bool) = ^(bool isWake) {
+            if (isWake) { gParked = false; gWakeGraceUntil = monotonic_ms() + 1500ULL; }
+            if (gRotationInFlight) gPendingSessionReset = true;
+            else { gLastSyncedTouchDeg = -1; opd2404_accel_filter_init(&gAccelFilter); }
+        };
         for (NSString *name in @[NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
-                                 NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceSessionDidBecomeActiveNotification]) {
+                                 NSWorkspaceDidWakeNotification, NSWorkspaceSessionDidResignActiveNotification,
+                                 NSWorkspaceSessionDidBecomeActiveNotification]) {
+            bool isWake = [name hasSuffix:@"WakeNotification"];
             id token = [workspace addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
                                           usingBlock:^(NSNotification *note) {
                 (void)note;
-                if (gRotationInFlight) {
-                    gPendingSessionReset = true;
-                } else {
-                    gLastSyncedTouchDeg = -1;
-                    opd2404_accel_filter_init(&gAccelFilter);
-                }
+                onWorkspaceEvent(isWake);
                 refresh_rotation();
             }];
             [observers addObject:token];
